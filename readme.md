@@ -9,6 +9,8 @@ a Linux debugger, then verify the fix in an Anomalous virtual machine.
 and contribution guidance. A loader, Linux implementation of the ABI, and
 runnable binaries are still to come. There is no A2E build or test target yet.
 
+[Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
+
 ## The debugging workflow
 
 Consider a program that sends a request to a service and receives an unexpected
