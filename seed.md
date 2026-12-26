@@ -1,9 +1,9 @@
 # Seed — a2eruntime (2026-12-22)
 
-Handoff document: read this first, then `README.md`. The full project
+Handoff document: read this first, then `readme.md`. The full project
 picture (gigarepo architecture, why repositories are shaped this way) lives
 in the main Anomalous repository's `seed.md` and
-[ADR 0101](https://github.com/exec-software/exec-anomalous/blob/main/docs/adr/0101-adopt-the-gigarepo-layout-and-the-grimoire-term.md).
+[ADR 0172](https://github.com/exec-software/exec-anomalous/blob/main/docs/adr/0172-adopt-the-gigarepo-layout-and-the-grimoire-term.md).
 
 ## What this repository is
 
