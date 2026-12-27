@@ -1,0 +1,14 @@
+nildata 1
+object
+  schema is "djinn.project.v1"
+  name is "anomalous-linux-a2eruntime"
+  version is "v1-rc.1"
+  build is an object
+    driver is "project"
+    versionFile is "version"
+    licenseFile is "LICENSE"
+    packageFiles is an array
+      item is "readme.md"
+    end array
+  end object
+end object
