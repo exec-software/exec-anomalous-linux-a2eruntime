@@ -183,7 +183,7 @@ class CatalogGateTests(unittest.TestCase):
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode == "health":
+            if mode in ("health", "wide-health"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -316,7 +316,8 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
+        for mode, count, limit in (("wide-health", 128, 288), ("wide-movie", 96, 288),
+                                   ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
                 self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock], mode=mode), 0)
                 self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15)

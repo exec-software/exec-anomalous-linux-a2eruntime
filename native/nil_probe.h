@@ -7,6 +7,8 @@
 #define A2E_NIL_PROBE_H
 #include <stdint.h>
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
+/* Private host flag next to the mode, outside both signed launch records. */
+#define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
 #define PROBE_PAGE ((ProbePage *)(uintptr_t)0x802000)
 enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_CONFIGURE, PROBE_WINDOW, PROBE_SHOW, PROBE_CLOSE,

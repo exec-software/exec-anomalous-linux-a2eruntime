@@ -833,6 +833,33 @@ class SignedTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 re.admit(self.signed(), self.public)
 
+    def test_v11_widens_only_the_two_signed_local_limits(self):
+        self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
+                              pattern=True, wait=True, health=True)
+        server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
+        base = dict(listener=server, startup=True, catalog=True, settings=True, relay=True,
+                    pattern=re.digest(b"matcher"), engine=True, movie=True)
+        with self.assertRaisesRegex(ValueError, "wide locals require health"):
+            re.probe_policy("", desktop, **base, wide=True)
+        for adapter in ("", re.digest(b"webview")):
+            old = re.probe_policy(adapter, desktop, **base, health=True)
+            encoded = re.canonical(old)
+            wide = re.probe_policy(adapter, desktop, **base, health=True, wide=True)
+            self.assertEqual(wide, dict(old, schema="a2e.linux.probe.v11",
+                                        movie=dict(old["movie"], local_limit=288),
+                                        health=dict(old["health"], local_limit=288)))
+            self.assertEqual(re.canonical(old), encoded)
+            for policy, expected, other in ((wide, 288, 256), (old, 256, 288)):
+                self.report["linux_probe"] = policy
+                self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+                for limits in ((expected, other), (other, expected), (other, other), (287, 287),
+                               (289, 289), (float(expected), expected), (expected, str(expected))):
+                    self.report["linux_probe"] = dict(policy, movie=dict(policy["movie"], local_limit=limits[0]),
+                                                      health=dict(policy["health"], local_limit=limits[1]))
+                    with self.subTest(schema=policy["schema"], limits=limits), self.assertRaisesRegex(
+                            ValueError, "unknown Linux probe operations"):
+                        re.admit(self.signed(), self.public)
+
     def test_health_operations_are_ordered_and_require_server_inventory(self):
         options = dict(loopback=True, startup=True, catalog=True, settings=True, pattern=True, wait=True)
         for present in (False, True):
@@ -873,12 +900,45 @@ class SignedTests(unittest.TestCase):
             name = re.DATA + role + ".anpg"
             (stage / name).write_bytes(self.files[name])
         with patch.dict("os.environ", {"NIL_SDK": ""}):
+            with self.assertRaisesRegex(ValueError, "matching SDK pattern adapter"):
+                install_probe(stage, self.report, wide_locals=True)
             install_probe(stage, self.report)
         _, report, spans = re.admit(self.signed(), self.public)
         expected = re.probe_policy("", spans[re.DATA + "desktop.anpg"], listener=spans[re.DATA + "server.anpg"],
                                    startup=True, catalog=True, settings=True, relay=True)
         self.assertEqual(report["linux_probe"], expected)
         self.assertEqual(expected["schema"], "a2e.linux.probe.v7")
+
+    def test_packager_selects_v11_with_the_matching_pattern_adapter(self):
+        self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
+                              pattern=True, wait=True, health=True)
+        stage = self.path.parent
+        (stage / re.DATA).mkdir(parents=True)
+        for role in re.ROLES:
+            name = re.DATA + role + ".anpg"
+            (stage / name).write_bytes(self.files[name])
+        sdk = stage / "sdk"
+        (sdk / "bin").mkdir(parents=True)
+        (sdk / "bin/nilinterpreter").write_bytes(b"test")
+        (sdk / "nilcompiler/src").mkdir(parents=True)
+        (sdk / "nilcompiler/src/pattern_engine.cpp").touch()
+        (sdk / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={sdk}\n")
+
+        def build(command, *, check):
+            self.assertTrue(check)
+            self.assertEqual(command[-1], stage / "libexec/probe-pattern")
+            command[-1].write_bytes(b"matcher")
+
+        with patch.dict("os.environ", {"NIL_SDK": str(sdk)}), patch("a2e.package.subprocess.run", build):
+            install_probe(stage, self.report)
+            default = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(default["schema"], "a2e.linux.probe.v10")
+            self.assertEqual([default[k]["local_limit"] for k in ("movie", "health")], [256, 256])
+            install_probe(stage, self.report, wide_locals=True)
+        policy = re.admit(self.signed(), self.public)[1]["linux_probe"]
+        self.assertEqual(policy["schema"], "a2e.linux.probe.v11")
+        self.assertEqual(policy["pattern_sha256"], re.digest(b"matcher"))
+        self.assertEqual([policy[k]["local_limit"] for k in ("movie", "health")], [288, 288])
 
     def test_relay_engine_movie_and_health_recheck_the_signed_helper_before_launch(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
@@ -898,10 +958,11 @@ class SignedTests(unittest.TestCase):
                 patch.object(re, "ROOT", root), patch.object(probe, "private_loopback"), \
                 patch.object(probe.socket, "socket", side_effect=RuntimeError("listener")) as listen, \
                 patch.object(re.subprocess, "Popen") as start:
-            for engine, movie, health in ((False, False, False), (True, False, False),
-                                          (True, True, False), (True, True, True)):
+            for engine, movie, health, wide in ((False, False, False, False), (True, False, False, False),
+                                                (True, True, False, False), (True, True, True, False),
+                                                (True, True, True, True)):
                 policy = self.report["linux_probe"] = re.probe_policy(
-                    "", desktop, **options, engine=engine, movie=movie, health=health)
+                    "", desktop, **options, engine=engine, movie=movie, health=health, wide=wide)
                 archive.write_bytes(self.signed())
                 scenarios = [s for family in ("relay", "engine", "movie", "health") if family in policy
                              for s in policy[family]["fixtures"]]
@@ -941,11 +1002,13 @@ class SignedTests(unittest.TestCase):
                 patch.object(probe.socket, "socket"), patch.object(probe, "Listener"), \
                 patch.object(probe, "HealthListener"), \
                 patch.object(re.subprocess, "Popen", side_effect=check_command) as start:
-            for movie, health in ((False, False), (True, False), (True, True)):
+            for movie, health, wide in ((False, False, False), (True, False, False),
+                                        (True, True, False), (True, True, True)):
                 policy = self.report["linux_probe"] = re.probe_policy(
-                    "", desktop, **options, movie=movie, health=health)
+                    "", desktop, **options, movie=movie, health=health, wide=wide)
                 admitted = re.admit(self.signed(), self.public)
-                for family, switch in (("health", "--health-probe-fd"), ("movie", "--movie-probe-fd"),
+                prefix = "--wide-" if wide else "--"
+                for family, switch in (("health", prefix + "health-probe-fd"), ("movie", prefix + "movie-probe-fd"),
                                        ("engine", "--engine-probe-fd"),
                                        ("relay", "--relay-pattern-probe-fd"), ("settings", "--settings-probe-fd")):
                     if family not in policy:

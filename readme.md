@@ -25,7 +25,7 @@ validate Goetic's default endpoint. With the Linux test's keyring setting
 they also discover optional engines and tools. The v9 server probes
 validate the default media preferences and complete one idle turn of
 the event loop on a private Linux listener. They stop at the next wait.
-The v10 health probes exercise one readable connection on first launch
+The v10 and v11 health probes exercise one readable connection on first launch
 and restart. The guest server parses `GET /healthz`, generates the full
 HTTP response and closes the client. It stops at its third wait.
 The guest desktop runs its own
@@ -44,7 +44,8 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [relay startup and SDK pattern matching](docs/adr/0012-relay-startup.md),
 [engine discovery with the keyring disabled](docs/adr/0013-engine-startup.md),
 [the first idle wait](docs/adr/0014-movie-idle-turn.md)
-and [the signed health exchange](docs/adr/0016-signed-health-exchange.md).
+[the signed health exchange](docs/adr/0016-signed-health-exchange.md)
+and [the Particle server's local limit](docs/adr/0017-particle-server-locals.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -65,7 +66,7 @@ to check the kernel's behavior and authorization decisions.
 On x86-64 Linux put this checkout, `exec-anomalous` and
 [Antimatter Next](https://github.com/exec-software/exec-anomalous-reliquary-antimatter)
 in the same parent directory. Use the companion comparison with
-`a2e.linux.probe.v10` support for the health probes. Follow the application's
+`a2e.linux.probe.v11` support for the Particle server. Follow the application's
 Linux SDK, WebView and renderer setup first. From the application checkout run
 
 ```sh
@@ -95,7 +96,7 @@ From this repository, substitute the absolute paths of a trusted Linux
 bundle built with the updated launcher, a new destination and Anomalous.
 
 ```sh
-python3 -m a2e.package "$LINUX_BUNDLE" "$A2E_BUNDLE"
+python3 -m a2e.package "$LINUX_BUNDLE" "$A2E_BUNDLE" --wide-locals
 tests/verify_profile.sh "$ANOMALOUS_ROOT" "$A2E_BUNDLE"
 python3 tests/check_delivery.py "$A2E_BUNDLE"
 python3 tests/check_reliquary.py "$A2E_BUNDLE"
@@ -232,6 +233,14 @@ receipts have 132 and 121 service replies and 110 monotonic samples each.
 The third `net.wait` reaches the signed limit at line 369. The probe
 exits 1 with a blocked receipt. The restart includes `first_launch`.
 These fixtures do not expose a server to other applications.
+
+The Particle-enabled application requests `--wide-locals` when building
+the pair. This selects v11 and requires the matching SDK pattern adapter.
+The signed per-frame limit rises from 256 to 288 only for the movie and
+health scenarios. The Particle loop adds one clock read per turn, for
+77 and 113 samples respectively. The number of service replies stays
+the same. Omit the flag for earlier editions. With the SDK adapter,
+the default remains v10. Without it, the default is v7.
 
 The desktop smoke fixture returns
 0 after WebKit loads the actual main page and checks `setup:get` in another

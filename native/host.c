@@ -222,8 +222,10 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int health = argc > 2 && !strcmp(argv[1], "--health-probe-fd");
-    int movie = health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
+    int wide_health = argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd");
+    int wide_movie = argc > 2 && !strcmp(argv[1], "--wide-movie-probe-fd");
+    int health = wide_health || (argc > 2 && !strcmp(argv[1], "--health-probe-fd"));
+    int movie = wide_movie || health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
     int engine = movie || (argc > 2 && !strcmp(argv[1], "--engine-probe-fd"));
     int pattern = engine || (argc > 2 && !strcmp(argv[1], "--relay-pattern-probe-fd"));
     int relay = pattern || (argc > 2 && !strcmp(argv[1], "--relay-probe-fd"));
@@ -314,6 +316,7 @@ int main(int argc, char **argv) {
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :
                        loopback ? PROBE_LOOPBACK : timed_probe ? PROBE_TIMED : PROBE_BASIC;
+        PROBE_WIDE_LOCALS = wide_health || wide_movie;
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }

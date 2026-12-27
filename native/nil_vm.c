@@ -11,7 +11,7 @@
 #include "nil_probe.h"
 #include <stddef.h>
 
-enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, LOCALS = 192, MOVIE_LOCALS = 256,
+enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, LOCALS = 192, MOVIE_LOCALS = 256, WIDE_LOCALS = 288,
        STACK = 128, FUEL = 250000, CALL_LIMIT = 4096 };
 /* Preserve decimal literals as spans until use. Only the exact integer
  * subset has arithmetic, comparison and conversion support. */
@@ -33,8 +33,8 @@ static Value named(uint8_t kind, uint16_t id, Span s) {
 }
 typedef struct {
     uint32_t pc, count, base, used, returns_void;
-    Span names[MOVIE_LOCALS];
-    Value locals[MOVIE_LOCALS];
+    Span names[WIDE_LOCALS];
+    Value locals[WIDE_LOCALS];
     Span name;
     Instruction *code;
 } Frame;
@@ -1051,7 +1051,9 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             uint32_t i = 0;
             while (i < f->used && !same(f->names[i], a[0])) ++i;
             if (op == OP_STORE_LOCAL) {
-                if (!available || i >= (PROBE_ACTIVE >= PROBE_MOVIE ? MOVIE_LOCALS : LOCALS)) return 13;
+                uint32_t limit = PROBE_ACTIVE < PROBE_MOVIE ? LOCALS :
+                                 PROBE_WIDE_LOCALS ? WIDE_LOCALS : MOVIE_LOCALS;
+                if (!available || i >= limit) return 13;
                 if (i == f->used) f->names[f->used++] = a[0];
                 f->locals[i] = m->stack[--m->sp];
             } else if (i == f->used || !push(m, f->locals[i])) return 13;

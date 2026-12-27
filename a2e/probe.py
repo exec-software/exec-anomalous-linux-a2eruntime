@@ -525,7 +525,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 11)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 12)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -574,6 +574,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             if health:
                 require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
             limits = policy["health" if health else "movie"]
+            require(limits["local_limit"] == (288 if version == 11 else 256), "unexpected local limit")
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
@@ -634,10 +635,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         channel = resources.enter_context(mmap.mmap(fd, 4096))
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if health:
-            switch = "--health-probe-fd"
-        elif movie:
-            switch = "--movie-probe-fd"
+        if movie:
+            width = "wide-" if version == 11 else ""
+            family = "health" if health else "movie"
+            switch = f"--{width}{family}-probe-fd"
         elif engine:
             switch = "--engine-probe-fd"
         elif relay:

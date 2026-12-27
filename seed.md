@@ -73,7 +73,10 @@ The one-wait policy stops them there. A separate
 one private connection and compares the entire health response with the
 Linux ELF. [ADR 0016](docs/adr/0016-signed-health-exchange.md) adds
 the signed v10 `health` and `health-reopen` probes. Each answers one
-fixed HTTP request and stops at the third wait. The next step is to
+fixed HTTP request and stops at the third wait.
+[ADR 0017](docs/adr/0017-particle-server-locals.md) covers the v11
+local-variable budget needed to finish the same probes with Particle.
+The next step is to
 compare repeated requests and the renderer's actual startup traffic
 before connecting the guest desktop to the guest server. Keep the
 standalone smoke test, mixed run and fully hosted workflow separate.

@@ -41,17 +41,18 @@ def capture(role, descriptor, fd=None, mode=""):
     subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
-                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a4",
+                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a8",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11}
-    if int.from_bytes(Path(label + ".active").read_bytes(), "little") != modes[mode]:
+    expected = modes[mode.removeprefix("wide-")] | (int(mode.startswith("wide-")) << 32)
+    if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 11)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 12)}.get(policy.get("schema"), 0)
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
@@ -88,16 +89,19 @@ for role in ("server", "desktop"):
                     capture(role, base, fd, "engine")
                 if revision >= 9:
                     suffix = ["regex.search", "net.wait", "net.next_ready"]
-                    if revision == 10:
+                    if revision >= 10:
                         suffix += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"]
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
                     capture(role, base, fd, "movie")
-                    if revision == 10:
+                    if revision >= 10:
                         if "health" not in policy:
                             raise ValueError("missing health policy")
                         capture(role, base, fd, "health")
+                    if revision == 11:
+                        capture(role, base, fd, "wide-movie")
+                        capture(role, base, fd, "wide-health")
     finally:
         os.close(fd)
 PY
@@ -109,7 +113,7 @@ use anomalous_native_runtime::{program_descriptor, service};
 fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
-                  "engine-server", "movie-server", "health-server"] {
+                  "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -122,7 +126,8 @@ fn main() {
         }
         let grants = if matches!(label, "timed-desktop" | "loopback-desktop" | "loopback-server" |
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
-                                  "relay-pattern-server" | "engine-server" | "movie-server" | "health-server") {
+                                  "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
+                                  "wide-movie-server" | "wide-health-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

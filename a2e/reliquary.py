@@ -125,7 +125,7 @@ def clock_descriptor(base):
 
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
-                 relay=False, pattern="", engine=False, movie=False, health=False):
+                 relay=False, pattern="", engine=False, movie=False, health=False, wide=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -137,7 +137,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not engine or pattern, "engine requires the relay pattern adapter")
     require(not movie or engine, "movie requires engine")
     require(not health or movie, "health requires movie")
-    version = (10 if health else 9 if movie else 8 if engine else 7 if relay else 6 if settings else
+    require(not wide or health, "wide locals require health")
+    version = (11 if wide else 10 if health else 9 if movie else 8 if engine else 7 if relay else 6 if settings else
                5 if catalog else 4 if startup else 3 if loopback else 2)
     ops = SETTINGS_OPS if settings else {2: TIMED_OPS, 3: LOOPBACK_OPS, 4: STARTUP_OPS, 5: CATALOG_OPS}[version]
     if pattern:
@@ -169,9 +170,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     if engine:
         policy["engine"] = ENGINE_POLICY
     if movie:
-        policy["movie"] = MOVIE_POLICY
+        policy["movie"] = dict(MOVIE_POLICY, local_limit=288) if wide else MOVIE_POLICY
     if health:
-        policy["health"] = HEALTH_POLICY
+        policy["health"] = dict(HEALTH_POLICY, local_limit=288) if wide else HEALTH_POLICY
     return policy
 
 
@@ -252,13 +253,14 @@ def check_roles(report, spans):
         require(type(probe) is dict and probe.get("schema") in
                 ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
-                 "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10"),
+                 "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            health = probe["schema"] == "a2e.linux.probe.v10"
+            wide = probe["schema"] == "a2e.linux.probe.v11"
+            health = wide or probe["schema"] == "a2e.linux.probe.v10"
             movie = health or probe["schema"] == "a2e.linux.probe.v9"
             engine = movie or probe["schema"] == "a2e.linux.probe.v8"
             relay = engine or probe["schema"] == "a2e.linux.probe.v7"
@@ -268,7 +270,8 @@ def check_roles(report, spans):
             listener = spans[DATA + "server.anpg"] if startup or probe["schema"] == "a2e.linux.probe.v3" else None
             policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
-                                  pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie, health=health)
+                                  pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
+                                  health=health, wide=wide)
         else:
             policy = {"schema": "a2e.linux.probe.v1", "adapter_sha256": adapter,
                       "operations": PROBE_OPS if adapter else dict(PROBE_OPS, desktop=[])}

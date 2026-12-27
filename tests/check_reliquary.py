@@ -97,13 +97,13 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 11)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 12)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
         require(("engine" in policy) == (revision >= 8), "wrong engine scope")
         require(("movie" in policy) == (revision >= 9), "wrong movie scope")
-        require(("health" in policy) == (revision == 10), "wrong health scope")
+        require(("health" in policy) == (revision >= 10), "wrong health scope")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -185,7 +185,7 @@ def check(bundle, scratch):
                 expected["server"] += ["net.wait", "net.next_ready"]
                 movie = {
                     "fixtures": ["movie", "movie-reopen"], "call_limit": 8192,
-                    "clock_limit": 96, "local_limit": 256,
+                    "clock_limit": 96, "local_limit": 288 if revision == 11 else 256,
                     "missing": ["/state/movie-generator-binding.json", "/state/movie-comfy-binding.json",
                                 "/state/movie-video-endpoint-binding.json"],
                     "rooted_missing": ["/state/universes", "/state/node-agent"],
@@ -195,12 +195,12 @@ def check(bundle, scratch):
                 }
                 require(json.dumps(policy["movie"], sort_keys=True) == json.dumps(movie, sort_keys=True),
                         "wrong movie policy")
-            if revision == 10:
+            if revision >= 10:
                 expected["server"] += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                        "net.received", "net.send_some", "net.unwatch", "net.close"]
                 health = {
                     "fixtures": ["health", "health-reopen"], "call_limit": 8192,
-                    "clock_limit": 128, "local_limit": 256, "clients": 1,
+                    "clock_limit": 128, "local_limit": 288 if revision == 11 else 256, "clients": 1,
                     "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
                     "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
                     "response": {"status": 200, "max_bytes": 1024},
