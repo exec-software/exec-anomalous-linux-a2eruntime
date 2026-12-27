@@ -1,0 +1,41 @@
+/* Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+ * SPDX-License-Identifier: MIT
+ * Private A2E debug channel between the trusted interpreter and the Linux
+ * supervisor. No additional ANPG operation or guest-visible host pointer.
+ * The page exists only during an explicitly selected service probe. */
+#ifndef A2E_NIL_PROBE_H
+#define A2E_NIL_PROBE_H
+#include <stdint.h>
+#define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
+/* Private host flag next to the mode, outside both signed launch records. */
+#define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
+#define PROBE_PAGE ((ProbePage *)(uintptr_t)0x802000)
+enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
+       PROBE_CONFIGURE, PROBE_WINDOW, PROBE_SHOW, PROBE_CLOSE,
+       PROBE_NOW, PROBE_POLL, PROBE_NUMBER, PROBE_TEXT, PROBE_RELEASE, PROBE_MINIMUM,
+       PROBE_LISTEN, PROBE_BLOCKING, PROBE_WATCH, PROBE_NAVIGATE, PROBE_EVALUATE, PROBE_SLEEP,
+       PROBE_RANDOM, PROBE_EXECUTABLE, PROBE_ROOT, PROBE_PATH, PROBE_CHILD,
+       PROBE_LIST, PROBE_INSPECT, PROBE_SNAPSHOT, PROBE_BYTES, PROBE_DIGEST,
+       PROBE_WRITE, PROBE_REGULAR, PROBE_READ, PROBE_HELD, PROBE_SEARCH, PROBE_WAIT, PROBE_NEXT,
+       PROBE_ACCEPT, PROBE_DELAY, PROBE_PEER, PROBE_RECV, PROBE_GOT, PROBE_SEND, PROBE_UNWATCH, PROBE_NET_CLOSE };
+enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128 };
+enum { PROBE_BASIC = 1, PROBE_TIMED, PROBE_LOOPBACK, PROBE_STARTUP, PROBE_CATALOG, PROBE_SETTINGS,
+       PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH };
+static inline uint32_t probe_clock_limit(uint32_t mode) {
+    return mode == PROBE_HEALTH ? HEALTH_SAMPLES : mode == PROBE_MOVIE ? MOVIE_SAMPLES : CLOCK_SAMPLES;
+}
+typedef struct {
+    uint32_t state, sequence, operation, length;
+    int64_t first, second;
+    uint8_t text[1024];
+    uint32_t clock_count, reserved;
+    int64_t clocks[CLOCK_SAMPLES];
+    int64_t third;
+    uint32_t journal_steps, journal_calls;
+    /* Append the extension after the original request and journal fields. */
+    int64_t more_clocks[HEALTH_SAMPLES - CLOCK_SAMPLES];
+} ProbePage;
+_Static_assert(__builtin_offsetof(ProbePage,more_clocks) == 1208 && sizeof(ProbePage) <= 4096,
+               "probe wire geometry");
+int64_t monotonic_read(uint64_t sequence);
+#endif

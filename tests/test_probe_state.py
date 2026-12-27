@@ -1,0 +1,1492 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Exercise real disposable directories and nonblocking Linux advisory locks."""
+
+from contextlib import ExitStack
+import fcntl
+from hashlib import sha256
+import os
+from pathlib import Path
+import stat
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from a2e.probe_state import (INITIAL_BODY, INITIAL_STORE, MIGRATION_BODY, MIGRATION_STORE,
+                             StateGrant, _directory_entries)
+
+
+EXISTS = "file.exists"
+MKDIR = "file.create_private_directory"
+PRIVATE = "file.is_private_directory"
+ACQUIRE = "file.acquire_file_lock"
+LOCK = "/state/.server.lock"
+OPEN_ERROR = (0, "file.acquire_file_lock: cannot open lock file")
+BUSY = (0, "file.acquire_file_lock: lock is busy")
+INSPECT = "file.inspect_rooted_directory"
+EXECUTABLE = "file.is_executable"
+PROBE = "file.probe_verified_rooted_path"
+CREATE = "file.create_verified_rooted_private_directory"
+CATALOG = "model-downloads"
+CATALOG_PATH = "/state/model-downloads"
+PENSIEVE_ERROR = "file.inspect_verified_rooted_directory: cannot open the rooted directory without following links"
+VENDOR = "/share/antimatter/vendor/pensieve"
+VENDOR_ERROR = "file.inspect_rooted_directory: cannot open root directory"
+IDLE = "idle-compaction.json"
+SCHEDULE = "/state/impulse-schedule.json"
+SETTINGS = "dimension-settings"
+SETTINGS_PATH = "/state/dimension-settings"
+SETTINGS_LOCK = SETTINGS_PATH + "/settings.lock"
+STORE_PATH = SETTINGS_PATH + "/settings.bin"
+CREATE_ERROR = (0, "file.write_bytes_durable: destination already exists")
+UNCERTAIN = (0, "file.write_bytes_durable: publication durability uncertain")
+INSPECT_CHILD = "file.inspect_verified_rooted_directory"
+
+
+def identity(path):
+    info = path.stat()
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+class StateGrantTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.parent = Path(tmp.name)
+        self.first_launch = self.enterContext(ExitStack())
+        self.state = self.parent / "state"
+        self.lock = self.state / ".server.lock"
+
+    def test_fresh_state_and_task_lock_lifetime(self):
+        grant = StateGrant(self.parent, "fresh")
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state")
+        with grant:
+            self.assertFalse(self.state.exists())
+            self.assertEqual(grant.request(EXISTS, "/state"), (0, ""))
+            self.assertEqual(grant.request(PRIVATE, "/state"),
+                             (0, "file.is_private_directory: cannot inspect entry"))
+            self.assertEqual(grant.request(MKDIR, "/state"), (1, ""))
+            self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            self.assertEqual(grant.request(ACQUIRE, LOCK), OPEN_ERROR)
+            self.assertFalse(grant.locked)
+            token, error = grant.request(ACQUIRE, LOCK, True)
+            self.assertEqual(error, "")
+            self.assertGreater(token, 0)
+            self.assertTrue(grant.locked)
+            self.assertEqual(stat.S_IMODE(self.lock.stat().st_mode), 0o600)
+            self.assertEqual(grant.request(ACQUIRE, LOCK), BUSY)
+            self.assertEqual(grant.request(ACQUIRE, LOCK, True), OPEN_ERROR)
+            with self.lock.open("r+") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertFalse(grant.locked)
+        with self.lock.open("r+") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, LOCK)
+
+    def test_only_locked_listener_can_test_for_absent_update_settings(self):
+        path = "/state/update-settings.json"
+        with StateGrant(self.parent, "listener") as grant:
+            grant.request(MKDIR, "/state")
+            grant.request(PRIVATE, "/state")
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
+            self.assertEqual(grant.request(EXISTS, path), (0, ""))
+            (self.state / "update-settings.json").symlink_to("/unrelated")
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, "/state/../update-settings.json")
+
+    def test_existing_directory_and_lock(self):
+        with StateGrant(self.parent, "private") as grant:
+            # The SDK asks whether this is a regular file, even for a directory.
+            self.assertEqual(grant.request(EXISTS, "/state"), (0, ""))
+            self.assertEqual(grant.request(MKDIR, "/state"),
+                             (0, "file.create_private_directory: entry already exists"))
+            with self.assertRaises(ValueError):
+                grant.request(ACQUIRE, LOCK, True)
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            self.lock.touch(mode=0o600)
+            self.assertEqual(grant.request(ACQUIRE, LOCK)[1], "")
+            self.assertTrue(grant.locked)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, "/state/update-settings.json")
+            self.lock.unlink()
+            with self.assertRaises(ValueError):
+                grant.request(ACQUIRE, LOCK, True)
+            self.assertFalse(self.lock.exists())
+
+    def test_shared_and_busy_fixtures(self):
+        with StateGrant(self.parent, "shared") as grant:
+            self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o755)
+            self.assertEqual(grant.request(PRIVATE, "/state"), (0, ""))
+            with self.assertRaises(ValueError):
+                grant.request(ACQUIRE, LOCK, True)
+            self.assertFalse(self.lock.exists())
+        self.state.rmdir()
+        with StateGrant(self.parent, "busy") as grant:
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            self.assertEqual(grant.request(ACQUIRE, LOCK), BUSY)
+            self.assertEqual(grant.request(ACQUIRE, LOCK, True), OPEN_ERROR)
+            self.assertFalse(grant.locked)
+        with self.lock.open("r+") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_only_exact_operations_and_virtual_names(self):
+        with StateGrant(self.parent, "private") as grant:
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            for op, path, create in ((EXISTS, str(self.state), False), (MKDIR, "/state/../x", False),
+                                     (ACQUIRE, str(self.lock), True), (ACQUIRE, "/state//.server.lock", True),
+                                     (ACQUIRE, "/state/other", True), (ACQUIRE, LOCK, 1),
+                                     ("file.read", "/state", False), (EXISTS, "/state", True)):
+                with self.subTest(op=op, path=path), self.assertRaises(ValueError):
+                    grant.request(op, path, create)
+            self.assertFalse(list(self.state.iterdir()))
+
+    def test_directory_replacement_and_privacy_change_invalidate_authority(self):
+        with StateGrant(self.parent, "private") as grant:
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            self.state.chmod(0o750)
+            with self.assertRaises(ValueError):
+                grant.request(ACQUIRE, LOCK, True)
+            self.state.rename(self.parent / "retired")
+            with self.assertRaises(ValueError):
+                grant.request(MKDIR, "/state")
+            self.state.mkdir(mode=0o700)
+            with self.assertRaises(ValueError):
+                grant.request(ACQUIRE, LOCK, True)
+            self.assertFalse(self.lock.exists())
+
+    def test_wrong_mode_symlink_hardlink_and_replacement(self):
+        with StateGrant(self.parent, "private") as grant:
+            self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+            target = self.parent / "sentinel"
+            target.write_bytes(b"untouched")
+            self.lock.symlink_to(target)
+            self.assertEqual(grant.request(ACQUIRE, LOCK), OPEN_ERROR)
+            self.lock.unlink()
+            target.chmod(0o600)
+            os.link(target, self.lock)
+            bad = (0, "file.acquire_file_lock: lock file is not private and regular")
+            self.assertEqual(grant.request(ACQUIRE, LOCK), bad)
+            self.lock.unlink()
+            self.lock.touch()
+            self.lock.chmod(0o644)
+            self.assertEqual(grant.request(ACQUIRE, LOCK), bad)
+            self.lock.chmod(0o600)
+            flock = fcntl.flock
+
+            def replace(fd, flags):
+                flock(fd, flags)
+                self.lock.rename(self.state / "retired")
+                self.lock.touch(mode=0o600)
+
+            with patch("fcntl.flock", side_effect=replace):
+                self.assertEqual(grant.request(ACQUIRE, LOCK),
+                                 (0, "file.acquire_file_lock: lock file changed while acquiring"))
+            self.assertFalse(grant.locked)
+            self.assertEqual(target.read_bytes(), b"untouched")
+
+    def test_refuse_ambient_or_preexisting_parent_state(self):
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "unknown")
+        self.parent.chmod(0o755)
+        with self.assertRaises(ValueError), StateGrant(self.parent, "fresh"):
+            pass
+        self.parent.chmod(0o700)
+        self.state.symlink_to(self.parent)
+        with self.assertRaises(ValueError), StateGrant(self.state, "fresh"):
+            pass
+        with self.assertRaises(ValueError), StateGrant(self.parent, "fresh"):
+            pass
+
+    def lock_startup(self, scenario="startup"):
+        grant = self.first_launch.enter_context(StateGrant(self.parent, scenario))
+        self.assertFalse(grant.starting)
+        grant.request(MKDIR, "/state")
+        grant.request(PRIVATE, "/state")
+        for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
+            with self.assertRaises(ValueError):
+                grant.request(op, name)
+        self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
+        self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
+                                                     "relay", "engine", "movie", "health"))
+        return grant
+
+    def probe_catalog(self, scenario="startup"):
+        grant = self.lock_startup(scenario)
+        args = ("/state", identity(self.state), CATALOG)
+        self.assertEqual(grant.request(INSPECT, "/state"), (args[1], ""))
+        self.assertEqual(grant.catalog(PROBE, *args), "missing")
+        return grant, args
+
+    def create_catalog(self, scenario="catalog"):
+        grant, args = self.probe_catalog(scenario)
+        catalog_id = grant.catalog(CREATE, *args)
+        self.assertEqual(catalog_id, identity(self.state / CATALOG))
+        return grant, (CATALOG_PATH, catalog_id, "", 4096)
+
+    def check_missing_pensieve(self, grant):
+        args = ("/state", identity(self.state), "pensieve")
+        with self.assertRaises(ValueError):
+            grant.inspect_pensieve(*args)
+        self.assertEqual(grant.catalog(PROBE, *args), "missing")
+        for wrong in ((args[0], args[1], "other"), (args[0], "0:0", args[2]), ("/", args[1], args[2])):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                grant.inspect_pensieve(*wrong)
+        self.assertEqual(grant.inspect_pensieve(*args), PENSIEVE_ERROR)
+        with self.assertRaises(ValueError):
+            grant.inspect_pensieve(*args)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, *args)
+
+    def test_catalog_seeds_real_entries_and_reads_their_metadata(self):
+        grant, request = self.create_catalog("catalog-seeded")
+        target = self.state / CATALOG
+        marker = target / "marker.txt"
+        archive = target / "archive"
+        self.assertEqual(set(target.iterdir()), {archive, marker})
+        self.assertTrue(stat.S_ISDIR(archive.lstat().st_mode))
+        self.assertTrue(stat.S_ISREG(marker.lstat().st_mode))
+        self.assertEqual(marker.read_bytes(), b"A2E\n")
+        for path in (archive, marker):
+            self.assertEqual(path.lstat().st_mtime_ns, 1_700_000_000_123_000_000)
+        self.assertEqual(grant.list_catalog(*request), [
+            ("archive", "directory", 0, 1_700_000_000_123),
+            ("marker.txt", "file", 4, 1_700_000_000_123),
+        ])
+        self.check_missing_pensieve(grant)
+
+    def test_listing_follows_sdk_name_kind_time_and_size_rules(self):
+        grant, request = self.create_catalog()
+        target = self.state / CATALOG
+        for name in ("β", "Z", "alpha", "a:b", "a\\b", os.fsdecode(b"bad-\xff")):
+            path = target / name
+            path.write_bytes("∑".encode())
+            os.utime(path, ns=(-1, -1))
+        (target / "dir").mkdir()
+        (target / "dir/inner").touch()
+        os.utime(target / "dir", ns=(0, 123_999_999))
+        (target / "link").symlink_to(self.parent)
+        (target / "dangling").symlink_to(self.parent / "nowhere")
+        os.mkfifo(target / "fifo")
+        self.assertEqual(grant.list_catalog(*request), [
+            ("Z", "file", 3, -1), ("alpha", "file", 3, -1),
+            ("dir", "directory", 0, 123), ("β", "file", 3, -1),
+        ])
+
+    def test_catalog_listing_requires_exact_single_use_grant(self):
+        grant, params = self.probe_catalog("catalog")
+        with self.assertRaises(ValueError):
+            grant.list_catalog(CATALOG_PATH, identity(self.state), "", 4096)
+        catalog_id = grant.catalog(CREATE, *params)
+        valid = (CATALOG_PATH, catalog_id, "", 4096)
+        for index, other in ((0, "/state"), (0, CATALOG_PATH + "/"), (1, params[1]), (2, "."),
+                             (2, ".."), (2, "archive"), (3, 0), (3, 4096.0), (3, 4095), (3, 4097)):
+            invalid = list(valid)
+            invalid[index] = other
+            with self.subTest(index=index, other=other), self.assertRaises(ValueError):
+                grant.list_catalog(*invalid)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", params[1], "pensieve")
+        self.assertEqual(grant.list_catalog(*valid), [])
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*valid)
+        self.check_missing_pensieve(grant)
+
+    def test_v4_startup_never_lists_or_probes_pensieve(self):
+        grant, request = self.create_catalog("startup")
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", identity(self.state), "pensieve")
+
+    def test_listing_refuses_replaced_catalog_even_if_guest_supplies_new_identity(self):
+        grant, request = self.create_catalog()
+        target = self.state / CATALOG
+        target.rename(self.state / "retired")
+        target.mkdir(mode=0o700)
+        with patch("os.scandir") as scan:
+            for child in (request[1], identity(target)):
+                with self.subTest(child=child), self.assertRaises(ValueError):
+                    grant.list_catalog(CATALOG_PATH, child, "", 4096)
+            target.rmdir()
+            target.symlink_to(self.state / "retired")
+            with self.assertRaises(ValueError):
+                grant.list_catalog(*request)
+            scan.assert_not_called()
+
+    def test_listing_rechecks_root_lock_and_child_privacy(self):
+        grant, request = self.create_catalog()
+        target = self.state / CATALOG
+        target.chmod(0o755)
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+        target.chmod(0o700)
+        self.lock.rename(self.state / "old-lock")
+        self.lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+        (self.state / "old-lock").replace(self.lock)
+        self.state.rename(self.parent / "retired")
+        self.state.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+
+    def test_listing_rejects_directory_moved_during_enumeration(self):
+        grant, request = self.create_catalog("catalog-seeded")
+        target = self.state / CATALOG
+
+        def replace(directory, limit):
+            entries = _directory_entries(directory, limit)
+            target.rename(self.state / "moved")
+            target.mkdir(mode=0o700)
+            return entries
+
+        with patch("a2e.probe_state._directory_entries", side_effect=replace), self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", identity(self.state), "pensieve")
+
+    def test_listing_enforces_both_raw_and_eligible_entry_limits(self):
+        grant, request = self.create_catalog("catalog-seeded")
+        with self.assertRaisesRegex(ValueError, "entry limit"):
+            _directory_entries(grant._catalog, 1)
+        # The SDK counts both dot entries, including when all other entries
+        # are filtered. Simulate a cap of three by allowing one extra record.
+        with patch("a2e.probe_state._MAX_DIRECTORY_SCAN", 3), self.assertRaisesRegex(ValueError, "scan limit"):
+            grant.list_catalog(*request)
+        with self.assertRaises(ValueError):
+            grant.list_catalog(*request)
+
+    def test_pensieve_cannot_appear_between_probe_and_inspection(self):
+        grant, request = self.create_catalog()
+        self.assertEqual(grant.list_catalog(*request), [])
+        args = ("/state", identity(self.state), "pensieve")
+        self.assertEqual(grant.catalog(PROBE, *args), "missing")
+        (self.state / "pensieve").symlink_to(self.state / CATALOG)
+        with self.assertRaises(ValueError):
+            grant.inspect_pensieve(*args)
+
+    def test_pensieve_dangling_link_is_not_missing(self):
+        grant, request = self.create_catalog()
+        self.assertEqual(grant.list_catalog(*request), [])
+        (self.state / "pensieve").symlink_to(self.parent / "missing")
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", identity(self.state), "pensieve")
+
+    def vendor_grant(self, scenario="catalog"):
+        grant, request = self.create_catalog(scenario)
+        self.assertEqual(len(grant.list_catalog(*request)), 2 if scenario == "catalog-seeded" else 0)
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, VENDOR)
+        self.check_missing_pensieve(grant)
+        (self.parent / "share/antimatter").mkdir(parents=True)
+        return grant
+
+    def test_vendor_and_post_catalog_profile_checks_are_narrow_and_single_use(self):
+        grant = self.vendor_grant()
+        root = identity(self.state)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+        with self.assertRaises(ValueError):
+            grant.read_idle("/state", root, IDLE, 4096)
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, VENDOR + "/..")
+        self.assertEqual(grant.request(INSPECT, VENDOR), (0, VENDOR_ERROR))
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, VENDOR)
+        for child in ("ny-tools.json", "tasks.json"):
+            with self.assertRaises(ValueError):
+                grant.catalog(PROBE, "/state", "0:0", child)
+            self.assertEqual(grant.catalog(PROBE, "/state", root, child), "missing")
+            with self.assertRaises(ValueError):
+                grant.catalog(PROBE, "/state", root, child)
+        for bad in (("/", root, IDLE, 4096), ("/state", root, "../" + IDLE, 4096),
+                    ("/state", "0:0", IDLE, 4096), ("/state", root, IDLE, 4096.0),
+                    ("/state", root, IDLE, 4097), ("/state", root, "tasks.json", 4096)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                grant.read_idle(*bad)
+        self.assertEqual(grant.read_idle("/state", root, IDLE, 4096),
+                         "file.read_rooted_snapshot: cannot open singly linked regular file")
+        with self.assertRaises(ValueError):
+            grant.read_idle("/state", root, IDLE, 4096)
+        self.assertEqual(grant.request(EXISTS, SCHEDULE), (0, ""))
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+        self.assertEqual(set(self.state.iterdir()), {self.state / CATALOG, self.lock})
+
+    def test_vendor_path_cannot_escape_projection_by_symlink(self):
+        grant = self.vendor_grant()
+        other = self.parent / "elsewhere"
+        other.mkdir()
+        (self.parent / "share/antimatter/vendor").symlink_to(other)
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, VENDOR)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+
+    def test_vendor_present_is_not_missing(self):
+        grant = self.vendor_grant()
+        (self.parent / VENDOR.lstrip("/")).mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, VENDOR)
+
+    def test_unexpected_profile_contents_abort_lookup(self):
+        grant = self.vendor_grant()
+        root = identity(self.state)
+        self.assertEqual(grant.request(INSPECT, VENDOR), (0, VENDOR_ERROR))
+        (self.state / "ny-tools.json").write_bytes(b"unrelated")
+        (self.state / "tasks.json").symlink_to(self.state / "missing")
+        os.mkfifo(self.state / IDLE)
+        (self.state / "impulse-schedule.json").mkdir()
+        for name in ("ny-tools.json", "tasks.json"):
+            with self.assertRaises(ValueError):
+                grant.catalog(PROBE, "/state", root, name)
+        with self.assertRaises(ValueError):
+            grant.read_idle("/state", root, IDLE, 4096)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+
+    def test_profile_checks_still_require_original_lock(self):
+        grant = self.vendor_grant()
+        root = identity(self.state)
+        self.assertEqual(grant.request(INSPECT, VENDOR), (0, VENDOR_ERROR))
+        self.lock.rename(self.state / "old-lock")
+        self.lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, "ny-tools.json")
+        with self.assertRaises(ValueError):
+            grant.read_idle("/state", root, IDLE, 4096)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+
+    def journal_grant(self, scenario="catalog"):
+        grant = self.vendor_grant(scenario)
+        root = identity(self.state)
+        self.assertEqual(grant.request(INSPECT, VENDOR), (0, VENDOR_ERROR))
+        for name in ("ny-tools.json", "tasks.json"):
+            self.assertEqual(grant.catalog(PROBE, "/state", root, name), "missing")
+        grant.read_idle("/state", root, IDLE, 4096)
+        with self.assertRaises(ValueError):
+            grant.journal_ready()
+        self.assertEqual(grant.request(EXISTS, SCHEDULE), (0, ""))
+        args = ("/state", root, SETTINGS)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, *args)
+        grant.journal_ready()
+        with self.assertRaises(ValueError):
+            grant.journal_ready()
+        return grant, args
+
+    def settings_grant(self, scenario="catalog"):
+        grant, args = self.journal_grant(scenario)
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertEqual(grant.catalog(PROBE, *args), "missing")
+        target = self.state / SETTINGS
+        self.assertEqual(grant.catalog(CREATE, *args), identity(target))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+        with self.assertRaises(ValueError):
+            grant.request(PRIVATE, SETTINGS_PATH)
+        self.assertEqual(grant.catalog(INSPECT_CHILD, *args), identity(target))
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK)
+        self.assertEqual(grant.request(PRIVATE, SETTINGS_PATH), (1, ""))
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        self.assertFalse(grant.settings_locked)
+        return grant
+
+    def test_both_locks_are_real_and_released_together(self):
+        grant = self.settings_grant("catalog-seeded")
+        self.assertEqual(grant.request(ACQUIRE, SETTINGS_LOCK), OPEN_ERROR)
+        token, error = grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        self.assertEqual(error, "")
+        self.assertGreater(token, 0)
+        self.assertTrue(grant.settings_locked)
+        self.assertTrue(grant.locked)
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        target = self.state / SETTINGS
+        lock = target / "settings.lock"
+        self.assertEqual(set(target.iterdir()), {lock})
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+        # Keep independent descriptors open over teardown to check the
+        # actual inode locks after the grant and temporary paths are gone.
+        with self.lock.open("r+") as server, lock.open("r+") as settings:
+            for fd in (server, settings):
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.doCleanups()
+            self.assertFalse(grant.locked)
+            self.assertFalse(grant.settings_locked)
+            for fd in (server, settings):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_failed_profile_read_never_qualifies_journal(self):
+        grant = self.vendor_grant()
+        root = identity(self.state)
+        grant.request(INSPECT, VENDOR)
+        for name in ("ny-tools.json", "tasks.json"):
+            grant.catalog(PROBE, "/state", root, name)
+        grant.read_idle("/state", root, IDLE, 4096)
+        (self.state / "impulse-schedule.json").touch()
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, SCHEDULE)
+        with self.assertRaises(ValueError):
+            grant.journal_ready()
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, SETTINGS)
+
+    def test_settings_cannot_replace_a_raced_entry(self):
+        grant, args = self.journal_grant()
+        self.assertEqual(grant.catalog(PROBE, *args), "missing")
+        target = self.state / SETTINGS
+        before = []
+
+        def race(fd):
+            target.mkdir(mode=0o700)
+            before.append(identity(target))
+
+        with patch("os.fsync", side_effect=race), self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertEqual(before, [identity(target)])
+        self.assertFalse(grant.settings_locked)
+
+    def test_settings_inspection_requires_the_published_inode(self):
+        grant, args = self.journal_grant()
+        grant.catalog(PROBE, *args)
+        grant.catalog(CREATE, *args)
+        target = self.state / SETTINGS
+        target.rename(self.state / "moved")
+        target.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            grant.catalog(INSPECT_CHILD, *args)
+        with self.assertRaises(ValueError):
+            grant.request(PRIVATE, SETTINGS_PATH)
+
+    def test_settings_lock_does_not_adopt_an_existing_file(self):
+        grant = self.settings_grant()
+        (self.state / SETTINGS / "settings.lock").touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK)
+        self.assertFalse(grant.settings_locked)
+
+    def test_settings_lock_creation_cannot_clobber_a_raced_symlink(self):
+        grant = self.settings_grant()
+        self.assertEqual(grant.request(ACQUIRE, SETTINGS_LOCK), OPEN_ERROR)
+        link = self.state / SETTINGS / "settings.lock"
+        link.symlink_to(self.lock)
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(grant.settings_locked)
+        self.assertTrue(grant.locked)
+
+    def test_settings_locked_rechecks_grant_identities(self):
+        grant = self.settings_grant()
+        grant.request(ACQUIRE, SETTINGS_LOCK)
+        self.assertEqual(grant.request(ACQUIRE, SETTINGS_LOCK, True)[1], "")
+        self.assertTrue(grant.settings_locked)
+        target = self.state / SETTINGS
+        for path in (target / "settings.lock", self.lock):
+            path.rename(self.parent / "old")
+            path.touch(mode=0o600)
+            self.assertFalse(grant.settings_locked)
+            (self.parent / "old").replace(path)
+            self.assertTrue(grant.settings_locked)
+        target.chmod(0o750)
+        self.assertFalse(grant.settings_locked)
+        target.chmod(0o700)
+        target.rename(self.state / "retired")
+        target.mkdir(mode=0o700)
+        self.assertFalse(grant.settings_locked)
+
+    def locked_store(self, scenario="settings"):
+        grant = self.settings_grant(scenario)
+        self.assertEqual(grant.request(ACQUIRE, SETTINGS_LOCK), OPEN_ERROR)
+        self.settings_token, error = grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        self.assertEqual(error, "")
+        self.store = self.state / SETTINGS / "settings.bin"
+        return grant
+
+    def create_store(self, scenario="settings"):
+        grant = self.locked_store(scenario)
+        self.assertEqual(grant.settings_digest(INITIAL_BODY), INITIAL_STORE[-64:].decode())
+        self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False), (1, ""))
+        return grant
+
+    def verify_initial_store(self, grant):
+        self.assertEqual(grant.private_settings(STORE_PATH), (1, ""))
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), INITIAL_STORE)
+        for data in (INITIAL_BODY, INITIAL_STORE):
+            self.assertEqual(grant.settings_digest(data), sha256(data).hexdigest())
+
+    def prepare_migration(self, grant):
+        self.verify_initial_store(grant)
+        for data in (MIGRATION_BODY, MIGRATION_STORE):
+            self.assertEqual(grant.settings_digest(data), sha256(data).hexdigest())
+        self.assertEqual(grant.request(PRIVATE, SETTINGS_PATH), (1, ""))
+        self.assertEqual(grant.private_settings(STORE_PATH), (1, ""))
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), INITIAL_STORE)
+        self.assertEqual(grant.settings_digest(INITIAL_STORE), sha256(INITIAL_STORE).hexdigest())
+
+    def assert_snapshot(self, grant, data):
+        self.assertEqual(set(p.name for p in self.store.parent.iterdir()), {"settings.lock", "settings.bin"})
+        info = self.store.lstat()
+        self.assertEqual(info.st_mode, stat.S_IFREG | 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertEqual(info.st_uid, os.geteuid())
+        self.assertEqual(self.store.read_bytes(), data)
+        self.assertEqual(data[-64:], sha256(data[:-64]).hexdigest().encode())
+        self.assertEqual(grant.settings_evidence(), {"private": True, "lock_held": True,
+                         "published_bytes": len(data), "published_sha256": sha256(data).hexdigest(),
+                         "checksum_verified": True})
+
+    def test_settings_initialization_and_migration_match_linux(self):
+        grant = self.locked_store()
+        self.assertEqual(INITIAL_BODY, b"ADKS1\x00")
+        self.assertEqual(len(INITIAL_STORE), 70)
+        self.assertEqual(len(MIGRATION_STORE), 176)
+        self.assertEqual(sha256(MIGRATION_STORE).hexdigest(),
+                         "b55fb544df4339410482a5c21160fa86da903052e3e28c0281e0c9d066fbf9af")
+        sync, write, barriers = os.fsync, os.write, []
+
+        def record(fd):
+            barriers.append(os.fstat(fd))
+            sync(fd)
+
+        def short_write(fd, data):
+            return write(fd, data[:13])
+
+        with patch("os.fsync", side_effect=record), patch("os.write", side_effect=short_write):
+            grant.settings_digest(INITIAL_BODY)
+            self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False), (1, ""))
+            self.assert_snapshot(grant, INITIAL_STORE)
+            old = self.store.stat()
+            self.prepare_migration(grant)
+            with self.store.open("rb") as pinned:
+                self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True), (1, ""))
+                self.assertEqual(pinned.read(), INITIAL_STORE)
+            self.assert_snapshot(grant, MIGRATION_STORE)
+            self.assertFalse(os.path.samestat(old, self.store.stat()))
+            self.assertEqual(len(barriers), 4)
+            directory = self.store.parent.stat()
+            for synced, entry in zip(barriers, (old, directory, self.store.stat(), directory)):
+                self.assertTrue(os.path.samestat(synced, entry))
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, MIGRATION_STORE, True)
+        with self.assertRaises(ValueError):
+            grant.settings_digest(INITIAL_BODY)
+        self.doCleanups()
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def test_catalog_cannot_request_settings_operations(self):
+        grant = self.locked_store("catalog")
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(self.settings_token)
+        with self.assertRaises(ValueError):
+            grant.settings_digest(INITIAL_BODY)
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+        with self.assertRaises(ValueError):
+            grant.private_settings(STORE_PATH)
+        with self.assertRaises(ValueError):
+            grant.read_settings(STORE_PATH, 262144)
+        self.assertFalse(self.store.exists())
+
+    def test_settings_lock_query_checks_token_phase_and_lifetime(self):
+        grant = self.create_store()
+        token = self.settings_token
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(token)
+        self.verify_initial_store(grant)
+        for invalid in (True, False, None, 0, -1, float(token), str(token), token - 1, token + 1):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                grant.settings_lock_held(invalid)
+        self.assertEqual(grant.settings_lock_held(token), (1, ""))
+        self.assertEqual(grant.settings_lock_held(token), (1, ""))
+        grant.settings_digest(MIGRATION_BODY)
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(token)
+        self.doCleanups()
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(token)
+
+    def test_settings_lock_query_checks_replacement_and_closed_grant(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True), (1, ""))
+        self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+        lock = self.store.parent / "settings.lock"
+        lock.rename(self.parent / "retired")
+        lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(self.settings_token)
+        (self.parent / "retired").replace(lock)
+        self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+        self.doCleanups()
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(self.settings_token)
+
+    def test_settings_lock_check_cannot_reacquire_or_adopt_another_descriptor(self):
+        grant = self.create_store()
+        self.verify_initial_store(grant)
+        fcntl.flock(grant._settings_lock, fcntl.LOCK_UN)
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(self.settings_token)
+        with (self.store.parent / "settings.lock").open("r+") as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token)
+            with self.assertRaises(ValueError):
+                grant.settings_evidence()
+
+    def test_settings_lock_check_requires_both_kernel_write_locks(self):
+        grant = self.create_store()
+        self.verify_initial_store(grant)
+        self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+        for fd in (grant._lock, grant._settings_lock):
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.object(Path, "read_text", side_effect=PermissionError("no fdinfo")):
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token)
+
+    def test_settings_only_accept_the_expected_payload_and_order(self):
+        grant = self.locked_store()
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        for data in (b"", MIGRATION_BODY, INITIAL_STORE, bytearray(INITIAL_BODY)):
+            with self.assertRaises(ValueError):
+                grant.settings_digest(data)
+        grant.settings_digest(INITIAL_BODY)
+        for args in ((STORE_PATH + "/..", INITIAL_STORE, False), (SETTINGS_LOCK, INITIAL_STORE, False),
+                     (STORE_PATH, INITIAL_STORE, 0), (STORE_PATH, INITIAL_STORE, True),
+                     (STORE_PATH, INITIAL_STORE[:-1], False), (STORE_PATH, MIGRATION_STORE, False),
+                     (STORE_PATH, bytearray(INITIAL_STORE), False)):
+            with self.assertRaises(ValueError):
+                grant.write_settings(*args)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False), (1, ""))
+        with self.assertRaises(ValueError):
+            grant.read_settings(STORE_PATH, 262144)
+        with self.assertRaises(ValueError):
+            grant.private_settings(SETTINGS_LOCK)
+        grant.private_settings(STORE_PATH)
+        for args in ((STORE_PATH, 262144.0), (STORE_PATH, 1), (SETTINGS_LOCK, 262144)):
+            with self.assertRaises(ValueError):
+                grant.read_settings(*args)
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), INITIAL_STORE)
+        with self.assertRaises(ValueError):
+            grant.read_settings(STORE_PATH, 262144)
+        with self.assertRaises(ValueError):
+            grant.settings_digest(MIGRATION_BODY)
+
+    def test_settings_exclusive_create_does_not_adopt_an_existing_snapshot(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        self.store.write_bytes(MIGRATION_STORE)
+        old = self.store.stat()
+        self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False), CREATE_ERROR)
+        self.assertEqual(self.store.read_bytes(), MIGRATION_STORE)
+        self.assertTrue(os.path.samestat(old, self.store.stat()))
+        self.assertEqual(len(list(self.store.parent.iterdir())), 2)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def test_settings_raced_dangling_link_blocks_publication(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        target = self.parent / "missing"
+        link = os.link
+
+        def race(*args, **kwargs):
+            self.store.symlink_to(target)
+            link(*args, **kwargs)
+
+        with patch("os.link", side_effect=race):
+            self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False), CREATE_ERROR)
+        self.assertEqual(self.store.readlink(), target)
+        self.assertFalse(target.exists())
+        self.assertEqual(len(list(self.store.parent.iterdir())), 2)
+
+    def test_settings_detect_same_bytes_at_a_different_inode(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        self.store.rename(self.parent / "previous")
+        self.store.write_bytes(INITIAL_STORE)
+        self.store.chmod(0o600)
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, MIGRATION_STORE, True)
+        self.assertEqual(self.store.read_bytes(), INITIAL_STORE)
+        self.assertEqual(len(list(self.store.parent.iterdir())), 2)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def test_settings_reject_changed_contents_permissions_and_links(self):
+        grant = self.create_store()
+        for mode in (0o644, 0o400):
+            self.store.chmod(mode)
+            with self.assertRaises(ValueError):
+                grant.settings_evidence()
+        self.store.chmod(0o600)
+        alias = self.parent / "alias"
+        alias.hardlink_to(self.store)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        alias.unlink()
+        self.store.write_bytes(INITIAL_STORE[:-1] + b"x")
+        with self.assertRaises(ValueError):
+            grant.private_settings(STORE_PATH)
+
+    def test_settings_staging_sync_failure_preserves_old_generation(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        with patch("os.fsync", side_effect=OSError("disk full")):
+            self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True),
+                             (0, "file.write_bytes_durable: staging flush failed"))
+        self.assert_snapshot(grant, INITIAL_STORE)
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, MIGRATION_STORE, True)
+
+    def test_settings_failed_rename_leaves_initial_store_intact(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        before = self.store.stat()
+        with patch("os.replace", side_effect=OSError("rename failed")):
+            self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True),
+                             (0, "file.write_bytes_durable: cannot publish staging file"))
+        self.assertTrue(os.path.samestat(before, self.store.stat()))
+        self.assert_snapshot(grant, INITIAL_STORE)
+
+    def test_settings_directory_sync_failure_leaves_new_file_visible_without_success(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        sync = os.fsync
+
+        def fail_directory(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("lost directory flush")
+            sync(fd)
+
+        with patch("os.fsync", side_effect=fail_directory):
+            self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True), UNCERTAIN)
+        self.assertEqual(self.store.read_bytes(), MIGRATION_STORE)
+        self.assertEqual(len(list(self.store.parent.iterdir())), 2)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, MIGRATION_STORE, True)
+
+    def test_settings_staging_substitution_is_not_removed_or_published(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        sync = os.fsync
+
+        def substitute(fd):
+            sync(fd)
+            stage, = self.store.parent.glob(".settings-*")
+            stage.rename(self.parent / "old-stage")
+            stage.write_bytes(b"other")
+
+        with patch("os.fsync", side_effect=substitute), self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+        self.assertFalse(self.store.exists())
+        survivor, = self.store.parent.glob(".settings-*")
+        self.assertEqual(survivor.read_bytes(), b"other")
+
+    def test_settings_verify_the_published_name_after_directory_sync(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        sync = os.fsync
+
+        def swap_published(fd):
+            sync(fd)
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.store.rename(self.parent / "published")
+                self.store.write_bytes(INITIAL_STORE)
+                self.store.chmod(0o600)
+
+        with patch("os.fsync", side_effect=swap_published), self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        self.assertEqual((self.parent / "published").read_bytes(), INITIAL_STORE)
+        self.assertEqual(self.store.read_bytes(), INITIAL_STORE)
+
+    def test_settings_zero_write_never_publishes_partial_bytes(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        with patch("os.write", return_value=0):
+            self.assertEqual(grant.write_settings(STORE_PATH, INITIAL_STORE, False),
+                             (0, "file.write_bytes_durable: staging write failed"))
+        self.assertFalse(self.store.exists())
+        self.assertEqual(len(list(self.store.parent.iterdir())), 1)
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+
+    def test_settings_recheck_lock_at_publication(self):
+        grant = self.locked_store()
+        grant.settings_digest(INITIAL_BODY)
+        sync = os.fsync
+
+        def replace_lock(fd):
+            sync(fd)
+            name = self.store.parent / "settings.lock"
+            name.rename(self.parent / "original-lock")
+            name.touch(mode=0o600)
+
+        with patch("os.fsync", side_effect=replace_lock), self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, INITIAL_STORE, False)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(len(list(self.store.parent.iterdir())), 1)
+
+    def relay_grant(self, scenario="relay"):
+        grant = self.create_store(scenario)
+        self.prepare_migration(grant)
+        with self.assertRaises(ValueError):
+            grant.relay_ready()
+        self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True), (1, ""))
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                grant.relay_ready()
+            self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+        return grant
+
+    def relay_files(self, grant):
+        grant.relay_ready()
+        self.assertEqual(grant.request(PRIVATE, "/runtime"), (1, ""))
+        self.assertEqual(grant.request(INSPECT, "/runtime"), (identity(self.parent / "runtime"), ""))
+        for base in ("/home/Desktop", "/home"):
+            self.assertEqual(grant.request(EXECUTABLE, base + "/exec-nil-framework/sdk/nilcompiler"), (0, ""))
+        self.assertEqual(grant.request(EXISTS, "/state/model-download-location"), (0, ""))
+        self.assertEqual(grant.settings_digest(b"/state"), sha256(b"/state").hexdigest())
+        self.assertEqual(grant.request(EXISTS, "/state/goetic-preferences.json"), (0, ""))
+
+    def test_settings_does_not_grant_relay_entropy(self):
+        grant = self.relay_grant("settings")
+        with self.assertRaises(ValueError):
+            grant.relay_ready()
+        self.assertFalse((self.parent / "runtime").exists())
+
+    def test_relay_is_bounded_in_both_processes(self):
+        grant = self.relay_grant()
+        self.relay_files(grant)
+        with self.assertRaises(ValueError):
+            grant.relay_ready()
+        with self.assertRaises(ValueError):
+            grant.settings_lock_held(self.settings_token)
+        grant.relay_search()
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        grant.relay_search()
+        grant.relay_search()
+        with self.assertRaises(ValueError):
+            grant.relay_search()
+        evidence = grant.settings_evidence()
+        self.first_launch.close()
+        with patch("os.write", side_effect=AssertionError("unexpected restart write")), grant.reopen() as second:
+            token = self.lock_existing_settings(second)
+            second.private_settings(STORE_PATH)
+            second.read_settings(STORE_PATH, 262144)
+            second.settings_digest(MIGRATION_BODY)
+            second.settings_digest(MIGRATION_STORE)
+            for _ in range(5):
+                second.settings_lock_held(token)
+            self.relay_files(second)
+            self.assertEqual(second.settings_evidence(), evidence)
+
+    def test_relay_pins_the_runtime_across_teardown(self):
+        grant = self.relay_grant()
+        self.relay_files(grant)
+        grant.settings_evidence()
+        self.first_launch.close()
+        (self.parent / "runtime").rename(self.parent / "old")
+        (self.parent / "runtime").mkdir(mode=0o700)
+        with self.assertRaises(ValueError), grant.reopen():
+            pass
+
+    def test_relay_rejects_substitutions_and_out_of_order_requests(self):
+        grant = self.relay_grant()
+        grant.relay_ready()
+        for op, path in ((PRIVATE, "/home"), (INSPECT, "/runtime"), (PRIVATE, "/runtime/."),
+                         (EXISTS, "/state/model-download-location"), (EXECUTABLE, "/usr/bin/git")):
+            with self.assertRaises(ValueError):
+                grant.request(op, path)
+        with self.assertRaises(ValueError):
+            grant.relay_search()
+        with self.assertRaises(ValueError):
+            grant.settings_digest(b"/state")
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        (self.parent / "home/Desktop").symlink_to(self.state)
+        with self.assertRaises(ValueError):
+            grant.request(PRIVATE, "/runtime")
+
+    def test_relay_rechecks_settings_and_missing_entries(self):
+        grant = self.relay_grant()
+        grant.relay_ready()
+        grant.request(PRIVATE, "/runtime")
+        grant.request(INSPECT, "/runtime")
+        for base in ("/home/Desktop", "/home"):
+            grant.request(EXECUTABLE, base + "/exec-nil-framework/sdk/nilcompiler")
+        (self.state / "model-download-location").symlink_to(self.parent / "absent")
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/model-download-location")
+        (self.state / "model-download-location").unlink()
+        self.store.write_bytes(INITIAL_STORE)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/model-download-location")
+
+    def engine_grant(self, scenario="engine"):
+        grant = self.relay_grant(scenario)
+        self.relay_files(grant)
+        for _ in range(3):
+            with self.assertRaises(ValueError):
+                grant.settings_digest(b"/state")
+            grant.relay_search()
+        self.assertTrue(grant.engine_active)
+        self.assertEqual(grant.settings_digest(b"/state"), sha256(b"/state").hexdigest())
+        return grant
+
+    def missing_beholdd(self, grant):
+        self.assertEqual(grant.request(EXECUTABLE, "/state/vendor/beholdd/bin/beholdd"), (0, ""))
+        with patch("os.path.lexists", return_value=False) as check:
+            for path in ("/usr/bin/beholdd", "/bin/beholdd"):
+                self.assertEqual(grant.request(EXECUTABLE, path), (0, ""))
+                check.assert_called_with(path)
+        self.assertEqual(grant.request(EXISTS, "/home/.beholdd/config.v2.yaml"), (0, ""))
+
+    def engine_tools(self, scenario="engine"):
+        grant = self.engine_grant(scenario)
+        self.missing_beholdd(grant)
+        self.assertEqual(grant.engine_manifest("/state/vendor/beholdd/manifest.json", 65536),
+                         (0, "file.read_regular_bytes: cannot open a no-follow regular file"))
+        self.assertEqual(grant.request(EXISTS, "/state/vendor/beholdd/share/config.example.yaml"), (0, ""))
+        self.assertEqual(grant.request(EXISTS, "/state/vulkan-workload-selection.json"), (0, ""))
+        return grant
+
+    def movie_grant(self, scenario="movie"):
+        grant = self.engine_tools(scenario)
+        with patch("os.path.isfile", return_value=True), patch("os.access", return_value=True):
+            for name in ("git", "gh"):
+                self.assertEqual(grant.request(EXECUTABLE, "/usr/bin/" + name), (1, ""))
+        for kind in ("image", "audio"):
+            self.assertEqual(grant.request(EXISTS, f"/state/{kind}-generation.json"), (0, ""))
+        return grant
+
+    def profile_grant(self, scenario="movie"):
+        grant = self.movie_grant(scenario)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/movie-comfy-binding.json")
+        for kind in ("generator", "comfy", "video-endpoint"):
+            self.assertEqual(grant.request(EXISTS, f"/state/movie-{kind}-binding.json"), (0, ""))
+        root = identity(self.state)
+        for child in ("universes", "node-agent"):
+            self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+            for wrong_id, path in ((root, "other"), ("1:2", child), (root, "../" + child)):
+                with self.assertRaises(ValueError):
+                    grant.catalog(PROBE, "/state", wrong_id, path)
+            with self.assertRaises(ValueError):
+                grant.request(PROBE, "/state/" + child)
+            self.assertEqual(grant.catalog(PROBE, "/state", root, child), "missing")
+            grant.movie_event("std_time.now")
+            if child == "universes":
+                for path in ("desktop-avatar", "features"):
+                    self.assertEqual(grant.request(EXISTS, f"/state/{path}.json"), (0, ""))
+                self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+        self.assertEqual(grant.request(EXISTS, "/state/local-providers.json"), (0, ""))
+        for _ in range(4):
+            grant.movie_event("std_time.now")
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.next_ready")
+        return grant
+
+    def test_movie_requires_ordered_absences_and_a_verified_profile(self):
+        grant = self.profile_grant()
+        grant.movie_event("net.wait")
+        grant.movie_event("net.next_ready")
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        for _ in range(6):
+            grant.movie_event("std_time.now")
+        self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+
+    def test_health_requires_ordered_socket_work_and_live_locks(self):
+        grant = self.profile_grant("health")
+        now = "std_time.now"
+        for op in ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
+                   "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
+                   "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
+                   "net.received", now, "net.next_ready", now, now, "net.send_some", now,
+                   "net.unwatch", "net.close", *([now] * 5)):
+            with self.assertRaises(ValueError):
+                grant.settings_evidence()
+            with self.assertRaises(ValueError):
+                grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
+            grant.movie_event(op)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+
+    def test_health_cannot_advance_after_lock_replacement(self):
+        grant = self.profile_grant("health")
+        grant.movie_event("net.wait")
+        lock = self.state / SETTINGS / "settings.lock"
+        lock.unlink()
+        lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.next_ready")
+
+    def test_movie_does_not_follow_preference_symlinks(self):
+        grant = self.movie_grant()
+        name = "movie-generator-binding.json"
+        (self.state / name).symlink_to("missing")
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/" + name)
+
+    def test_engine_rejects_wrong_manifest_and_out_of_order_reads(self):
+        grant = self.engine_grant()
+        path = "/state/vendor/beholdd/manifest.json"
+        with self.assertRaises(ValueError):
+            grant.engine_manifest(path, 65536)
+        self.missing_beholdd(grant)
+        for name, limit in ((path, True), (path, 65535), (path, 65537), (STORE_PATH, 65536),
+                            (path + "/..", 65536), ("/home/manifest.json", 65536)):
+            with self.subTest(name=name, limit=limit), self.assertRaises(ValueError):
+                grant.engine_manifest(name, limit)
+        with self.assertRaises(ValueError):
+            grant.request("file.read_regular_bytes", path)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        (self.state / "vendor").symlink_to(self.parent)
+        with self.assertRaises(ValueError):
+            grant.engine_manifest(path, 65536)
+
+    def test_engine_never_follows_replaced_vendor_or_exposes_real_install(self):
+        grant = self.engine_grant()
+        with self.assertRaises(ValueError):
+            grant.request(EXECUTABLE, "/usr/bin/beholdd")
+        self.assertEqual(grant.request(EXECUTABLE, "/state/vendor/beholdd/bin/beholdd"), (0, ""))
+        with patch("os.path.lexists", return_value=True), self.assertRaises(ValueError):
+            grant.request(EXECUTABLE, "/usr/bin/beholdd")
+        with self.assertRaises(ValueError):
+            grant.request(EXECUTABLE, "/bin/beholdd")
+
+    def test_engine_metadata_only_and_no_fallback_after_match(self):
+        grant = self.engine_tools()
+        with patch("os.path.isfile", return_value=True), patch("os.access", return_value=True) as access:
+            for name in ("git", "gh"):
+                for wrong in ("/bin/" + name, "/usr/bin/../bin/" + name, "/usr/local/bin/" + name):
+                    with self.assertRaises(ValueError):
+                        grant.request(EXECUTABLE, wrong)
+                self.assertEqual(grant.request(EXECUTABLE, "/usr/bin/" + name), (1, ""))
+                access.assert_called_with("/usr/bin/" + name, os.X_OK, effective_ids=True)
+                with self.assertRaises(ValueError):
+                    grant.request(EXECUTABLE, "/bin/" + name)
+            self.assertEqual(access.call_count, 2)
+        for path in ("/state/image-generation.json", "/state/audio-generation.json"):
+            self.assertEqual(grant.request(EXISTS, path), (0, ""))
+        self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/audio-generation.json")
+        self.first_launch.close()
+        with grant.reopen() as second:
+            self.assertFalse(second.engine_active)
+            with self.assertRaises(ValueError):
+                second.engine_manifest("/state/vendor/beholdd/manifest.json", 65536)
+
+    def test_engine_checks_bin_only_after_missing_or_non_executable_tool(self):
+        grant = self.engine_tools()
+        with patch("os.path.isfile", side_effect=[True, True, False, False]), \
+                patch("os.access", side_effect=[False, True]):
+            self.assertEqual(grant.request(EXECUTABLE, "/usr/bin/git"), (0, ""))
+            with self.assertRaises(ValueError):
+                grant.request(EXECUTABLE, "/usr/bin/gh")
+            self.assertEqual(grant.request(EXECUTABLE, "/bin/git"), (1, ""))
+            self.assertEqual(grant.request(EXECUTABLE, "/usr/bin/gh"), (0, ""))
+            self.assertEqual(grant.request(EXECUTABLE, "/bin/gh"), (0, ""))
+        self.assertEqual(grant.request(EXISTS, "/state/image-generation.json"), (0, ""))
+        (self.state / "audio-generation.json").touch()
+        with self.assertRaises(ValueError):
+            grant.request(EXISTS, "/state/audio-generation.json")
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def finish_first_launch(self):
+        grant = self.create_store()
+        self.prepare_migration(grant)
+        self.assertEqual(grant.write_settings(STORE_PATH, MIGRATION_STORE, True), (1, ""))
+        self.first_evidence = grant.settings_evidence()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+        self.first_launch.close()
+        self.assertFalse(grant.settings_locked)
+        return grant
+
+    def lock_existing_settings(self, grant):
+        self.assertEqual(grant.request(EXISTS, "/state"), (0, ""))
+        self.assertEqual(grant.request(MKDIR, "/state"),
+                         (0, "file.create_private_directory: entry already exists"))
+        self.assertEqual(grant.request(PRIVATE, "/state"), (1, ""))
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, LOCK, True)
+        self.assertEqual(grant.request(ACQUIRE, LOCK)[1], "")
+        root = identity(self.state)
+        self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+        args = ("/state", root, CATALOG)
+        self.assertEqual(grant.catalog(PROBE, *args), "directory")
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertEqual(grant.request(PRIVATE, CATALOG_PATH), (1, ""))
+        folder = identity(self.state / CATALOG)
+        self.assertEqual(grant.request(INSPECT, CATALOG_PATH), (folder, ""))
+        self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+        self.assertEqual(grant.list_catalog(CATALOG_PATH, folder, "", 4096), [])
+        self.check_missing_pensieve(grant)
+        self.assertEqual(grant.request(INSPECT, VENDOR), (0, VENDOR_ERROR))
+        for name in ("ny-tools.json", "tasks.json"):
+            self.assertEqual(grant.catalog(PROBE, "/state", root, name), "missing")
+        grant.read_idle("/state", root, IDLE, 4096)
+        self.assertEqual(grant.request(EXISTS, SCHEDULE), (0, ""))
+        grant.journal_ready()
+        args = ("/state", root, SETTINGS)
+        self.assertEqual(grant.catalog(PROBE, *args), "directory")
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertEqual(grant.catalog(INSPECT_CHILD, *args), identity(self.state / SETTINGS))
+        self.assertEqual(grant.request(PRIVATE, SETTINGS_PATH), (1, ""))
+        with self.assertRaises(ValueError):
+            grant.request(ACQUIRE, SETTINGS_LOCK, True)
+        token, error = grant.request(ACQUIRE, SETTINGS_LOCK)
+        self.assertEqual(error, "")
+        self.assertNotEqual(token, self.settings_token)
+        return token
+
+    def test_settings_restart_requires_a_completed_closed_migration(self):
+        with self.assertRaises(ValueError), StateGrant(self.parent, "settings-reopen"):
+            pass
+        first = self.create_store()
+        self.assertEqual(first.settings_evidence()["published_bytes"], 70)
+        self.first_launch.close()
+        with self.assertRaises(ValueError):
+            first.reopen()
+        with self.assertRaises(ValueError), StateGrant(self.parent, "settings-reopen"):
+            pass
+
+    def test_settings_restart_reacquires_locks_and_verifies_existing_store_without_writes(self):
+        first = self.finish_first_launch()
+        second = first.reopen()
+        with self.assertRaises(ValueError):
+            first.reopen()
+        with patch("os.write", side_effect=AssertionError("unexpected write")), \
+                patch("os.mkdir", side_effect=AssertionError("unexpected mkdir")), second:
+            token = self.lock_existing_settings(second)
+            with self.assertRaises(ValueError):
+                second.settings_evidence()
+            with self.assertRaises(ValueError):
+                second.settings_lock_held(token)
+            self.assertEqual(second.private_settings(STORE_PATH), (1, ""))
+            self.assertEqual(second.read_settings(STORE_PATH, 262144), MIGRATION_STORE)
+            with self.assertRaises(ValueError):
+                second.settings_digest(INITIAL_BODY)
+            self.assertEqual(second.settings_digest(MIGRATION_BODY), MIGRATION_STORE[-64:].decode())
+            self.assertEqual(second.settings_digest(MIGRATION_STORE), self.first_evidence["published_sha256"])
+            with self.assertRaises(ValueError):
+                second.settings_lock_held(self.settings_token)
+            with self.assertRaises(ValueError):
+                first.settings_lock_held(token)
+            with self.assertRaises(ValueError):
+                second.request("file.release_file_lock", str(token))
+            for _ in range(5):
+                self.assertEqual(second.settings_lock_held(token), (1, ""))
+            for data, replace in ((INITIAL_STORE, False), (MIGRATION_STORE, True)):
+                with self.assertRaises(ValueError):
+                    second.write_settings(STORE_PATH, data, replace)
+            self.assertEqual(second.settings_evidence(), self.first_evidence)
+            with (self.store.parent / "settings.lock").open("r+") as lock, self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(ValueError):
+            second.settings_lock_held(token)
+        with self.assertRaises(ValueError):
+            second.reopen()
+        with self.assertRaises(ValueError), second:
+            pass
+
+    def test_settings_restart_rejects_replaced_store_with_identical_bytes(self):
+        second = self.finish_first_launch().reopen()
+        self.store.rename(self.state / "previous")
+        self.store.write_bytes(MIGRATION_STORE)
+        self.store.chmod(0o600)
+        with self.assertRaises(ValueError), second:
+            pass
+        self.assertEqual(self.store.read_bytes(), MIGRATION_STORE)
+
+    def test_settings_restart_rejects_lost_lock_without_recreation(self):
+        second = self.finish_first_launch().reopen()
+        lock = self.store.parent / "settings.lock"
+        lock.unlink()
+        with self.assertRaises(ValueError), second:
+            pass
+        self.assertFalse(lock.exists())
+
+    def test_settings_restart_rejects_changed_file_before_read(self):
+        with self.finish_first_launch().reopen() as second:
+            self.lock_existing_settings(second)
+            self.assertEqual(second.private_settings(STORE_PATH), (1, ""))
+            self.store.write_bytes(MIGRATION_STORE[:-1] + b"x")
+            with self.assertRaises(ValueError):
+                second.read_settings(STORE_PATH, 262144)
+
+    def test_settings_restart_rejects_changed_catalog(self):
+        second = self.finish_first_launch().reopen()
+        (self.state / CATALOG / "unexpected").touch()
+        with self.assertRaises(ValueError), second:
+            pass
+
+    def test_settings_restart_does_not_adopt_a_busy_server_lock(self):
+        second = self.finish_first_launch().reopen()
+        with self.lock.open("r+") as contender, second:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(second.request(PRIVATE, "/state"), (1, ""))
+            self.assertEqual(second.request(ACQUIRE, LOCK), BUSY)
+            self.assertFalse(second.locked)
+
+    def test_settings_restart_refuses_substituted_root_and_symlink(self):
+        second = self.finish_first_launch().reopen()
+        self.state.rename(self.parent / "original")
+        self.state.symlink_to(self.parent / "original", target_is_directory=True)
+        with self.assertRaises(ValueError), second:
+            pass
+        self.assertTrue(self.state.is_symlink())
+
+    def test_startup_executable_checks_and_verified_publication(self):
+        grant, args = self.probe_catalog()
+        for path in ("/usr/bin/git", "/bin/git"):
+            expected = os.path.isfile(path) and os.access(path, os.X_OK, effective_ids=True)
+            self.assertEqual(grant.request(EXECUTABLE, path), (int(expected), ""))
+        for op, name in ((EXECUTABLE, "/usr/bin/sh"), (EXECUTABLE, "git"), (INSPECT, str(self.state))):
+            with self.assertRaises(ValueError):
+                grant.request(op, name)
+        self.assertEqual(grant.request(EXISTS, "/state/update-settings.json"), (0, ""))
+        synced = []
+        sync = os.fsync
+
+        def record(fd):
+            synced.append(os.fstat(fd))
+            sync(fd)
+
+        target = self.state / CATALOG
+        with patch("os.fsync", side_effect=record):
+            self.assertEqual(grant.catalog(CREATE, *args), identity(target))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+        self.assertEqual(len(synced), 2)
+        self.assertTrue(os.path.samestat(synced[0], target.stat()))
+        self.assertTrue(os.path.samestat(synced[1], self.state.stat()))
+        self.assertEqual(set(self.state.iterdir()), {target, self.lock})
+        grant.request(INSPECT, "/state")
+        for op in (PROBE, CREATE):
+            with self.assertRaises(ValueError):
+                grant.catalog(op, *args)
+
+    def test_catalog_is_startup_only(self):
+        grant = self.lock_startup("listener")
+        for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
+            with self.assertRaises(ValueError):
+                grant.request(op, name)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", identity(self.state), CATALOG)
+
+    def test_catalog_requires_exact_names_identity_and_order(self):
+        grant = self.lock_startup()
+        root = identity(self.state)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, CATALOG)
+        grant.request(INSPECT, "/state")
+        for entry in ((PROBE, str(self.state), root, CATALOG), (PROBE, "/state", "1:2", CATALOG),
+                      (PROBE, "/state", root, "../model-downloads"), (MKDIR, "/state", root, CATALOG),
+                      (CREATE, "/state", root, CATALOG)):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                grant.catalog(*entry)
+        self.assertEqual(grant.catalog(PROBE, "/state", root, CATALOG), "missing")
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, CATALOG)
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, "/state", root + "0", CATALOG)
+        self.assertEqual(list(self.state.iterdir()), [self.lock])
+
+    def test_catalog_rejects_replaced_lock_and_replaced_root(self):
+        grant, args = self.probe_catalog()
+        self.lock.rename(self.state / "original")
+        self.lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.request(INSPECT, "/state")
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.lock.unlink()
+        (self.state / "original").rename(self.lock)
+        self.state.rename(self.parent / "retired")
+        self.state.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertFalse((self.parent / "retired" / CATALOG).exists())
+        self.assertFalse((self.state / CATALOG).exists())
+
+    def test_existing_or_broken_symlink_is_never_missing(self):
+        grant = self.lock_startup()
+        grant.request(INSPECT, "/state")
+        (self.state / CATALOG).symlink_to(self.parent / "does-not-exist")
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", identity(self.state), CATALOG)
+        self.assertTrue((self.state / CATALOG).is_symlink())
+
+    def test_concurrent_empty_directory_is_never_clobbered(self):
+        grant, args = self.probe_catalog()
+        target = self.state / CATALOG
+        original = []
+
+        def race(fd):
+            target.mkdir(mode=0o700)
+            original.append(target.stat())
+
+        with patch("os.fsync", side_effect=race), self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertTrue(os.path.samestat(target.stat(), original[0]))
+        self.assertEqual(set(self.state.iterdir()), {target, self.lock})
+
+    def test_failed_directory_sync_removes_only_the_staged_child(self):
+        grant, args = self.probe_catalog()
+        with patch("os.fsync", side_effect=OSError), self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertEqual(list(self.state.iterdir()), [self.lock])
+        with self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+
+    def test_directory_moved_during_parent_sync_is_not_reported_as_created(self):
+        grant, args = self.probe_catalog()
+        target = self.state / CATALOG
+
+        def race(fd):
+            if os.path.samestat(os.fstat(fd), self.state.stat()):
+                target.rename(self.state / "moved")
+                target.mkdir(mode=0o700)
+
+        with patch("os.fsync", side_effect=race), self.assertRaises(ValueError):
+            grant.catalog(CREATE, *args)
+        self.assertTrue(target.is_dir())
+        self.assertTrue((self.state / "moved").is_dir())

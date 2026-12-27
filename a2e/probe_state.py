@@ -1,0 +1,1001 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""One disposable Linux state grant for Antimatter's open-state-lock path.
+
+The host provides and removes the private parent. Guest names select operations,
+never filesystem paths. Replies follow the SDK's secure_file_io.cpp. A scope
+violation raises ValueError instead of masquerading as a missing entry.
+"""
+
+from contextlib import ExitStack
+import ctypes
+import fcntl
+from hashlib import sha256
+from itertools import count
+import os
+from pathlib import Path
+import stat
+
+
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+_LOCK = ".server.lock"
+_CATALOG = "model-downloads"
+_PENSIEVE = "pensieve"
+_VENDOR = "/share/antimatter/vendor/pensieve"
+_IDLE = "idle-compaction.json"
+_SCHEDULE = "impulse-schedule.json"
+_PROFILE_NAMES = {"ny-tools.json", "tasks.json", _IDLE, _SCHEDULE}
+_SETTINGS = "dimension-settings"
+_SETTINGS_PATH = "/state/" + _SETTINGS
+_SETTINGS_LOCK = "settings.lock"
+_SETTINGS_FILE = "settings.bin"
+_STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
+_WRITE_ERROR = "file.write_bytes_durable: "
+_HEALTH_SCENARIOS = ("health", "health-reopen")
+_MOVIE_SCENARIOS = ("movie", "movie-reopen", *_HEALTH_SCENARIOS)
+_ENGINE_SCENARIOS = ("engine", "engine-reopen", *_MOVIE_SCENARIOS)
+_RELAY_SCENARIOS = ("relay", "relay-reopen", *_ENGINE_SCENARIOS)
+_SETTINGS_SCENARIOS = ("settings", "settings-reopen", *_RELAY_SCENARIOS)
+_RELAY_STEPS = (
+    ("file.is_private_directory", "/runtime"),
+    ("file.inspect_rooted_directory", "/runtime"),
+    ("file.is_executable", "/home/Desktop/exec-nil-framework/sdk/nilcompiler"),
+    ("file.is_executable", "/home/exec-nil-framework/sdk/nilcompiler"),
+    ("file.exists", "/state/model-download-location"),
+    ("checksum.sha256_hex", "/state"),
+    ("file.exists", "/state/goetic-preferences.json"),
+)
+_MANIFEST = "/state/vendor/beholdd/manifest.json"
+_ENGINE_STEPS = (
+    ("checksum.sha256_hex", "/state"),
+    ("file.is_executable", "/state/vendor/beholdd/bin/beholdd"),
+    ("file.is_executable", "/usr/bin/beholdd"),
+    ("file.is_executable", "/bin/beholdd"),
+    ("file.exists", "/home/.beholdd/config.v2.yaml"),
+    ("file.read_regular_bytes", _MANIFEST),
+    ("file.exists", "/state/vendor/beholdd/share/config.example.yaml"),
+    ("file.exists", "/state/vulkan-workload-selection.json"),
+    ("file.is_executable", "/usr/bin/git"),
+    ("file.is_executable", "/bin/git"),
+    ("file.is_executable", "/usr/bin/gh"),
+    ("file.is_executable", "/bin/gh"),
+    ("file.exists", "/state/image-generation.json"),
+    ("file.exists", "/state/audio-generation.json"),
+)
+_PROFILE_STEPS = _ENGINE_STEPS + (
+    ("file.exists", "/state/movie-generator-binding.json"),
+    ("file.exists", "/state/movie-comfy-binding.json"),
+    ("file.exists", "/state/movie-video-endpoint-binding.json"),
+    ("file.inspect_rooted_directory", "/state"),
+    ("file.probe_verified_rooted_path", "/state/universes"),
+    ("std_time.now", ""),
+    ("file.exists", "/state/desktop-avatar.json"),
+    ("file.exists", "/state/features.json"),
+    ("file.is_private_directory", "/state"),
+    ("file.inspect_rooted_directory", "/state"),
+    ("file.probe_verified_rooted_path", "/state/node-agent"),
+    ("std_time.now", ""),
+    ("file.exists", "/state/local-providers.json"),
+    *(("std_time.now", ""),) * 4,
+)
+_MOVIE_STEPS = _PROFILE_STEPS + (
+    ("net.wait", ""),
+    ("net.next_ready", ""),
+    *(("std_time.now", ""),) * 6,
+)
+_HEALTH_STEPS = _PROFILE_STEPS + tuple((op, "") for op in (
+    "net.wait", "net.next_ready", "net.accept", "net.set_blocking", "net.set_no_delay",
+    "std_time.now", "net.peer_address", "net.watch", "net.accept", "net.next_ready",
+    *(("std_time.now",) * 6),
+    "net.wait", "net.next_ready", "net.receive", "net.received", "std_time.now",
+    "net.next_ready", "std_time.now", "std_time.now", "net.send_some", "std_time.now",
+    "net.unwatch", "net.close", *(("std_time.now",) * 5),
+))
+_AFTER_SEARCH = len(_RELAY_STEPS) + 3
+_CATALOG_SCENARIOS = ("catalog", "catalog-seeded", *_SETTINGS_SCENARIOS)
+_STARTUP_SCENARIOS = ("startup", *_CATALOG_SCENARIOS)
+_LISTENER_SCENARIOS = ("listener", *_STARTUP_SCENARIOS)
+_CATALOG_LIMIT = 4096
+_MAX_DIRECTORY_SCAN = 65536
+_LOCK_ERROR = "file.acquire_file_lock: "
+_tokens = count(1)
+
+# The guest encodes both snapshots. Only this empty store and the default
+# profile's first migration row can be submitted by the settings fixture.
+INITIAL_BODY = b"ADKS1\x00"
+INITIAL_STORE = INITIAL_BODY + sha256(INITIAL_BODY).hexdigest().encode()
+_MIGRATION_FIELDS = (b"co.antimatter.next", b"co.antimatter.next.settings", b"migration",
+                     b"legacy-profile", b"preference", b"1", b"text", b"default")
+MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + field for field in _MIGRATION_FIELDS)
+MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
+_DIGESTS = {
+    "settings-locked": (INITIAL_BODY, "create-store"),
+    "store-read": (INITIAL_BODY, "verify-store"),
+    "verify-store": (INITIAL_STORE, "encode-migration"),
+    "encode-migration": (MIGRATION_BODY, "digest-migration"),
+    "digest-migration": (MIGRATION_STORE, "check-directory"),
+    "reread-store": (INITIAL_STORE, "replace-store"),
+    "decode-migration": (MIGRATION_BODY, "verify-migration"),
+    "verify-migration": (MIGRATION_STORE, "reopened"),
+}
+
+
+def _private_dir(info):
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o700)
+
+
+def _private_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600)
+
+
+def _identity(info):
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _generation(info):
+    # Reading may update atime. Replacement, writes and metadata changes
+    # invalidate the one-use restart witness, even for identical contents.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _exclusive_lock(fd):
+    # Query the original open file description. Trying flock here could
+    # silently reacquire a released lock or mistake a competitor for its owner.
+    info = os.fstat(fd)
+    inode = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+    expected = ["FLOCK", "ADVISORY", "WRITE", str(os.getpid()), inode, "0", "EOF"]
+    for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+        fields = line.split()
+        if fields[:1] == ["lock:"] and fields[2:] == expected:
+            return True
+    return False
+
+
+def _directory_entries(directory, limit):
+    """Mirror secure_file_io.cpp's list_rooted_directory_utf8 on a pinned fd."""
+    entries = []
+    with os.scandir(directory) as stream:
+        # The SDK counts the two dot entries that scandir filters out.
+        for scanned, entry in enumerate(stream, start=3):
+            if scanned > _MAX_DIRECTORY_SCAN:
+                raise ValueError("directory scan limit exceeded")
+            raw = os.fsencode(entry.name)
+            try:
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if "\\" in name or ":" in name:
+                continue
+            try:
+                info = os.stat(raw, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                kind, size = "directory", 0
+            elif stat.S_ISREG(info.st_mode):
+                kind, size = "file", info.st_size
+            else:
+                continue
+            if len(entries) >= limit:
+                raise ValueError("directory entry limit exceeded")
+            modified_ms = info.st_mtime_ns // 1_000_000
+            if not (0 <= info.st_size < 1 << 63 and -(1 << 63) <= modified_ms < 1 << 63):
+                raise ValueError("invalid directory entry metadata")
+            entries.append((name, kind, size, modified_ms))
+    # UTF-8 preserves the code point order of scalar strings.
+    entries.sort()
+    return entries
+
+
+def _seed_catalog(directory):
+    """Deterministic nonempty fixture, with both entries relative to the held fd."""
+    times = (1_700_000_000_123_000_000,) * 2
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open("marker.txt", flags, 0o600, dir_fd=directory), "wb") as marker:
+        marker.write(b"A2E\n")
+        marker.flush()
+        os.utime(marker.fileno(), ns=times)
+    os.mkdir("archive", 0o700, dir_fd=directory)
+    os.utime("archive", ns=times, dir_fd=directory, follow_symlinks=False)
+
+
+def _publish(directory, stage, child):
+    # Linux renameat2(RENAME_NOREPLACE), as in secure_workspace_mutation.cpp.
+    # A checked-then-ordinary rename could silently replace an empty directory.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if rename is None or rename(directory, stage.encode(), directory, child.encode(), 1) != 0:
+        raise ValueError("cannot publish new private directory without replacement")
+
+
+def _acquire(directory, create, name=_LOCK):
+    """Return a held descriptor or an SDK failure, with no partially held lock."""
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    reason = "cannot open lock file"
+    try:
+        with ExitStack() as cleanup:
+            fd = os.open(name, flags, 0o600, dir_fd=directory)
+            cleanup.callback(os.close, fd)
+            if create:
+                reason = "cannot secure lock file"
+                os.fchmod(fd, 0o600)
+            reason = "lock file is not private and regular"
+            if not _private_file(os.fstat(fd)):
+                return None, _LOCK_ERROR + reason
+            reason = "cannot acquire lock"
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None, _LOCK_ERROR + "lock is busy"
+
+            # flock protects an inode. Verify it is still the named file.
+            reason = "lock file changed while acquiring"
+            held = os.fstat(fd)
+            visible = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not (_private_file(held) and _private_file(visible) and os.path.samestat(held, visible)):
+                return None, _LOCK_ERROR + reason
+            cleanup.pop_all()
+            return fd, ""
+    except OSError:
+        return None, _LOCK_ERROR + reason
+
+
+class StateGrant:
+    def __init__(self, parent: Path, scenario: str):
+        if scenario not in ("fresh", "private", "shared", "busy", *_LISTENER_SCENARIOS):
+            raise ValueError("unknown state scenario")
+        self._parent = parent
+        self._scenario = scenario
+        self._resources = None
+        self._root = self._state = self._lock = None
+        self._checked = False
+        self._catalog_phase = None
+        self._catalog = None
+        self._profile_reads = set()
+        self._settings = self._settings_lock = self._settings_token = None
+        self._store_fd = self._store_data = None
+        self._handoff = self._restart = None
+        self._relay_dirs = {}
+        self._relay_step = None
+        self._final_queries = 0
+
+    @property
+    def locked(self):
+        """Whether the task holds the lock, excluding a competing fixture."""
+        return self._lock is not None
+
+    @property
+    def starting(self):
+        return self._scenario in _STARTUP_SCENARIOS and self.locked and self._resources is not None
+
+    @property
+    def settings_locked(self):
+        """Report a live settings lock only while both directories and both locks still match."""
+        if self._settings_lock is None or not self.starting:
+            return False
+        try:
+            self._verify_child(_SETTINGS, self._settings)
+            held = os.fstat(self._settings_lock)
+            named = os.stat(_SETTINGS_LOCK, dir_fd=self._settings, follow_symlinks=False)
+            return (_private_file(held) and _private_file(named) and os.path.samestat(held, named)
+                    and (self._scenario not in _SETTINGS_SCENARIOS or
+                         (_exclusive_lock(self._lock) and _exclusive_lock(self._settings_lock))))
+        except (OSError, ValueError):
+            return False
+
+    def __enter__(self):
+        if self._root is not None:
+            raise ValueError("state grant already used")
+        with ExitStack() as resources:
+            try:
+                self._root = os.open(self._parent, _DIRECTORY)
+            except OSError:
+                raise ValueError("cannot open state parent") from None
+            resources.callback(os.close, self._root)
+            if not _private_dir(os.fstat(self._root)):
+                raise ValueError("expected a private state parent")
+            if self._scenario in _RELAY_SCENARIOS:
+                for name in ("runtime", "home"):
+                    if not self._scenario.endswith("-reopen"):
+                        os.mkdir(name, 0o700, dir_fd=self._root)
+                    fd = os.open(name, _DIRECTORY, dir_fd=self._root)
+                    resources.callback(os.close, fd)
+                    self._relay_dirs[name] = fd, _generation(os.fstat(fd))
+                self._check_relay_dirs()
+            if self._scenario in _SETTINGS_SCENARIOS and self._scenario.endswith("-reopen"):
+                self._open_restart(resources)
+            elif self._status() is not None:
+                raise ValueError("state fixture already exists")
+            if self._scenario not in ("fresh", *_LISTENER_SCENARIOS):
+                self._mkdir(resources)
+                os.fchmod(self._state, 0o755 if self._scenario == "shared" else 0o700)
+            if self._scenario == "busy":
+                competitor, error = _acquire(self._state, True)
+                if error:
+                    raise ValueError(error)
+                resources.callback(os.close, competitor)
+            self._resources = resources.pop_all()
+        return self
+
+    def __exit__(self, *exc):
+        resources, self._resources = self._resources, None
+        self._lock = self._settings_lock = self._settings_token = None
+        handoff, self._handoff = self._handoff, None
+        resources.close()
+        if exc[0] is None:
+            self._handoff = handoff
+
+    def reopen(self):
+        """Transfer only a completed migration witness after closing both locks."""
+        if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
+                or self._scenario.endswith("-reopen")):
+            raise ValueError("no completed settings migration to reopen")
+        child = StateGrant(self._parent, self._scenario + "-reopen")
+        child._restart, self._handoff = self._handoff, None
+        return child
+
+    def _generations(self):
+        return tuple(_generation(os.fstat(fd)) for fd in
+                     (self._root, self._state, self._catalog, self._settings,
+                      self._lock, self._settings_lock, self._store_fd,
+                      *(fd for fd, _ in self._relay_dirs.values())))
+
+    def _check_restart(self):
+        if self._restart is None:
+            return
+        paths = ((self._parent, None, self._root), ("state", self._root, self._state),
+                 (_CATALOG, self._state, self._catalog), (_SETTINGS, self._state, self._settings),
+                 (_LOCK, self._state, self._lock), (_SETTINGS_LOCK, self._settings, self._settings_lock),
+                 (_SETTINGS_FILE, self._settings, self._store_fd))
+        paths += tuple((name, self._root, fd) for name, (fd, _) in self._relay_dirs.items())
+        try:
+            for (name, directory, fd), witness in zip(paths, self._restart, strict=True):
+                entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if (_generation(entry) != witness or
+                        (fd is not None and _generation(os.fstat(fd)) != witness)):
+                    raise ValueError("settings restart generation changed")
+        except OSError:
+            raise ValueError("settings restart entry removed") from None
+
+    def _open_restart(self, resources):
+        if self._restart is None:
+            raise ValueError("settings restart requires a migration witness")
+
+        def existing(name, directory, flags=_DIRECTORY):
+            fd = os.open(name, flags, dir_fd=directory)
+            resources.callback(os.close, fd)
+            return fd
+
+        try:
+            self._state = existing("state", self._root)
+            self._catalog = existing(_CATALOG, self._state)
+            self._settings = existing(_SETTINGS, self._state)
+            self._store_fd = existing(_SETTINGS_FILE, self._settings,
+                                      os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            self._check_restart()
+            self._store_data = MIGRATION_STORE
+        except OSError:
+            raise ValueError("cannot reopen settings fixture") from None
+
+    def _mkdir(self, resources):
+        os.mkdir("state", 0o700, dir_fd=self._root)
+        self._state = os.open("state", _DIRECTORY, dir_fd=self._root)
+        resources.callback(os.close, self._state)
+
+    def _status(self):
+        try:
+            info = os.stat("state", dir_fd=self._root, follow_symlinks=False)
+        except FileNotFoundError:
+            if self._state is None:
+                return None
+            raise ValueError("state directory removed") from None
+        if stat.S_ISLNK(info.st_mode) or (
+                self._state is not None and not os.path.samestat(info, os.fstat(self._state))):
+            raise ValueError("state directory replaced")
+        return info
+
+    def _startup_identity(self):
+        if not self.starting or not _private_dir(os.fstat(self._root)):
+            raise ValueError("expected locked startup state")
+        self._check_restart()
+        try:
+            info = self._status()
+            visible = os.stat(_LOCK, dir_fd=self._state, follow_symlinks=False)
+            held = os.fstat(self._lock)
+        except OSError:
+            raise ValueError("startup state or lock removed") from None
+        if not (_private_dir(info) and _private_file(held) and _private_file(visible)
+                and os.path.samestat(held, visible)):
+            raise ValueError("startup state or lock changed")
+        return _identity(info)
+
+    def catalog(self, op: str, root: str, identity: str, child: str) -> str:
+        """Allow the guest's ordered catalog, profile and settings operations."""
+        if root != "/state" or identity != self._startup_identity():
+            raise ValueError("outside verified catalog grant")
+        if self._relay_step is not None and self._scenario in _MOVIE_SCENARIOS:
+            if op != "file.probe_verified_rooted_path" or child not in ("universes", "node-agent"):
+                raise ValueError("unexpected movie rooted operation")
+            return self._relay_request(op, root + "/" + child)[0]
+        if op == "file.probe_verified_rooted_path" and child in ("ny-tools.json", "tasks.json"):
+            self._require_missing_profile(child)
+            return "missing"
+        if self._restart is not None and op == "file.probe_verified_rooted_path":
+            if child == _CATALOG and self._catalog_phase == "inspected":
+                self._catalog_phase = "catalog-found"
+                return "directory"
+            if child == _SETTINGS and self._catalog_phase == "journal":
+                self._catalog_phase = "settings-created"
+                return "directory"
+        if (op == "file.inspect_verified_rooted_directory" and child == _SETTINGS
+                and self._catalog_phase == "settings-created"):
+            child_id = self._verify_child(_SETTINGS, self._settings)
+            self._catalog_phase = "settings-inspected"
+            return child_id
+        probe = op == "file.probe_verified_rooted_path" and (
+            (child == _CATALOG and self._catalog_phase == "inspected") or
+            (child == _PENSIEVE and self._catalog_phase == "listed") or
+            (child == _SETTINGS and self._catalog_phase == "journal"))
+        create = op == "file.create_verified_rooted_private_directory" and (
+            (child == _CATALOG and self._catalog_phase == "missing") or
+            (child == _SETTINGS and self._catalog_phase == "settings-missing"))
+        if not (probe or create):
+            raise ValueError("unexpected catalog operation or order")
+        if create and self._restart is not None:
+            raise ValueError("settings restart is read-only")
+        self._catalog_phase = "spent"
+        try:
+            try:
+                os.stat(child, dir_fd=self._state, follow_symlinks=False)
+            except FileNotFoundError:
+                if probe:
+                    self._startup_identity()
+                    self._catalog_phase = {_CATALOG: "missing", _PENSIEVE: "pensieve-missing",
+                                           _SETTINGS: "settings-missing"}[child]
+                    return "missing"
+            else:
+                raise ValueError("unexpected startup catalog entry")
+            return self._create_child(identity, child)
+        except OSError:
+            raise ValueError("cannot securely create or inspect startup catalog") from None
+
+    def _create_child(self, identity, child):
+        parent = self._state
+        stage = ".catalog-" + os.urandom(16).hex()
+        os.mkdir(stage, 0o700, dir_fd=parent)
+        fd = os.open(stage, _DIRECTORY, dir_fd=parent)
+        published = False
+        try:
+            stamp = os.fstat(fd)
+            if not _private_dir(stamp):
+                raise ValueError("expected a private staged catalog directory")
+            os.fsync(fd)
+            named = os.stat(stage, dir_fd=parent, follow_symlinks=False)
+            if (self._startup_identity() != identity or not _private_dir(named)
+                    or not os.path.samestat(stamp, named)):
+                raise ValueError("catalog changed before publication")
+            _publish(parent, stage, child)
+            published = True
+            os.fsync(parent)
+            named = os.stat(child, dir_fd=parent, follow_symlinks=False)
+            if (self._startup_identity() != identity or not _private_dir(named)
+                    or not os.path.samestat(stamp, named)):
+                raise ValueError("catalog changed during publication")
+            if child == _SETTINGS:
+                self._settings = os.dup(fd)
+                self._resources.callback(os.close, self._settings)
+                self._catalog_phase = "settings-created"
+            elif self._scenario in _CATALOG_SCENARIOS:
+                # Retain the actual published inode across the guest round trip.
+                self._catalog = os.dup(fd)
+                self._resources.callback(os.close, self._catalog)
+                if self._scenario == "catalog-seeded":
+                    _seed_catalog(self._catalog)
+                    self._verify_child(_CATALOG, self._catalog, _identity(stamp))
+                self._catalog_phase = "created"
+            return _identity(stamp)
+        finally:
+            try:
+                if not published:
+                    named = os.stat(stage, dir_fd=parent, follow_symlinks=False)
+                    if os.path.samestat(os.fstat(fd), named):
+                        os.rmdir(stage, dir_fd=parent)
+            finally:
+                os.close(fd)
+
+    def _verify_child(self, child, descriptor, identity=None):
+        self._startup_identity()
+        try:
+            held = os.fstat(descriptor)
+            named = os.stat(child, dir_fd=self._state, follow_symlinks=False)
+        except OSError:
+            raise ValueError("private child directory removed") from None
+        if not (_private_dir(held) and _private_dir(named) and os.path.samestat(held, named)
+                and (identity is None or _identity(held) == identity)):
+            raise ValueError("private child identity or permissions changed")
+        return _identity(held)
+
+    def list_catalog(self, root: str, identity: str, relative: str, limit: int) -> list[tuple[str, str, int, int]]:
+        """Read the new catalog once, with the signed startup arguments."""
+        if (self._scenario not in _CATALOG_SCENARIOS or self._catalog_phase != "created" or not self.starting
+                or root != "/state/" + _CATALOG or relative != ""
+                or type(limit) is not int or limit != _CATALOG_LIMIT):
+            raise ValueError("outside verified catalog listing grant")
+        try:
+            self._verify_child(_CATALOG, self._catalog, identity)
+            self._catalog_phase = "spent"
+            entries = _directory_entries(self._catalog, limit)
+            self._verify_child(_CATALOG, self._catalog, identity)
+            self._catalog_phase = "listed"
+            return entries
+        except OSError:
+            raise ValueError("cannot securely list startup catalog") from None
+
+    def inspect_pensieve(self, root: str, identity: str, child: str) -> str:
+        """Return the SDK's inspection error only for the verified missing child."""
+        if (self._catalog_phase != "pensieve-missing" or root != "/state" or child != _PENSIEVE
+                or identity != self._startup_identity()):
+            raise ValueError("outside verified Pensieve inspection grant")
+        self._catalog_phase = "spent"
+        try:
+            fd = os.open(_PENSIEVE, _DIRECTORY, dir_fd=self._state)
+        except FileNotFoundError:
+            self._startup_identity()
+            self._catalog_phase = "pensieve-checked"
+            return "file.inspect_verified_rooted_directory: cannot open the rooted directory without following links"
+        except OSError:
+            raise ValueError("cannot securely inspect Pensieve") from None
+        os.close(fd)
+        raise ValueError("unexpected Pensieve directory")
+
+    def _inspect_vendor(self):
+        if self._catalog_phase != "pensieve-checked":
+            raise ValueError("unexpected vendor inspection")
+        self._startup_identity()
+        self._catalog_phase = "spent"
+        try:
+            with ExitStack() as cleanup:
+                directory = self._root
+                # The projection includes share/antimatter. Never consult the
+                # ambient /share or follow a link out of the projection.
+                for part in _VENDOR.lstrip("/").split("/"):
+                    directory = os.open(part, _DIRECTORY, dir_fd=directory)
+                    cleanup.callback(os.close, directory)
+        except FileNotFoundError:
+            self._startup_identity()
+            self._catalog_phase = "profile"
+            return 0, "file.inspect_rooted_directory: cannot open root directory"
+        except OSError:
+            raise ValueError("cannot securely inspect Pensieve vendor directory") from None
+        raise ValueError("unexpected Pensieve vendor directory")
+
+    def _require_missing_profile(self, name):
+        if self._catalog_phase != "profile" or name in self._profile_reads:
+            raise ValueError("unexpected profile check")
+        self._startup_identity()
+        try:
+            os.stat(name, dir_fd=self._state, follow_symlinks=False)
+        except FileNotFoundError:
+            self._startup_identity()
+            self._profile_reads.add(name)
+            return
+        except OSError:
+            raise ValueError("cannot verify missing profile entry") from None
+        raise ValueError("unexpected startup profile entry")
+
+    def read_idle(self, root: str, identity: str, child: str, limit: int) -> str:
+        if (root != "/state" or child != _IDLE or type(limit) is not int or limit != 4096
+                or identity != self._startup_identity()):
+            raise ValueError("outside verified idle preferences grant")
+        self._require_missing_profile(_IDLE)
+        return "file.read_rooted_snapshot: cannot open singly linked regular file"
+
+    def journal_ready(self):
+        """The controller validated the journal's sole 16-byte draw."""
+        if self._catalog_phase != "profile" or self._profile_reads != _PROFILE_NAMES:
+            raise ValueError("journal requires completed profile checks")
+        self._startup_identity()
+        self._catalog_phase = "journal"
+
+    def _open_settings_lock(self, create):
+        if self._catalog_phase != ("settings-lock-missing" if create else "settings-private"):
+            raise ValueError("unexpected settings lock request")
+        self._verify_child(_SETTINGS, self._settings)
+        self._catalog_phase = "spent"
+        if not create and self._restart is None:
+            # This fixture admits only a fresh store. A pre-existing lock
+            # must never be adopted, even when it looks private and usable.
+            try:
+                fd = os.open(_SETTINGS_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=self._settings)
+            except FileNotFoundError:
+                self._verify_child(_SETTINGS, self._settings)
+                self._catalog_phase = "settings-lock-missing"
+                return 0, _LOCK_ERROR + "cannot open lock file"
+            except OSError:
+                raise ValueError("cannot securely open settings lock") from None
+            os.close(fd)
+            raise ValueError("unexpected pre-existing settings lock")
+        fd, error = _acquire(self._settings, create, _SETTINGS_LOCK)
+        if error:
+            raise ValueError("cannot acquire new private settings lock")
+        self._resources.callback(os.close, fd)
+        self._settings_lock = fd
+        if not self.settings_locked:
+            raise ValueError("settings directory or lock changed during acquisition")
+        self._catalog_phase = "store-created" if self._restart is not None else "settings-locked"
+        self._settings_token = next(_tokens)
+        return self._settings_token, ""
+
+    def _require_settings(self, path=_STORE_PATH):
+        if self._scenario not in _SETTINGS_SCENARIOS or path != _STORE_PATH or not self.settings_locked:
+            raise ValueError("outside locked settings grant")
+
+    def settings_lock_held(self, token: int) -> tuple[int, str]:
+        if (self._relay_step is not None or type(token) is not int or token != self._settings_token
+                or self._catalog_phase not in ("encode-migration", "migrated", "reopened")):
+            raise ValueError("unexpected settings lock query")
+        self._require_settings()
+        if self._catalog_phase in ("migrated", "reopened"):
+            self._final_queries += 1
+        return 1, ""
+
+    def _check_relay_dirs(self):
+        for name, (fd, original) in self._relay_dirs.items():
+            held = os.fstat(fd)
+            named = os.stat(name, dir_fd=self._root, follow_symlinks=False)
+            if not (_private_dir(held) and _generation(held) == original == _generation(named)):
+                raise ValueError("relay fixture directory changed")
+
+    def _require_relay(self):
+        if (self._scenario not in _RELAY_SCENARIOS
+                or self._catalog_phase != ("reopened" if self._restart else "migrated")
+                or self._final_queries != (5 if self._restart else 2)
+                or self._read_store() != MIGRATION_STORE):
+            raise ValueError("relay requires completed locked migration")
+        self._check_relay_dirs()
+
+    def relay_ready(self):
+        self._require_relay()
+        if self._relay_step is not None:
+            raise ValueError("duplicate relay entropy request")
+        self._relay_step = 0
+
+    def _engine_steps(self):
+        if self._scenario in _HEALTH_SCENARIOS:
+            return _HEALTH_STEPS
+        return _MOVIE_STEPS if self._scenario in _MOVIE_SCENARIOS else _ENGINE_STEPS
+
+    def _relay_request(self, op, path):
+        self._require_relay()
+        if self._relay_step is None:
+            raise ValueError("relay not initialized")
+        steps, index = _RELAY_STEPS, self._relay_step
+        if self._scenario in _ENGINE_SCENARIOS and index >= _AFTER_SEARCH:
+            steps = self._engine_steps()
+            index -= _AFTER_SEARCH
+        if index >= len(steps) or (op, path) != steps[index]:
+            raise ValueError("unexpected relay lookup")
+        if not path:
+            # The controller samples the clock or waits on the listener
+            # only after the ordered check and identity verification.
+            self._startup_identity()
+            value = 0
+        elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
+            identity = self._startup_identity()
+            value = identity if op == "file.inspect_rooted_directory" else 1
+        elif path == "/runtime":
+            fd, _ = self._relay_dirs["runtime"]
+            value = 1 if op == "file.is_private_directory" else _identity(os.fstat(fd))
+        elif op == "checksum.sha256_hex":
+            value = sha256(path.encode()).hexdigest()
+        elif path.startswith(("/usr/bin/", "/bin/")):
+            # The exact candidate must match the next signed step. This is
+            # metadata only. Never start a tool or search the host PATH.
+            if path.endswith("/beholdd"):
+                if os.path.lexists(path):
+                    raise ValueError("engine fixture requires absent system Beholdd")
+                value = 0
+            else:
+                value = int(os.path.isfile(path) and os.access(path, os.X_OK, effective_ids=True))
+                if value and path.startswith("/usr/bin/"):
+                    self._relay_step += 1  # No /bin fallback after a match.
+        else:
+            # An absent first component proves the candidate cannot exist.
+            # Never resolve virtual absolute names on the host.
+            _, parent, name, *_ = path.split("/")
+            directory = self._state if parent == "state" else self._relay_dirs["home"][0]
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                value = 0
+            else:
+                raise ValueError("unexpected relay fixture entry")
+        if op == "file.probe_verified_rooted_path":
+            self._startup_identity()
+            value = "missing"
+        self._relay_step += 1
+        return value, ""
+
+    def movie_event(self, op):
+        if self._scenario not in _MOVIE_SCENARIOS or (op != "std_time.now" and not op.startswith("net.")):
+            raise ValueError("unexpected movie event")
+        self._relay_request(op, "")
+
+    def engine_manifest(self, path, limit):
+        if (self._scenario not in _ENGINE_SCENARIOS or path != _MANIFEST
+                or type(limit) is not int or limit != 65536):
+            raise ValueError("invalid engine manifest request")
+        # The held state directory has no vendor entry. Preserve the SDK's
+        # error variant rather than returning a successful empty byte array.
+        self._relay_request("file.read_regular_bytes", path)
+        return 0, "file.read_regular_bytes: cannot open a no-follow regular file"
+
+    @property
+    def engine_active(self):
+        return (self._scenario in _ENGINE_SCENARIOS and self._relay_step is not None
+                and self._relay_step >= _AFTER_SEARCH)
+
+    def relay_search(self):
+        self._require_relay()
+        if self._relay_step is None or not len(_RELAY_STEPS) <= self._relay_step < _AFTER_SEARCH:
+            raise ValueError("unexpected relay pattern search")
+        self._relay_step += 1
+
+    def settings_digest(self, data: bytes) -> str:
+        self._require_settings()
+        if self._relay_step is not None and type(data) is bytes and data == b"/state":
+            return self._relay_request("checksum.sha256_hex", "/state")[0]
+        expected, phase = _DIGESTS.get(self._catalog_phase, (None, None))
+        if type(data) is not bytes or data != expected:
+            raise ValueError("unexpected settings checksum")
+        self._catalog_phase = phase
+        return sha256(data).hexdigest()
+
+    def _read_store(self):
+        """Read the published inode under both locks, checking its name and generation."""
+        self._require_settings()
+        if self._store_fd is None:
+            raise ValueError("no settings publication")
+        try:
+            return self._checked_bytes(self._store_fd, _SETTINGS_FILE, self._store_data)
+        except OSError:
+            raise ValueError("cannot verify published settings") from None
+
+    def _checked_bytes(self, fd, name, expected):
+        def generation():
+            held = os.fstat(fd)
+            named = os.stat(name, dir_fd=self._settings, follow_symlinks=False)
+            if not (_private_file(held) and _private_file(named) and os.path.samestat(held, named)
+                    and held.st_size == named.st_size == len(expected)
+                    and held.st_mtime_ns == named.st_mtime_ns and held.st_ctime_ns == named.st_ctime_ns):
+                raise ValueError("settings file changed")
+            return held.st_mtime_ns, held.st_ctime_ns
+
+        before = generation()
+        data = os.pread(fd, len(expected) + 1, 0)
+        if data != expected or generation() != before:
+            raise ValueError("settings bytes changed")
+        self._require_settings()
+        return data
+
+    def private_settings(self, path: str) -> tuple[int, str]:
+        self._require_settings(path)
+        phases = {"store-created": "read-store", "check-file": "reread"}
+        if self._catalog_phase not in phases:
+            raise ValueError("unexpected settings inspection")
+        self._read_store()
+        self._catalog_phase = phases[self._catalog_phase]
+        return 1, ""
+
+    def read_settings(self, path: str, limit: int) -> bytes:
+        self._require_settings(path)
+        phases = {"read-store": "store-read", "reread": "reread-store"}
+        if self._catalog_phase not in phases or type(limit) is not int or limit != 262144:
+            raise ValueError("unexpected settings read")
+        data = self._read_store()
+        self._catalog_phase = "decode-migration" if self._restart is not None else phases[self._catalog_phase]
+        return data
+
+    def settings_evidence(self) -> dict:
+        data = self._read_store()
+        if data[-64:] != sha256(data[:-64]).hexdigest().encode():
+            raise ValueError("settings checksum mismatch")
+        if self._scenario in _RELAY_SCENARIOS:
+            self._require_relay()
+            if self._scenario in _ENGINE_SCENARIOS:
+                steps = self._engine_steps()
+                if self._relay_step != _AFTER_SEARCH + len(steps):
+                    raise ValueError("incomplete engine startup")
+            elif self._relay_step not in (len(_RELAY_STEPS), _AFTER_SEARCH):
+                raise ValueError("incomplete relay startup")
+        if self._scenario in _SETTINGS_SCENARIOS and self._restart is None and self._catalog_phase == "migrated":
+            self._verify_child(_CATALOG, self._catalog)
+            self._handoff = self._generations()
+        elif self._restart is not None and self._catalog_phase != "reopened":
+            raise ValueError("settings restart verification incomplete")
+        return {"private": True, "lock_held": True, "published_bytes": len(data),
+                "published_sha256": sha256(data).hexdigest(), "checksum_verified": True}
+
+    def write_settings(self, path: str, data: bytes, replace: bool) -> tuple[int, str]:
+        """Publish one guest-encoded snapshot, following secure_file_io.cpp."""
+        self._require_settings(path)
+        if (self._restart is not None or type(replace) is not bool or type(data) is not bytes
+                or self._catalog_phase != ("replace-store" if replace else "create-store")
+                or data != (MIGRATION_STORE if replace else INITIAL_STORE)):
+            raise ValueError("unexpected settings publication")
+        self._catalog_phase = "spent"
+        directory = self._settings
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        reason = "cannot create staging file"
+        try:
+            for _ in range(128):
+                stage = ".settings-" + os.urandom(16).hex()
+                try:
+                    fd = os.open(stage, flags, 0o600, dir_fd=directory)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                return 0, _WRITE_ERROR + reason
+            self._resources.callback(os.close, fd)
+            try:
+                reason = "cannot secure staging file"
+                os.fchmod(fd, 0o600)
+                reason = "staging write failed"
+                offset = 0
+                while offset < len(data):
+                    written = os.write(fd, data[offset:])
+                    if written <= 0:
+                        return 0, _WRITE_ERROR + reason
+                    offset += written
+                reason = "staging flush failed"
+                os.fsync(fd)
+                reason = "destination or staging path changed before publication"
+                self._checked_bytes(fd, stage, data)
+                if replace:
+                    self._read_store()
+                reason = "cannot publish staging file"
+                if replace:
+                    os.replace(stage, _SETTINGS_FILE, src_dir_fd=directory, dst_dir_fd=directory)
+                else:
+                    try:
+                        os.link(stage, _SETTINGS_FILE, src_dir_fd=directory,
+                                dst_dir_fd=directory, follow_symlinks=False)
+                    except FileExistsError:
+                        return 0, _WRITE_ERROR + "destination already exists"
+                # Once the new generation is visible even an error during
+                # cleanup cannot safely imply that publication was rolled back.
+                reason = "publication durability uncertain"
+            finally:
+                # Never unlink a substituted name. A successful rename already
+                # consumed the temporary name. A link must lose its second name.
+                try:
+                    named = os.stat(stage, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if os.path.samestat(os.fstat(fd), named):
+                        os.unlink(stage, dir_fd=directory)
+            os.fsync(directory)
+            reason = "file published, but its generation could not be confirmed"
+            self._checked_bytes(fd, _SETTINGS_FILE, data)
+        except OSError:
+            return 0, _WRITE_ERROR + reason
+        self._store_fd, self._store_data = fd, data
+        self._catalog_phase = "migrated" if replace else "store-created"
+        return 1, ""
+
+    def request(self, op: str, path: str, create: bool = False) -> tuple[int | str, str]:
+        if self._resources is None or type(create) is not bool or not _private_dir(os.fstat(self._root)):
+            raise ValueError("inactive or invalid state grant")
+        if self._relay_step is not None:
+            if create or not path or op in ("checksum.sha256_hex", "file.read_regular_bytes", "file.probe_verified_rooted_path"):
+                raise ValueError("invalid relay file request")
+            return self._relay_request(op, path)
+        if self._restart is not None:
+            self._check_restart()
+            if create:
+                raise ValueError("settings restart cannot create locks")
+            if op == "file.create_private_directory" and path == "/state":
+                return 0, "file.create_private_directory: entry already exists"
+            if path == "/state/" + _CATALOG:
+                child = self._verify_child(_CATALOG, self._catalog)
+                if op == "file.is_private_directory" and self._catalog_phase == "catalog-found":
+                    self._catalog_phase = "catalog-private"
+                    return 1, ""
+                if op == "file.inspect_rooted_directory" and self._catalog_phase == "catalog-private":
+                    self._catalog_phase = "catalog-inspected"
+                    return child, ""
+                raise ValueError("unexpected existing catalog check")
+        if op == "file.acquire_file_lock" and path == _SETTINGS_PATH + "/" + _SETTINGS_LOCK:
+            return self._open_settings_lock(create)
+        if self.starting and not create:
+            if op == "file.is_private_directory" and path == _SETTINGS_PATH:
+                if self._catalog_phase == "check-directory":
+                    self._require_settings()
+                    self._catalog_phase = "check-file"
+                    return 1, ""
+                if self._catalog_phase != "settings-inspected":
+                    raise ValueError("unexpected settings directory request")
+                self._verify_child(_SETTINGS, self._settings)
+                self._catalog_phase = "settings-private"
+                return 1, ""
+            if op == "file.inspect_rooted_directory" and path == _VENDOR:
+                return self._inspect_vendor()
+            if op == "file.exists" and path == "/state/" + _SCHEDULE:
+                self._require_missing_profile(_SCHEDULE)
+                return 0, ""
+            # Match the SDK's default PATH search. Never execute the candidate.
+            if op == "file.is_executable" and path in ("/usr/bin/git", "/bin/git"):
+                self._startup_identity()
+                return int(os.path.isfile(path) and os.access(path, os.X_OK, effective_ids=True)), ""
+            if op == "file.inspect_rooted_directory" and path == "/state":
+                identity = self._startup_identity()
+                if self._catalog_phase is None:
+                    self._catalog_phase = "inspected"
+                elif self._catalog_phase == "catalog-inspected":
+                    self._catalog_phase = "created"
+                return identity, ""
+        if op == "file.acquire_file_lock":
+            if (path != "/state/.server.lock" or not self._checked or self._state is None
+                    or not _private_dir(self._status())):
+                raise ValueError("lock outside checked private state")
+            if self.locked:
+                # A second request cannot move an acquired grant to a new inode.
+                try:
+                    visible = os.stat(_LOCK, dir_fd=self._state, follow_symlinks=False)
+                except OSError:
+                    raise ValueError("state lock removed") from None
+                if not os.path.samestat(visible, os.fstat(self._lock)):
+                    raise ValueError("state lock replaced")
+            fd, error = _acquire(self._state, create)
+            if error:
+                return 0, error
+            self._resources.callback(os.close, fd)
+            self._lock = fd
+            self._check_restart()
+            return next(_tokens), ""
+
+        if op == "file.exists" and not create and (path == "/state/conversations.json" or
+                (self._scenario in _LISTENER_SCENARIOS and path == "/state/update-settings.json")):
+            if not self.locked or not _private_dir(self._status()):
+                raise ValueError("snapshot check requires a locked private directory")
+            try:
+                os.stat(path.removeprefix("/state/"), dir_fd=self._state, follow_symlinks=False)
+            except FileNotFoundError:
+                return 0, ""
+            raise ValueError("unexpected snapshot in empty state fixture")
+        if path != "/state" or create:
+            raise ValueError("outside state grant")
+        if op == "file.exists":
+            try:
+                info = self._status()
+            except OSError:
+                return 0, ""
+            return int(info is not None and stat.S_ISREG(info.st_mode)), ""
+        if op == "file.create_private_directory":
+            try:
+                if self._state is not None:
+                    self._status()  # Never rebind a removed or replaced grant.
+                self._mkdir(self._resources)
+            except FileExistsError:
+                return 0, "file.create_private_directory: entry already exists"
+            except OSError:
+                return 0, "file.create_private_directory: cannot create directory"
+            return 1, ""
+        if op == "file.is_private_directory":
+            self._checked = False
+            try:
+                info = self._status()
+            except OSError:
+                info = None
+            if info is None:
+                return 0, "file.is_private_directory: cannot inspect entry"
+            self._checked = _private_dir(info)
+            return int(self._checked), ""
+        raise ValueError("operation outside state grant")

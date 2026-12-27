@@ -1,0 +1,159 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Check the guest's bounded NILData request ABI, including both reply slots."""
+
+import ctypes as c
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class Span(c.Structure):
+    _fields_ = [("p", c.c_void_p), ("n", c.c_uint32)]
+
+
+class NilDataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        src = Path(__file__).resolve().parents[1] / "native/nil_data.c"
+        library = Path(tmp.name) / "data.so"
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Os", "-ffreestanding",
+                        "-fPIC", "-shared", src, "-o", library], check=True)
+        cls.request = c.CDLL(str(library)).nil_data_request
+        cls.request.argtypes = [Span, Span, Span, c.c_int64, c.c_void_p, c.c_uint32,
+                                c.POINTER(c.c_uint32), c.POINTER(Span), c.c_uint32, c.POINTER(c.c_uint32)]
+        cls.request.restype = c.c_int
+
+    def reply(self, op, source="", argument="", index=0, capacity=4096):
+        buffers = [c.create_string_buffer(text.encode()) for text in (op, source, argument)]
+        spans = [Span(c.addressof(buf), len(buf) - 1) for buf in buffers]
+        out = c.create_string_buffer(capacity + 1)
+        out[capacity] = b"!"
+        items = (Span * 16)()
+        used, count = c.c_uint32(), c.c_uint32()
+        ok = self.request(*spans, index, out, capacity, c.byref(used), items, len(items), c.byref(count))
+        self.assertEqual(out[capacity], b"!")
+        if not ok:
+            return None
+        self.assertLessEqual(used.value, capacity)
+        self.assertTrue(2 <= count.value <= len(items))
+        values = []
+        for item in items[:count.value]:
+            self.assertTrue(c.addressof(out) <= item.p <= item.p + item.n <= c.addressof(out) + used.value)
+            values.append(c.string_at(item.p, item.n).decode())
+        return values
+
+    def test_flag_requires_the_exact_boolean_spelling(self):
+        for flag in ("true", "false"):
+            self.assertEqual(self.reply("flag", "", flag), ["", flag])
+            self.assertEqual(self.reply("flag", "", flag + " "),
+                             ["boolean constructor requires exactly true or false", ""])
+        self.assertEqual(self.reply("flag", "", "null"), ["expected true or false", ""])
+        self.assertIsNone(self.reply("flag", "false", "true"))
+
+    def test_size_counts_only_direct_members(self):
+        for source, count in (("[]", 0), ("{}", 0), ('[{},[0,1],true]', 3), ('{"b":[0,1],"a":{}}', 2)):
+            self.assertEqual(self.reply("bounded_json:8388608:size", source), ["", str(count)])
+        self.assertEqual(self.reply("size", '"item"'), ["expected array or object", ""])
+
+    def test_array_items_returns_total_and_limited_prefix(self):
+        op = "bounded_json:8388608:array_items"
+        self.assertEqual(self.reply(op, "[]", "", 20), ["", "0"])
+        self.assertEqual(self.reply(op, '[1,[],{}]', "", 1), ["", "3", "1"])
+        self.assertEqual(self.reply("bounded_json:6:array_items", r'["\n"]', "", 1),
+                         ["NILData array items exceed the caller's JSON byte limit", ""])
+
+    def test_set_replaces_decoded_keys_and_sorts_canonical_members(self):
+        self.assertEqual(self.reply("set", r'{"\u0062":2,"a":1}', '["b",false]'), ["", '{"a":1,"b":false}'])
+        self.assertEqual(self.reply("set", '{"z":0}', '["a",{"z":1,"a":2}]'), ["", '{"a":{"a":2,"z":1},"z":0}'])
+        self.assertIsNone(self.reply("set", r'{"a":1,"\u0061":2}', '["a",0]'))
+        full = json.dumps({str(i): 0 for i in range(16)})
+        self.assertIsNone(self.reply("set", full, '["extra",0]'))
+        self.assertEqual(json.loads(self.reply("set", full, '["4",11]')[1])["4"], 11)
+        self.assertIsNone(self.reply("set", "{}", '["abc",12]', capacity=9))
+        self.assertEqual(self.reply("set", "{}", '["abc",12]', capacity=10), ["", '{"abc":12}'])
+
+    def test_graphics_preferences(self):
+        self.assertEqual(self.reply("to_json", ' { "x":false,"a":42}'), ["", '{"a":42,"x":false}'])
+        for op, literal in (("object", "{}"), ("array", "[]"), ("null", "null")):
+            self.assertEqual(self.reply(op), ["", literal])
+        for flag in ("true", "false"):
+            doc = '{"version":1, "enabled":' + flag + '}'
+            self.assertEqual(self.reply("has", doc, "version"), ["", "true"])
+            self.assertEqual(self.reply("get", doc, "version"), ["", "1"])
+            self.assertEqual(self.reply("number", "1"), ["", "1"])
+            self.assertEqual(self.reply("optional_get", doc, "enabled"), ["", flag])
+            self.assertEqual(self.reply("boolean", flag), ["", flag])
+
+    def test_missing_null_and_text(self):
+        doc = '{"z":null, "a":{"z":"nested","a":1}, "":""}'
+        self.assertEqual(self.reply("has", doc, "z"), ["", "true"])
+        self.assertEqual(self.reply("optional_get", doc, "z"), ["", "null"])
+        self.assertEqual(self.reply("get", doc, "a"), ["", '{"a":1,"z":"nested"}'])
+        self.assertEqual(self.reply("get", doc, ""), ["", '""'])
+        self.assertEqual(self.reply("has", "{}", "x"), ["", "false"])
+        self.assertEqual(self.reply("optional_get", doc, "x"), ["", ""])
+        self.assertEqual(self.reply("get", doc, "x"), ['missing object member "x"', ""])
+        self.assertEqual(self.reply("has", "null", "x"), ["expected object", ""])
+        for kind in ("boolean", "text", "number"):
+            self.assertEqual(self.reply(kind, "null"), ["expected " + kind, ""])
+        text = 'a\t"b"\n'
+        encoded = self.reply("string", "", text)[1]
+        self.assertEqual(self.reply("text", encoded), ["", text])
+        self.assertEqual(self.reply("array_items", '[{},[],null]', "", 2), ["", "3", "{}", "[]"])
+
+    def test_empty_conversation_snapshot(self):
+        prefix = "bounded_json:33554432:"
+        source = '{"version":1,"revision":0,"threads":[],"activeThreadId":null,"pinned":[],"drafts":{}}'
+        encoded = '{"activeThreadId":null,"drafts":{},"pinned":[],"revision":0,"threads":[],"version":1}'
+        self.assertEqual(self.reply(prefix + "from_json", source), ["", encoded])
+        self.assertEqual(self.reply("integer", "", "0"), ["", "0"])
+        for key, value, kind in (("version", "1", "integer"), ("revision", "0", "integer"),
+                                 ("threads", "[]", "array"), ("pinned", "[]", "array"),
+                                 ("drafts", "{}", "object"), ("activeThreadId", "null", "null")):
+            self.assertEqual(self.reply(prefix + "optional_get", encoded, key), ["", value])
+            self.assertEqual(self.reply(prefix + "kind", value), ["", kind])
+        self.assertEqual(self.reply(prefix + "optional_get", encoded, "remoteThreadReceipts"), ["", ""])
+        self.assertEqual(self.reply("array_items", "[]", "", 416), ["", "0"])
+        for value, kind in (("false", "boolean"), ('"e"', "text"), ("-0", "integer"),
+                            ("1.0", "decimal"), ("1E-2", "decimal")):
+            self.assertEqual(self.reply("kind", value), ["", kind])
+
+    def test_caller_budget_never_expands_guest_limits(self):
+        for limit in ("", "0", "+1", "-1", " 20", "1.0", "10x", "100663297", "9" * 80):
+            self.assertIsNone(self.reply(f"bounded_json:{limit}:from_json", "{}"), limit)
+        for action in ("", "number", "integer", "from_json:", "bounded_json:10:kind"):
+            self.assertIsNone(self.reply("bounded_json:10:" + action, "1"), action)
+        prefix = "bounded_json:100663296:"
+        self.assertEqual(self.reply(prefix + "from_json", " {} "), ["", "{}"])
+        self.assertIsNone(self.reply(prefix + "from_json", " " * 65535 + "{}"))
+        self.assertIsNone(self.reply(prefix + "from_json", "[[[[[[[0]]]]]]]"))
+        self.assertIsNone(self.reply(prefix + "from_json", "{}", capacity=1))
+        self.assertEqual(self.reply("bounded_json:7:from_json", r'"\r"'),
+                         ["JSON output exceeds the caller's JSON byte limit", ""])
+        for value in ("", "01", "1e2", "1.0", "+1", "-0 ", "null"):
+            self.assertIsNone(self.reply("integer", "", value))
+        for name, op, source, arg in (("source", "from_json", " [0]", ""),
+                                      ("argument", "optional_get", "{}", "long"),
+                                      ("NILData result", "kind", "1", "")):
+            self.assertEqual(self.reply("bounded_json:3:" + op, source, arg),
+                             [name + " exceeds the caller's JSON byte limit", ""])
+
+    def test_refusals(self):
+        for source in ('{"x":1,"x":2}', '{"x":1,"z":}', '{"x":1} trailing',
+                       '{"x":01}', '{"x":"é"}', '{"x":' + '[' * 7 + '0' + ']' * 7 + '}'):
+            self.assertIsNone(self.reply("optional_get", source, "x"), source)
+        for source in ('"trailing" extra', r'"\u0000"', r'"\uD800"', r'"\u00ZZ"', '"broken'):
+            self.assertIsNone(self.reply("text", source), source)
+        self.assertIsNone(self.reply("object", index=1))
+        self.assertIsNone(self.reply("boolean", "null", capacity=15))
+        self.assertIsNone(self.reply("get", "{}", "x" * 513))
+        self.assertIsNone(self.reply("unsupported"))
+
+
+if __name__ == "__main__":
+    unittest.main()

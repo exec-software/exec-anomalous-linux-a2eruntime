@@ -1,0 +1,144 @@
+#!/bin/sh
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+# Stop the trusted Linux adapter just before switching to the guest stack.
+# Check the actual launch page against the upstream codec, including argv.
+set -eu
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 ANOMALOUS_ROOT BUNDLE_DIR" >&2
+    exit 2
+fi
+kernel=$(CDPATH='' cd -- "$1" && pwd -P)
+runtime=$(CDPATH='' cd -- "$2" && pwd -P)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/a2e-descriptor.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$tmp"
+"$runtime/a2e" unpack "$runtime/antimatter-next.re" verified >/dev/null
+python3 - "$runtime" <<'PY'
+import fcntl
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+runtime = Path(sys.argv[1])
+data = Path("verified/share/antimatter")
+env = {"PATH": os.environ["PATH"], "HOME": str(Path.cwd()), "ANTIMATTER_INSTANCE": "trace",
+       "ANTIMATTER_PORT": "47156", "ANTIMATTER_RENDERER_DIR": "/test/renderer",
+       "ANTIMATTER_STATE_DIR": "/test/state"}
+
+
+def capture(role, descriptor, fd=None, mode=""):
+    label = f"{mode}-{role}" if mode else role
+    command = [runtime / "bin/a2e-nil"]
+    if fd is not None:
+        command.extend([f"--{mode}-probe-fd", str(fd)])
+    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, "main"])
+    if role == "desktop":
+        command.extend(["/test/provider", "http://127.0.0.1:47156/", "--smoke"])
+    subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
+                    "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
+                    "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
+                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a8",
+                    "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
+                   check=True, timeout=30, stdout=subprocess.DEVNULL)
+    modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
+             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11}
+    expected = modes[mode.removeprefix("wide-")] | (int(mode.startswith("wide-")) << 32)
+    if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
+        raise ValueError("wrong probe activation mode")
+
+
+policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
+revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 12)}.get(policy.get("schema"), 0)
+for role in ("server", "desktop"):
+    base = data / (role + ".anpg")
+    capture(role, base)
+    if not revision or not policy["operations"][role]:
+        continue
+    if role == "desktop":
+        base = Path("timed-desktop.anpg")
+        base.write_bytes(bytes.fromhex(policy["desktop_anpg"]))
+    fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    try:
+        os.ftruncate(fd, 4096)
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        capture(role, base, fd, "timed")
+        if revision >= 3:
+            if role == "server":
+                base = Path("listener.anpg")
+                base.write_bytes(bytes.fromhex(policy["listener_anpg"]))
+            capture(role, base, fd, "loopback")
+            if role == "server" and "startup" in policy:
+                capture(role, base, fd, "startup")
+                if "catalog" in policy:
+                    capture(role, base, fd, "catalog")
+                if "settings" in policy:
+                    capture(role, base, fd, "settings")
+                if revision >= 7:
+                    if "relay" not in policy:
+                        raise ValueError("missing relay policy")
+                    capture(role, base, fd, "relay")
+                    if "pattern_sha256" in policy:
+                        capture(role, base, fd, "relay-pattern")
+                if revision >= 8:
+                    if "engine" not in policy or "pattern_sha256" not in policy:
+                        raise ValueError("missing engine policy or pattern adapter")
+                    capture(role, base, fd, "engine")
+                if revision >= 9:
+                    suffix = ["regex.search", "net.wait", "net.next_ready"]
+                    if revision >= 10:
+                        suffix += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
+                                   "net.received", "net.send_some", "net.unwatch", "net.close"]
+                    if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
+                        raise ValueError("missing movie policy or unexpected server operations")
+                    capture(role, base, fd, "movie")
+                    if revision >= 10:
+                        if "health" not in policy:
+                            raise ValueError("missing health policy")
+                        capture(role, base, fd, "health")
+                    if revision == 11:
+                        capture(role, base, fd, "wide-movie")
+                        capture(role, base, fd, "wide-health")
+    finally:
+        os.close(fd)
+PY
+rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
+    "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
+rustc --edition 2024 --extern anomalous_native_runtime=libanomalous_native_runtime.rlib -o check - <<'RS'
+use anomalous_native_runtime::{program_descriptor, service};
+
+fn main() {
+    for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
+                  "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
+                  "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server"] {
+        let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
+        let path = format!("{label}.wire");
+        if label != role && !std::path::Path::new(&path).exists() { continue; }
+        let bytes = std::fs::read(&path).unwrap();
+        let desc = program_descriptor::decode(&bytes).unwrap();
+        let packed = std::fs::metadata(format!("verified/share/antimatter/{role}.nil.lz4")).unwrap().len();
+        let mut args = format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes();
+        if role == "desktop" {
+            args.extend_from_slice(b"/test/provider\0http://127.0.0.1:47156/\0--smoke\0");
+        }
+        let grants = if matches!(label, "timed-desktop" | "loopback-desktop" | "loopback-server" |
+                                  "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
+                                  "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
+                                  "wide-movie-server" | "wide-health-server") {
+            service::file_read | service::clock_read
+        } else {
+            service::file_read
+        };
+        let expected = program_descriptor::try_new(
+            0x804000, 64 << 20, 0x41, packed, 0, grants, &args
+        ).unwrap();
+        assert_eq!(desc, expected);
+        assert_eq!(desc.encode().as_slice(), bytes);
+        println!("{label} live ANPG round trip passed, {} argument bytes, service mask {grants}", args.len());
+    }
+}
+RS
+./check

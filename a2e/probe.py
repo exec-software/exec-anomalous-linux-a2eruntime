@@ -1,0 +1,714 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Task-local Linux controller for explicit, disposable service probes only."""
+
+from contextlib import contextmanager, ExitStack
+import fcntl
+import errno
+from hashlib import sha256
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+if __package__:
+    from .probe_listener import HealthListener, Listener
+    from .probe_renderer import Renderer
+    from .probe_state import StateGrant
+else:
+    from probe_listener import HealthListener, Listener
+    from probe_renderer import Renderer
+    from probe_state import StateGrant
+
+
+# This is a private exchange with the A2E interpreter, outside the ANPG ABI.
+# On x86-64 the aligned single-byte state is published last by the controller.
+# Each task has a distinct, zeroed, size-sealed page. No service descriptor
+# or host pointer is sent to an application.
+WIRE = struct.Struct("<IIIqq")  # sequence, operation, length, first, second
+WRITE, REGULAR, READ, HELD = SETTINGS_ONLY = ("file.write_bytes_durable", "file.is_private_regular_file",
+                                             "file.read_regular_bytes", "file.file_lock_is_held")
+SEARCH = "regex.search"
+HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
+               "net.received", "net.send_some", "net.unwatch", "net.close")
+OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
+              "file.acquire_file_lock", "webview.v1.configure", "webview.v1.window",
+              "webview.v1.show", "webview.v1.close", "std_time.now", "webview.v1.poll",
+              "webview.v1.event_number", "webview.v1.event_text", "webview.v1.release_event",
+              "webview.v1.set_minimum_window_size", "net.listen", "net.set_blocking", "net.watch",
+              "webview.v1.navigate", "webview.v1.evaluate_function", "TIME_SLEEP", "random.hex",
+              "file.is_executable", "file.inspect_rooted_directory",
+              "file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory",
+              "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
+              "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex", *SETTINGS_ONLY, SEARCH,
+              "net.wait", "net.next_ready", *HEALTH_ONLY)
+CATALOG = ("file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory")
+STARTUP_ONLY = ("random.hex", "file.is_executable", "file.inspect_rooted_directory", *CATALOG)
+LIST, INSPECT, SNAPSHOT = ("file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
+                           "file.read_owned_rooted_snapshot")
+CATALOG_ONLY = (LIST, INSPECT, SNAPSHOT, "random.bytes", "checksum.sha256_hex")
+ENTRY = struct.Struct("<BBqq")
+NUMBERS = ("window", "kind", "sequence", "operation", "value_kind", "source_kind", "frame_kind", "failure_kind")
+TEXTS = ("payload_json", "source_url", "source_origin", "detail")
+SEALS = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+PROVIDER = "/provider/libnilwebview.so"
+ADDRESS = "http://127.0.0.1:47156/"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def private_loopback():
+    # Only the single-use probe CLI enters this namespace, before it starts
+    # any helper or HTTP thread. Keep our uid/gid when crossing the boundary.
+    require(hasattr(os, "unshare"), "loopback probes require Python 3.12 and Linux namespaces")
+    uid, gid = os.getuid(), os.getgid()
+    try:
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+        for name, value in (("setgroups", "deny"), ("uid_map", f"{uid} {uid} 1"),
+                            ("gid_map", f"{gid} {gid} 1")):
+            Path("/proc/self", name).write_text(value + "\n")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
+            # SIOCSIFFLAGS, struct ifreq on Linux x86-64, IFF_UP.
+            fcntl.ioctl(control, 0x8914, struct.pack("16sH22x", b"lo", 1))
+        require([name for _, name in socket.if_nameindex()] == ["lo"], "expected loopback only")
+    except OSError as exc:
+        raise ValueError(f"cannot isolate Linux loopback: {exc}") from exc
+
+
+@contextmanager
+def memory_file(name, data=None):
+    fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        if data is None:
+            os.ftruncate(fd, 4096)
+        else:
+            require(os.write(fd, data) == len(data), "short provider copy")
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS | (fcntl.F_SEAL_WRITE if data is not None else 0))
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def webview(bundle, report, scratch, snapshot):
+    # Both binaries are read once, verified and executed from sealed bytes.
+    # A guest path never reaches dlopen. The provider has an isolated profile.
+    provider = snapshot(bundle / "lib/libnilwebview.so", 128 << 20)
+    helper = snapshot(bundle / "libexec/probe-webview", 4 << 20)
+    require(sha256(provider).hexdigest() == report["runtime"]["lib/libnilwebview.so"]
+            and sha256(helper).hexdigest() == report["linux_probe"]["adapter_sha256"],
+            "probe adapter or WebView provider identity mismatch")
+    env = {name: os.environ[name] for name in
+           ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+           if name in os.environ}
+    if os.environ.get("A2E_CAPTURE_FRAME") == "1":
+        env["A2E_CAPTURE_FRAME"] = "1"
+    env.update(HOME=str(scratch), TMPDIR=str(scratch), PATH=os.defpath, LANG="C.UTF-8",
+               MESA_SHADER_CACHE_DISABLE="true", GIO_USE_VFS="local", GTK_A11Y="none",
+               XDG_DATA_HOME=str(scratch / "data"), XDG_CONFIG_HOME=str(scratch / "config"),
+               XDG_CACHE_HOME=str(scratch / "cache"), XDG_STATE_HOME=str(scratch / "state"))
+    with ExitStack() as files:
+        # X11 and headless runs need no access to the caller's runtime
+        # directory. WebKit creates Unix sockets with a short path budget
+        # even when the enclosing build and TMPDIR have long paths.
+        if not env.get("WAYLAND_DISPLAY"):
+            env["XDG_RUNTIME_DIR"] = files.enter_context(
+                tempfile.TemporaryDirectory(prefix="a2ew-", dir="/tmp"))
+        lib = files.enter_context(memory_file("a2e-webview", provider))
+        exe = files.enter_context(memory_file("a2e-adapter", helper))
+        with subprocess.Popen([f"/proc/self/fd/{exe}", f"/proc/self/fd/{lib}"], pass_fds=(exe, lib),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=scratch,
+                              stderr=subprocess.DEVNULL) as process:
+            try:
+                yield process
+            finally:
+                process.stdin.close()
+                try:
+                    require(process.wait(timeout=5) == 0, "WebView probe teardown failed")
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+
+
+class Desktop:
+    def __init__(self, process, address=None, smoke=None):
+        self.process = process
+        self.window = None
+        self.configured = False
+        self.event = None
+        self.released = False
+        self.address = address
+        self.smoke = smoke
+        self.phase = "ready"
+        self.pending = None
+        self.fields = {}
+
+    def request(self, op, text, first, second, third=0):
+        require(not third or op == "webview.v1.set_minimum_window_size", "unexpected third argument")
+        if op == "TIME_SLEEP":
+            require(self.smoke and self.phase == "retry" and not text and not second
+                    and first == self.smoke["sleep_ms"], "unexpected desktop sleep")
+            time.sleep(first / 1000)
+            self.phase = "shown"
+            return 0, ""
+        if op == "webview.v1.configure":
+            require(not self.configured and text == PROVIDER and not first and not second, "provider denied")
+            line = "configure"
+        elif op == "webview.v1.window":
+            require(self.configured and self.window is None and text == "Antimatter"
+                    and (first, second) == (1200, 800), "unexpected window request")
+            line = f"window {first} {second} {text}"
+        elif op == "webview.v1.poll":
+            require(self.window == first and not second and not text and self.event is None
+                    and not self.released, "invalid WebView poll")
+            line = "poll"
+        elif op in ("webview.v1.event_number", "webview.v1.event_text"):
+            fields = NUMBERS if op.endswith("number") else TEXTS
+            require(self.event == first and not second and text in fields, "unknown WebView event field")
+            line = f"{op.rsplit('.', 1)[1]} {first} {text}"
+        elif op == "webview.v1.release_event":
+            require(self.event == first and not second and not text, "invalid WebView release")
+            line = f"release_event {first}"
+        elif op == "webview.v1.set_minimum_window_size":
+            require(self.window == first and self.released and self.phase == "ready"
+                    and not text and (second, third) == (640, 480),
+                    "invalid minimum window size")
+            line = "set_minimum_window_size 640 480"
+        elif op == "webview.v1.navigate":
+            require(self.smoke and self.phase == "minimum" and self.window == first and not second
+                    and text == self.address, "unbound WebView navigation")
+            line = f"navigate {text}"
+        elif op == "webview.v1.evaluate_function":
+            require(self.smoke and self.phase == "shown" and self.window == first and not second
+                    and sha256(text.encode()).hexdigest() == self.smoke["script_sha256"],
+                    "unexpected WebView script")
+            line = "evaluate_function " + text.encode().hex()
+        else:
+            require(op in ("webview.v1.show", "webview.v1.close") and self.window is not None
+                    and not text and first == self.window and not second, "unbound window")
+            line = op.rsplit(".", 1)[1]
+            if self.smoke and line == "show":
+                require(self.phase == "navigated", "navigation incomplete")
+        self.process.stdin.write((line + "\n").encode())
+        self.process.stdin.flush()
+        require(select.select([self.process.stdout], [], [], 12)[0], "WebView adapter timed out")
+        reply = self.process.stdout.readline(1025)
+        require(reply.endswith(b"\n") and len(reply) <= 1024, "bad WebView reply")
+        kind, sep, result = reply[:-1].decode().partition(" ")
+        require(sep and result and kind in ("ok", "error"), "bad WebView response")
+        if kind == "error":
+            return 0, result
+        if op == "webview.v1.event_text":
+            require(re.fullmatch(r"text:(?:[0-9a-fA-F]{2}){0,480}", result), "bad WebView event text")
+            self.fields[text] = bytes.fromhex(result[5:]).decode()
+            return self.fields[text], ""
+        value = int(result)
+        if line == "configure":
+            self.configured = True
+        elif op == "webview.v1.window":
+            require(value > 0, "bad WebView handle")
+            self.window = value
+        elif line == "poll":
+            require(value > 0, "missing WebView snapshot")
+            self.event = value
+            self.fields.clear()
+        elif op == "webview.v1.event_number":
+            self.fields[text] = value
+        elif op == "webview.v1.release_event":
+            self.event, self.released = None, True
+            if self.pending is not None:
+                require(self.fields.get("window") == self.window and self.fields.get("operation") == self.pending,
+                        "wrong WebView completion")
+                kind = self.fields.get("kind")
+                if self.phase == "navigation" and kind == 3:
+                    require(json.loads(self.fields["payload_json"]) == self.address, "unexpected final URL")
+                    self.phase = "navigated"
+                elif self.phase == "script" and kind == 5:
+                    self.phase = "retry"
+                else:
+                    self.phase = "failed"
+                self.pending = None
+        elif op == "webview.v1.set_minimum_window_size":
+            self.phase = "minimum"
+        elif op in ("webview.v1.navigate", "webview.v1.evaluate_function"):
+            require(value > 0, "bad WebView operation")
+            self.pending, self.released = value, False
+            self.phase = "navigation" if op.endswith(".navigate") else "script"
+        elif line == "show":
+            self.phase = "shown"
+        elif line == "close":
+            self.window = None
+        return value, ""
+
+
+def occupied_error(reservation, host, port, backlog):
+    # The reserved socket never listens. The second bind must encounter it.
+    # Do not let the application choose an actual network destination.
+    require(reservation is not None and host == "127.0.0.1"
+            and (host, port) == reservation.getsockname() and backlog == 512, "unbound endpoint")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as attempt:
+        attempt.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            attempt.bind((host, port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return 0, "net: Address already in use"
+            raise
+        raise ValueError("lost occupied port reservation")
+
+
+def pack_directory(entries):
+    # The SDK's limit counts entries. The separate wire bound counts bytes.
+    # Refuse a result that does not fit instead of silently truncating it.
+    data = bytearray()
+    rows = []
+    for name, kind, size, modified in entries:
+        raw = name.encode()
+        require(0 < len(raw) <= 255 and kind in ("directory", "file")
+                and 0 <= size < (1 << 63) and (kind == "file" or not size)
+                and -(1 << 63) <= modified < (1 << 63), "invalid catalog entry")
+        require(len(data) + ENTRY.size + len(raw) <= 1024, "excessive catalog reply")
+        data.extend(ENTRY.pack(len(raw), kind == "directory", size, modified))
+        data.extend(raw)
+        rows.append(dict(name=name, kind=kind, size=size, modified_ms=modified))
+    return rows, data
+
+
+def pattern_search(fd, raw, split, start, full):
+    """Translate one binary SDK request. Neither text argument goes into the receipt."""
+    require(fd is not None and 0 <= split <= len(raw) <= 1024 and full in (0, 1),
+            "invalid pattern request")
+    size = len(raw) - split
+    packet = struct.pack("<4q", split, size, start, full) + raw
+    result = subprocess.run([f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=packet,
+                            capture_output=True, env={}, timeout=3)
+    data = result.stdout
+    require(not result.returncode and not result.stderr and len(data) <= 1024
+            and len(data) % 16 == 8, "invalid pattern response")
+    words = struct.unpack(f"<{len(data)//8}q", data)
+    require(0 <= words[0] <= 5 and (words[0] == 1) == (len(words) > 1), "invalid pattern status")
+    for i in range(1, len(words), 2):
+        begin, count = words[i:i+2]
+        require((i > 1 and begin == count == -1) or (0 <= begin <= size and 0 <= count <= size - begin),
+                "invalid pattern span")
+    return data, list(words)
+
+
+def serve(channel, controller, allowed, events, reservation=None, listener=None, pattern_fd=None):
+    number, code, size, first, second = WIRE.unpack_from(channel, 4)
+    limit = 256 if "TIME_SLEEP" in allowed or "random.hex" in allowed else 32 if "webview.v1.poll" in allowed else 16
+    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS)
+            and size <= 1024, "bad probe request or sequence")
+    op = OPERATIONS[code]
+    require(op in allowed, "probe operation denied")
+    raw = bytes(channel[32:32+size])
+    text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some") else raw.decode()
+    third, = struct.unpack_from("<q", channel, 1192)
+    if isinstance(controller, StateGrant):
+        require((not third or op in (LIST, SNAPSHOT, SEARCH)) and
+                (op.startswith("net.") or op in ("random.hex", SEARCH) or op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
+                (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
+        if isinstance(listener, HealthListener) and listener.watching and op.startswith("net."):
+            controller.movie_event(op)
+            value, error = listener.exchange(op, first, second, raw)
+        elif op in HEALTH_ONLY:
+            raise ValueError("health operation requires a watched test listener")
+        elif op == "net.listen":
+            require(controller.locked, "listen requires locked private state")
+            if listener is not None:
+                value, error = listener.listen(text, first, second)
+            else:
+                value, error = occupied_error(reservation, text, first, second)
+        elif op in ("net.wait", "net.next_ready"):
+            require(not text and not second and first == (100 if op == "net.wait" else 0)
+                    and listener is not None and listener.watching,
+                    "bad idle wait arguments")
+            controller.movie_event(op)
+            value, error = listener.wait_idle(first) if op == "net.wait" else listener.next_ready()
+        elif op in ("net.set_blocking", "net.watch"):
+            require(controller.locked and listener is not None and not text, "no active listener")
+            if op == "net.set_blocking":
+                require(second == 0, "expected nonblocking listener")
+                value, error = listener.set_blocking(first, False)
+            else:
+                value, error = listener.watch(first, second)
+        elif op == SEARCH:
+            require(listener is not None and listener.watching and pattern_fd is not None,
+                    "no active relay pattern adapter")
+            controller.relay_search()
+            value, words = pattern_search(pattern_fd, raw, first, second, third)
+            error = ""
+        elif op in SETTINGS_ONLY:
+            require(controller.starting and controller.settings_locked and listener is not None
+                    and listener.watching, "settings require locked startup")
+            if op == WRITE:
+                require(0 < first < size and second in (0, 1), "bad settings publication")
+                text = raw[:first].decode()
+                payload = raw[first:]
+                value, error = controller.write_settings(text, payload, bool(second))
+            elif op == HELD:
+                require(not size and not second, "bad settings lock query")
+                value, error = controller.settings_lock_held(first)
+            elif op == REGULAR:
+                require(not first and not second, "bad settings inspection")
+                value, error = controller.private_settings(text)
+            else:
+                require(not second, "bad settings read")
+                if controller.engine_active is True:
+                    value, error = controller.engine_manifest(text, first)
+                else:
+                    value, error = controller.read_settings(text, first), ""
+        elif op == "checksum.sha256_hex" and HELD in allowed:
+            require(listener is not None and listener.watching and not first and not second,
+                    "unexpected settings checksum")
+            value, error = controller.settings_digest(raw), ""
+        elif op == "checksum.sha256_hex":
+            require(controller.starting and controller.settings_locked and listener is not None
+                    and listener.watching and not first and not second and raw == b"ADKS1\0"
+                    and not any(row["operation"] == op for row in events), "unexpected settings checksum")
+            value, error = sha256(raw).hexdigest(), ""
+        elif op == "random.bytes":
+            require(controller.starting and listener is not None and listener.watching
+                    and not text and not second and first == 16
+                    and not any(row["operation"] == op for row in events)
+                    and events and events[-1].get("path") == "/state/impulse-schedule.json",
+                    "unexpected journal entropy request")
+            # NIL text holds arbitrary bytes, including NUL and non-UTF-8.
+            controller.journal_ready()
+            value, error = os.urandom(first), ""
+            require(len(value) == first, "incomplete operating system entropy")
+        elif op == "random.hex":
+            require(controller.starting and listener is not None and listener.watching
+                    and not text and not second, "unexpected startup entropy request")
+            if first == 8:
+                require([row["bytes"] for row in events if row["operation"] in (op, "random.bytes")] == [24, 16]
+                        and events[-1]["operation"] == HELD and events[-1]["value"] == 1,
+                        "unexpected relay entropy request")
+                controller.relay_ready()
+            else:
+                require(first == 24 and not any(row["operation"] == op for row in events),
+                        "unexpected startup entropy request")
+            # Match the SDK's lowercase hex from the operating system. Return
+            # the bytes only to this task. Keep just the count in evidence.
+            value, error = os.urandom(first).hex(), ""
+            require(len(value) == first * 2, "incomplete operating system entropy")
+        elif op in STARTUP_ONLY or op in CATALOG_ONLY:
+            require(controller.starting and listener is not None and listener.watching
+                    and any(row["operation"] == "random.hex" for row in events), "expected server startup")
+            if op in CATALOG or op in CATALOG_ONLY:
+                require(first > 0 and second > 0 and first + second <= size
+                        and (op == LIST or first + second < size), "invalid catalog spans")
+                root = channel[32:32+first].decode()
+                identity = channel[32+first:32+first+second].decode()
+                child = channel[32+first+second:32+size].decode()
+                text = root + "/" + child if child else root
+                if op == LIST:
+                    value, error = controller.list_catalog(root, identity, child, third), ""
+                elif op == INSPECT and child == "pensieve":
+                    value, error = 0, controller.inspect_pensieve(root, identity, child)
+                elif op == SNAPSHOT:
+                    value, error = 0, controller.read_idle(root, identity, child, third)
+                else:
+                    value, error = controller.catalog(op, root, identity, child), ""
+            else:
+                value, error = controller.request(op, text)
+        elif op == "std_time.now":
+            require(controller.locked and not text, "wall clock requires locked private state")
+            if controller.engine_active:
+                controller.movie_event(op)
+            value, error = time.time_ns() // 1_000_000, ""
+        else:
+            value, error = controller.request(op, text, bool(first))
+    else:
+        value, error = controller.request(op, text, first, second, third)
+    data = (value if isinstance(value, str) else error).encode()
+    reply = 0 if isinstance(value, str) else value
+    if op in ("random.bytes", READ, SEARCH) and not error:
+        reply, data = 0, value
+    if op == LIST:
+        value, data = pack_directory(value)
+        reply = len(value)
+    if op in ("file.inspect_rooted_directory", "file.create_verified_rooted_private_directory", INSPECT) and not error:
+        path = text.encode()
+        reply, data = len(path), path + data
+    require(len(data) <= 1024, "excessive service reply")
+    row = {"operation": op, "value": value, "error": error}
+    if op == SEARCH:
+        row = {"operation": op, "pattern_bytes": first, "input_bytes": size - first,
+               "start": second, "full": bool(third), "result": words, "error": error}
+    elif op in ("random.hex", "random.bytes"):
+        row = {"operation": op, "bytes": first, "error": error}
+    elif op == "checksum.sha256_hex":
+        row["bytes"] = size
+    elif op == HELD:
+        row["handle"] = first
+    elif op == WRITE:
+        row.update(path=text, replace=bool(second), bytes=len(payload), sha256=sha256(payload).hexdigest())
+    elif op == READ:
+        row = {"operation": op, "path": text, "limit": first, "error": error}
+        if not error:
+            row.update(bytes=len(data), sha256=sha256(data).hexdigest())
+    elif op == "net.wait":
+        row["timeout_ms"] = first
+    elif op == "net.send_some":
+        row.update(listener.response)
+    elif op in ("file.exists", "file.is_private_directory") and controller.engine_active:
+        row["path"] = text
+    elif op in STARTUP_ONLY or op in CATALOG_ONLY or (LIST in allowed and
+            (text in ("/state/impulse-schedule.json", "/state/model-downloads", "/runtime",
+                      "/state/model-download-location", "/state/goetic-preferences.json") or
+             text.startswith("/state/dimension-settings"))):
+        row["path"] = text
+    if op in (LIST, SNAPSHOT):
+        row["limit"] = third
+    if op == "net.listen":
+        row["port"] = first
+    if op in ("net.set_blocking", "net.watch", "net.accept", "net.set_no_delay", "net.peer_address",
+              "net.receive", "net.unwatch", "net.close"):
+        row.update(handle=first, argument=second)
+    if op == "webview.v1.navigate":
+        row["address"] = text
+    if op == "webview.v1.evaluate_function":
+        row["script_sha256"] = sha256(text.encode()).hexdigest()
+    if op == "TIME_SLEEP":
+        row["ms"] = first
+    if op in ("webview.v1.event_number", "webview.v1.event_text"):
+        row["field"] = text
+    events.append(row)
+    WIRE.pack_into(channel, 4, number, code, len(data), reply, 0)
+    channel[32:32+len(data)] = data
+    channel[0] = 3 if error else 2
+
+
+def guest_setup(command, report, root, env):
+    # Use the untouched server edition's own fresh-state default. This function
+    # has neither a service channel nor a clock grant. Bind it to the same image.
+    function = report["linux_probe"]["smoke"]["setup_function"]
+    data = command[3].parent
+    result = subprocess.run([*command[:2], "server", data / "server.nil.lz4", data / "server.anpg", function],
+                            cwd=root, env=env, capture_output=True, timeout=15)
+    require(result.returncode == 0 and not result.stderr, "guest setup failed")
+    reply = json.loads(result.stdout)
+    require(reply["execution"] == "anpg-native-nil" and reply["role"] == "server"
+            and reply["function"] == function and reply["sha256"] == report["roles"]["server"]["sha256"]
+            and isinstance(reply["value"], str), "wrong setup function or edition")
+    return reply
+
+
+def probe(bundle, root, receipt, report, role, scenario, command, snapshot, files=None):
+    if role != "server" or scenario not in REOPEN:
+        return _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files)
+
+    # Two independent processes, one disposable profile. Close the first
+    # listener, channel and locks before reacquiring any resource by name.
+    policy = report["linux_probe"]
+    family = scenario.removesuffix("-reopen")
+    _check_fixture(policy, family, scenario)
+    fresh = StateGrant(root, family)
+    first = _launch(bundle, root, receipt, report, role, family, command.copy(), snapshot, files, fresh)
+    require(first.get("settings", {}).get("published_sha256") == policy["settings"]["replace_sha256"],
+            "settings migration did not complete")
+    second = _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, fresh.reopen())
+    require(second.get("settings") == first["settings"], "reopened settings do not match")
+    second["first_launch"] = first
+    return second
+
+
+REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 12)}
+
+
+def _check_fixture(policy, family, scenario):
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10}[family]
+    require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
+            and scenario in policy.get(family, {}).get("fixtures", []),
+            f"no signed {family} scenario")
+
+
+def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, state=None):
+    policy = report["linux_probe"]
+    allowed = policy["operations"][role]
+    require(allowed, "no Linux probe authorized for this role")
+    env = {"HOME": str(root), "PATH": os.defpath, "TMPDIR": str(root)}
+    events = []
+    output = {"event": "linux.probe", "role": role, "scenario": scenario, "services": events,
+              "execution": "anpg-native-nil", "reliquary_sha256": receipt["sha256"],
+              "sha256": report["roles"][role]["sha256"]}
+    version = _VERSIONS.get(policy.get("schema"), 0)
+    health = role == "server" and scenario in ("health", "health-reopen")
+    movie = health or (role == "server" and scenario in ("movie", "movie-reopen"))
+    engine = movie or (role == "server" and scenario in ("engine", "engine-reopen"))
+    relay = engine or (role == "server" and scenario in ("relay", "relay-reopen"))
+    reopen = role == "server" and scenario in REOPEN
+    settings = relay or reopen or (role == "server" and scenario == "settings")
+    if not relay:
+        allowed = [op for op in allowed if op != SEARCH]
+    if not movie:
+        allowed = [op for op in allowed if op not in ("net.wait", "net.next_ready")]
+    if not health:
+        allowed = [op for op in allowed if op not in HEALTH_ONLY]
+    catalog = settings or (role == "server" and scenario in ("catalog", "catalog-seeded"))
+    startup = catalog or (role == "server" and scenario == "startup")
+    paired = role == "desktop" and scenario == "paired"
+    loopback = startup or paired or (role, scenario) in (("server", "listener"), ("desktop", "smoke"))
+    if startup or paired:
+        require(version >= 4 and
+                ("startup" if startup else "paired_server") in policy, "no signed startup or paired scenario")
+    if settings:
+        _check_fixture(policy, scenario.removesuffix("-reopen"), scenario)
+        if engine:
+            require(SEARCH in allowed and policy.get("pattern_sha256"), "engine requires signed search")
+            output.update(keyring=policy["engine"]["keyring"], search_path=policy["engine"]["search_path"])
+        if movie:
+            require("net.wait" in allowed and "net.next_ready" in allowed, "missing signed wait operations")
+            if health:
+                require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
+            limits = policy["health" if health else "movie"]
+            require(limits["local_limit"] == (288 if version == 11 else 256), "unexpected local limit")
+            output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
+        if reopen:
+            require(state is not None, "missing original settings grant")
+            allowed = [op for op in allowed if op != WRITE]
+    else:
+        allowed = [op for op in allowed if op not in SETTINGS_ONLY]
+    if catalog and not settings:
+        require(version >= 5 and
+                scenario in policy.get("catalog", {}).get("fixtures", []), "no signed catalog scenario")
+    if not catalog:
+        allowed = [op for op in allowed if op not in CATALOG_ONLY]
+    if role == "server" and not startup:
+        allowed = [op for op in allowed if op not in STARTUP_ONLY]
+    if loopback:
+        require(version >= 3,
+                "no signed loopback scenario")
+        if not reopen:
+            private_loopback()
+        output["network"] = "private-loopback"
+    with ExitStack() as resources:
+        reservation = listener = renderer = pattern_fd = None
+        if relay and SEARCH in allowed:
+            helper = snapshot(bundle / "libexec/probe-pattern", 4 << 20)
+            require(sha256(helper).hexdigest() == policy.get("pattern_sha256"),
+                    "pattern adapter identity mismatch")
+            pattern_fd = resources.enter_context(memory_file("a2e-pattern", helper))
+        if role == "server":
+            if scenario == "occupied" or loopback:
+                require("net.listen" in allowed, "no signed occupied port scenario")
+                reservation = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+                reservation.bind(("127.0.0.1", 0))
+                if health:
+                    listener = HealthListener(reservation)
+                    resources.callback(listener.close)
+                elif loopback:
+                    listener = Listener(reservation)
+                env["ANTIMATTER_PORT"] = str(reservation.getsockname()[1])
+            controller = resources.enter_context(state or StateGrant(root, "fresh" if scenario == "occupied" else scenario))
+            env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
+        else:
+            require(scenario in ("window", "smoke", "paired"), "expected desktop window, smoke or paired probe")
+            if loopback:
+                require(files and policy.get("smoke"), "no signed renderer smoke test")
+                if paired:
+                    if __package__:
+                        from .probe_hosted import HostedServer
+                    else:
+                        from probe_hosted import HostedServer
+                    renderer = resources.enter_context(HostedServer(bundle, root, report, files, snapshot))
+                else:
+                    output["setup"] = guest_setup(command, report, root, env)
+                    renderer = resources.enter_context(Renderer(files, json.loads(output["setup"]["value"])))
+                allowed = [*allowed, "TIME_SLEEP"]
+            process = resources.enter_context(webview(bundle, report, root, snapshot))
+            controller = Desktop(process, renderer.address, policy["smoke"]) if renderer else Desktop(process)
+            command.extend([PROVIDER, renderer.address if renderer else ADDRESS, "--smoke"])
+        fd = resources.enter_context(memory_file("a2e-probe"))
+        channel = resources.enter_context(mmap.mmap(fd, 4096))
+        timed = version >= 2
+        switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
+        if movie:
+            width = "wide-" if version == 11 else ""
+            family = "health" if health else "movie"
+            switch = f"--{width}{family}-probe-fd"
+        elif engine:
+            switch = "--engine-probe-fd"
+        elif relay:
+            switch = "--relay-pattern-probe-fd" if pattern_fd is not None else "--relay-probe-fd"
+        elif settings:
+            switch = "--settings-probe-fd"
+        elif startup:
+            switch = "--catalog-probe-fd" if catalog else "--startup-probe-fd"
+        command[1:1] = [switch, str(fd)]
+        with subprocess.Popen(command, pass_fds=(fd,), cwd=root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as task:
+            try:
+                deadline = time.monotonic() + 28
+                while task.poll() is None:
+                    require(time.monotonic() < deadline, "Linux service probe timeout")
+                    if channel[0] == 1:
+                        serve(channel, controller, allowed, events, reservation, listener, pattern_fd)
+                    else:
+                        time.sleep(0.0005)
+                stdout, stderr = task.communicate(timeout=2)
+            finally:
+                if task.poll() is None:
+                    task.kill()
+        if role == "server":
+            output["locked"] = controller.locked
+        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
+            output["settings"] = controller.settings_evidence()
+        if catalog and any(row["operation"] == "random.bytes" for row in events):
+            steps, calls = struct.unpack_from("<II", channel, 1200)
+            require(steps and calls, "missing pre-journal counters")
+            output["before_journal"] = {"steps": steps, "calls": calls}
+        if timed:
+            count, reserved = struct.unpack_from("<II", channel, 1056)
+            clock = role == "desktop" or loopback
+            limit = 128 if health else 96 if movie else 16
+            require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
+            samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
+            if count > 16:
+                samples.extend(struct.unpack_from(f"<{count-16}q", channel, 1208))
+            require(all(t >= 0 for t in samples) and samples == sorted(samples), "bad monotonic time")
+            output["anpg"] = {"grants": ["edition_read"] + (["clock_read"] if clock else []),
+                              "monotonic_ms": samples}
+        if task.returncode:
+            match = re.fullmatch(r"a2e: unavailable interop \(guest status 15\) at (\S+) line (\d+), "
+                                 r"INTEROP_CALL (\S+), (\d+) steps, (\d+) calls\n", stderr.decode())
+            require(task.returncode == 1 and not stdout and match, stderr.decode().strip() or "probe failed")
+            symbol, line, target, steps, calls = match.groups()
+            output.update(status="blocked", blocked={"function": symbol, "line": int(line), "interop": target},
+                          steps=int(steps), calls=int(calls))
+        else:
+            reply = json.loads(stdout)
+            require(not stderr and reply["role"] == role and reply["function"] == "main"
+                    and reply["sha256"] == output["sha256"] and reply["execution"] == output["execution"],
+                    "probe returned a different edition")
+            output.update(status="returned", **{k: reply[k] for k in
+                          ("steps", "calls", "globals", "patterns", "value", "stdout")})
+        if health:
+            require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
+                    "incomplete health exchange or unexpected stop")
+    if paired:
+        output["paired_server"] = renderer.receipt()
+        if output.get("value") == 0:
+            require(controller.window is None and controller.phase == "retry"
+                    and json.loads(controller.fields["payload_json"]) == "ready"
+                    and events[-1]["operation"] == "webview.v1.close" and not events[-1]["error"],
+                    "missing paired desktop completion")
+    elif renderer:
+        output["renderer"] = renderer.receipt()
+        if output.get("value") == 0:
+            require(output["renderer"]["setup_requests"] and "index.html" in output["renderer"]["files"]
+                    and any(row["operation"] == "webview.v1.evaluate_function" for row in events),
+                    "missing guest smoke evidence")
+    return output
