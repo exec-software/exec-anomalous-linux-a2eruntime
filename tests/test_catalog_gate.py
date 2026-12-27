@@ -1,0 +1,664 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Exchange startup messages with a freestanding guest."""
+
+from dataclasses import dataclass, replace
+from hashlib import sha256
+import json
+import mmap
+from pathlib import Path
+import platform
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from a2e import probe
+from a2e.package import build_loader, compress, deployment, descriptor
+from test_inspect_nil import function, image, instruction as op, text, word
+
+
+ROOT = b"/state/model-downloads"
+IDENTITY = b"9:413"
+ARRAY = "array<nil::std::io::RootedDirectoryEntry>"
+RESULT = f"nil::std::core::Result<{ARRAY},text>"
+TEXT_RESULT = "nil::std::core::Result<text,text>"
+INT_RESULT = "nil::std::core::Result<i64,text>"
+LISTENER = 1 << 32
+PEER = (1 << 60) - 1  # Largest handle whose readable bit fits in signed i64.
+
+SETTINGS = b"/state/dimension-settings/settings.bin"
+MANIFEST = b"/state/vendor/beholdd/manifest.json"
+BINARY = b"ADKS1\0\xff/\x80\x00"
+BOOL_RESULT = "nil::std::core::Result<bool,text>"
+BYTES_RESULT = "nil::std::core::Result<array<u8>,text>"
+
+
+@dataclass(frozen=True)
+class Exchange:
+    """Expected outgoing fields followed by the reply from the test controller."""
+    target: str
+    payload: bytes = b""
+    first: int = 0
+    second: int = 0
+    third: int = 0
+    value: int = 0
+    data: bytes = b""
+    status: int = 2
+
+
+def directory_reply(count, data, status=2):
+    return Exchange(probe.LIST, ROOT + IDENTITY, len(ROOT), len(IDENTITY), 4096, count, data, status)
+
+
+def service(target, arity, result=BOOL_RESULT):
+    return op("INTEROP_CALL", "intrinsic", target, str(arity), result)
+
+
+def net_call(target, *args, result=INT_RESULT):
+    body = []
+    for arg in args:
+        if isinstance(arg, str):
+            body.append(op("PUSH_CONST_STR", arg))
+        else:
+            body.append(op("PUSH_CONST", str(int(arg))))
+            if type(arg) is bool:
+                body.append(op("CAST", "bool"))
+    return [*body, service("net." + target, len(args), result)]
+
+
+def health_turn():
+    """A complete socket transcript, at the request and response byte limits."""
+    return [
+        (net_call("listen", "host", 34567, 512), Exchange("net.listen", b"127.0.0.1", 34567, 512, value=LISTENER)),
+        (net_call("set_blocking", LISTENER, False), Exchange("net.set_blocking", first=LISTENER)),
+        (net_call("watch", LISTENER, 1), Exchange("net.watch", first=LISTENER, second=1, value=1)),
+        (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
+        (net_call("next_ready"), Exchange("net.next_ready", value=LISTENER * 8 + 1)),
+        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=PEER)),
+        (net_call("set_blocking", PEER, False), Exchange("net.set_blocking", first=PEER)),
+        (net_call("set_no_delay", PEER, True), Exchange("net.set_no_delay", first=PEER, second=1, value=1)),
+        (net_call("peer_address", PEER, result=TEXT_RESULT),
+         Exchange("net.peer_address", first=PEER, data=b"127.0.0.1:65535")),
+        (net_call("watch", PEER, 1), Exchange("net.watch", first=PEER, second=1, value=2)),
+        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER)),
+        (net_call("next_ready"), Exchange("net.next_ready")),
+        (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
+        (net_call("next_ready"), Exchange("net.next_ready", value=PEER * 8 + 1)),
+        (net_call("receive", PEER, 65536), Exchange("net.receive", first=PEER, second=65536, value=128)),
+        (net_call("received", result=TEXT_RESULT), Exchange("net.received", data=b"r" * 128)),
+        (net_call("next_ready"), Exchange("net.next_ready")),
+        (net_call("send_some", PEER, "large", 0), Exchange("net.send_some", b"x" * 1024, first=PEER, value=1024)),
+        (net_call("unwatch", PEER), Exchange("net.unwatch", first=PEER, value=1)),
+        (net_call("close", PEER), Exchange("net.close", first=PEER, value=1)),
+    ]
+
+
+def health_program(turn):
+    body, replies = [], []
+    for instructions, exchange in turn:
+        body.extend(instructions)
+        if exchange.target in ("net.peer_address", "net.received"):
+            body.extend([op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text"), op("STORE_LOCAL", exchange.target)])
+        else:
+            body.append(op("POP"))
+        replies.append(exchange)
+    return body, replies
+
+
+def entropy(size):
+    return [op("PUSH_CONST", str(size)), service("random.hex", 1, TEXT_RESULT)]
+
+
+def search(start=0, full=False):
+    return [op("PUSH_CONST_STR", "pattern"), op("PUSH_CONST_STR", "subject"),
+            op("PUSH_CONST", str(start)), op("PUSH_CONST", str(int(full))), op("CAST", "bool"),
+            service("regex.search", 4, "array<i64>")]
+
+
+def write(replace=False):
+    return [op("PUSH_CONST_STR", "path"), op("PUSH_CONST_STR", "binary"),
+            service("text.to_bytes", 1, "i64"), op("PUSH_CONST", str(int(replace))), op("CAST", "bool"),
+            service(probe.WRITE, 3)]
+
+
+def read(limit=262144):
+    return [op("PUSH_CONST_STR", "path"), op("PUSH_CONST", str(limit)), service(probe.READ, 2, BYTES_RESULT)]
+
+
+def listing(arity="4", result=RESULT):
+    return [op("PUSH_CONST_STR", key) for key in ("root", "id", "relative")] + [
+        op("PUSH_CONST", "4096"), op("INTEROP_CALL", "intrinsic", probe.LIST, arity, result)]
+
+
+def edition(body, kind, *, types=None, helpers=()):
+    main = (text("main") + word(0) + word(0) + text(kind) + word(0) + word(1)
+            + word(0) + word(len(body) + 1) + b"".join(body) + op("RET"))
+    values = {"duration": b"30", "root": ROOT, "id": IDENTITY, "relative": b"", "path": SETTINGS, "binary": BINARY,
+              "runtime": b"XDG_RUNTIME_DIR", "home": b"HOME", "unmapped": b"XDG_RUNTIME_DIR_EXTRA",
+              "keyring": b"ANTIMATTER_KEYRING", "search_path": b"PATH", "manifest": MANIFEST,
+              "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
+              "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
+              "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
+              "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+    constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
+    parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
+    if types is not None:
+        parts[1] = types
+    return image(4, 2, parts)
+
+
+@unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
+                     "the native host requires x86-64 Linux")
+class CatalogGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = root = Path(tmp.name)
+        (root / "bin").mkdir()
+        # Compile once. Each generated edition gets its own delivery records.
+        build_loader(root, root, bytes(160))
+        cls.loader = (root / "guest.rx").read_bytes()
+        build_loader(root, root, bytes(160), vm=True)
+
+    def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
+               denied=None, corrupt=None, types=None, helpers=()):
+        root = self.root
+        raw = edition(body, kind, types=types, helpers=helpers)
+        packed = compress(raw)
+        record = struct.pack("<QQ32s32s", len(packed), len(raw), sha256(packed).digest(), sha256(raw).digest())
+        (root / "test.an").write_bytes(deployment(self.loader, record * 2))
+        (root / "input").write_bytes(packed)
+        desc = bytearray(descriptor(role, len(packed)))
+        if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
+            struct.pack_into("<Q", desc, 48, 6)
+        (root / "test.anpg").write_bytes(desc)
+        with probe.memory_file("catalog-test") as fd, mmap.mmap(fd, 4096) as page:
+            cmd = [root / "bin/a2e-nil"]
+            if mode:
+                cmd.extend(("--probe-fd" if mode == "basic" else f"--{mode}-probe-fd", str(fd)))
+            cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
+            env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
+                   "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
+            if mode == "health":
+                env["ANTIMATTER_PORT"] = "34567"
+            with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as task:
+                deadline = time.monotonic() + 10
+                seen = 0
+                try:
+                    while task.poll() is None:
+                        self.assertLess(time.monotonic(), deadline, "catalog probe timed out")
+                        if page[0] != 1:
+                            time.sleep(.001)
+                            continue
+                        self.assertLess(seen, len(replies), "unexpected guest request")
+                        exchange = replies[seen]
+                        seen += 1
+                        code = probe.OPERATIONS.index(exchange.target)
+                        size = len(exchange.payload)
+                        self.assertEqual(probe.WIRE.unpack_from(page, 4),
+                                         (seen, code, size, exchange.first, exchange.second))
+                        self.assertEqual(page[32:32+size], exchange.payload)
+                        self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
+                        data = exchange.data
+                        self.assertLessEqual(len(data), 1024)
+                        probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
+                        page[32:32+len(data)] = data
+                        if corrupt:
+                            corrupt(page)
+                        page[0] = exchange.status
+                    stdout, stderr = task.communicate(timeout=2)
+                finally:
+                    if task.poll() is None:
+                        task.kill()
+                self.assertEqual(seen, len(replies), stderr)
+                if denied:
+                    self.assertEqual((task.returncode, stdout, page[0]), (1, "", 0), stderr)
+                    self.assertIn(denied, stderr)
+                    return
+                if failure:
+                    self.assertEqual((task.returncode, stdout), (1, ""), stderr)
+                    self.assertIn(f"guest status {failure}", stderr)
+                    return
+                self.assertEqual((task.returncode, stderr, page[0]), (0, "", 0), stderr)
+                result = json.loads(stdout)
+                self.assertEqual(result["sha256"], sha256(raw).hexdigest())
+                return result["value"]
+
+    def test_interpreter_fits_separate_executable_and_read_only_regions(self):
+        for name, limit in (("guest.rx", 32768), ("guest.ro", 8192)):
+            size = (self.root / name).stat().st_size
+            self.assertGreater(size, 0)
+            self.assertLessEqual(size, limit)
+
+    def test_idle_wait_requires_one_exact_timeout_and_one_empty_ready_set(self):
+        result = "nil::std::core::Result<i64,text>"
+        wait = [op("PUSH_CONST", "100"), service("net.wait", 1, result)]
+        ready = service("net.next_ready", 0, result)
+        first, second = Exchange("net.wait", first=100), Exchange("net.next_ready")
+        self.assertEqual(self.invoke([*wait, op("POP"), ready, op("UNWRAP_VARIANT", "1", result, "i64")],
+                                     first, second, mode="movie"), 0)
+        for body in ([ready], [op("PUSH_CONST", "99"), wait[1]], [wait[0], service("net.wait", 1)],
+                     [op("PUSH_CONST_STR", "duration"), wait[1]]):
+            self.invoke(body, mode="movie", failure=15)
+        self.invoke(wait, mode="engine", failure=15)
+        for invalid in (Exchange("net.wait", first=100, value=1), Exchange("net.wait", first=100, data=b"x")):
+            self.invoke(wait, invalid, mode="movie", failure=15)
+        for repeat in (wait, [ready]):
+            self.invoke([*wait, op("POP"), ready, op("POP"), *repeat],
+                        first, second, mode="movie", failure=15)
+
+    def test_health_transfers_one_bounded_request_and_closes_only_the_peer(self):
+        turn = health_turn()
+        body, replies = health_program(turn)
+        for name, expected in (("net.received", "r" * 128), ("net.peer_address", "127.0.0.1:65535")):
+            # Save both text results across reuse of the controller page.
+            self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", name)], *replies, mode="health", kind="text"),
+                             expected)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="health", failure=15)
+        self.invoke(body, mode="health", role="desktop", denied="startup requires server role")
+        for call, response in turn:
+            if response.target in ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
+                                   "net.received", "net.send_some", "net.unwatch", "net.close"):
+                self.invoke(call, mode="movie", failure=15)
+
+    def test_health_rejects_skipped_or_repeated_socket_steps(self):
+        turn = health_turn()
+        for index in range(len(turn)):
+            before, replies = health_program(turn[:index])
+            # The first request also checks that a wait cannot start a fresh turn.
+            wrong = turn[index - 1][0] if index else net_call("wait", 100)
+            with self.subTest(index=index):
+                self.invoke([*before, *wrong], *replies, mode="health", failure=15)
+                if index + 1 < len(turn):
+                    self.invoke([*before, *turn[index + 1][0]], *replies, mode="health", failure=15)
+
+    def test_health_rejects_unbound_tokens_and_invalid_operands_before_dispatch(self):
+        turn = health_turn()
+        for index, call in (
+                (0, net_call("listen", "host", 34568, 512)), (0, net_call("listen", "host", 34567, 1)),
+                (0, net_call("listen", "bare", 34567, 512)), (1, net_call("set_blocking", LISTENER, True)),
+                (2, net_call("watch", LISTENER, True)), (3, net_call("wait", 99)),
+                (5, net_call("accept", PEER)), (6, net_call("set_blocking", LISTENER, False)),
+                (7, net_call("set_no_delay", PEER, 1)), (7, net_call("set_no_delay", PEER, False)),
+                (8, net_call("peer_address", PEER)), (9, net_call("watch", PEER, 2)),
+                (10, net_call("accept", PEER)), (12, net_call("wait", 101)),
+                (14, net_call("receive", PEER, 65535)), (15, net_call("received", PEER, result=TEXT_RESULT)),
+                (17, net_call("send_some", PEER, "large", 1)), (17, net_call("send_some", PEER, "relative", 0)),
+                (17, net_call("send_some", PEER, "oversize", 0)),
+                (18, net_call("unwatch", LISTENER)), (19, net_call("close", LISTENER))):
+            with self.subTest(index=index):
+                before, replies = health_program(turn[:index])
+                self.invoke([*before, *call], *replies, mode="health", failure=15)
+
+    def test_health_rejects_wrong_replies_at_each_socket_step(self):
+        turn = health_turn()
+        for index, change in (
+                (0, dict(value=0)), (0, dict(value=1 << 60)), (1, dict(value=1)), (2, dict(value=2)),
+                (3, dict(value=0)), (4, dict(value=LISTENER * 8 + 2)), (5, dict(value=LISTENER)),
+                (5, dict(value=1 << 60)), (5, dict(value=-1)), (6, dict(value=1)), (7, dict(value=0)),
+                (8, dict(data=b"127.0.0.1:0")), (8, dict(data=b"127.0.0.1:65536")), (8, dict(data=b"127.0.0.2:1")),
+                (8, dict(value=1)), (9, dict(value=1)), (10, dict(value=PEER)), (11, dict(value=1)),
+                (12, dict(value=2)), (13, dict(value=LISTENER * 8 + 1)), (14, dict(value=0)),
+                (14, dict(value=129)), (15, dict(data=b"short")), (15, dict(value=1)),
+                (16, dict(value=0, status=3, data=b"error")), (17, dict(value=1023)),
+                (18, dict(value=0)), (19, dict(data=b"extra"))):
+            with self.subTest(index=index, change=change):
+                body, replies = health_program(turn[:index + 1])
+                replies[-1] = replace(replies[-1], **change)
+                self.invoke(body, *replies, mode="health", failure=15)
+
+    def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
+        self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
+        self.invoke([op("TIME_NOW")], mode="engine", failure=16)
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        for mode, count, limit in (("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
+            with self.subTest(mode=mode):
+                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock], mode=mode), 0)
+                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15)
+                body = [ins for i in range(limit) for ins in (op("PUSH_CONST", str(i)), op("STORE_LOCAL", str(i)))]
+                self.assertEqual(self.invoke(body + [op("LOAD_LOCAL", str(limit - 1))], mode=mode), limit - 1)
+                self.invoke(body + [op("PUSH_CONST", "0"), op("STORE_LOCAL", "extra")], mode=mode, failure=13)
+
+    def test_typed_entries_survive_later_page_reuse(self):
+        entries = [("folder", "directory", 0, -1234), ("café.bin", "file", 2**34 + 5, 1731000000111)]
+        rows, data = probe.pack_directory(entries)
+        # Retain the result while a second, empty listing reuses the wire buffer.
+        read = [*listing(), op("STORE_LOCAL", "r"), *listing(), op("POP"),
+                op("LOAD_LOCAL", "r"), op("UNWRAP_VARIANT", "1", RESULT, ARRAY)]
+        for index, entry in enumerate(entries):
+            for field, value in zip(("name", "kind", "size", "modified_ms"), entry, strict=True):
+                with self.subTest(index=index, field=field):
+                    body = [*read, op("PUSH_CONST", str(index)), op("GET_INDEX"), op("GET_FIELD", field)]
+                    actual = self.invoke(body, directory_reply(len(rows), data), directory_reply(0, b""),
+                                         kind="text" if isinstance(value, str) else "i64")
+                    self.assertEqual(actual, value)
+
+    def test_empty_array_and_error_variant(self):
+        empty = directory_reply(0, b"")
+        self.assertEqual(self.invoke([*listing(), op("UNWRAP_VARIANT", "1", RESULT, ARRAY), op("LEN")], empty), 0)
+        self.assertIs(self.invoke([*listing(), op("IS_VARIANT", "Result::Ok", RESULT, ARRAY)], empty, kind="bool"), True)
+        error = directory_reply(0, b"directory changed", 3)
+        self.assertEqual(self.invoke([*listing(), op("UNWRAP_VARIANT", "1", RESULT, "text")], error,
+                                     kind="text"), "directory changed")
+        self.invoke([*listing(), op("UNWRAP_VARIANT", "1", RESULT, "array<text>")], empty, failure=14)
+
+    def test_malformed_records_are_refused(self):
+        _, valid = probe.pack_directory([("x", "file", 1, 2)])
+        for count, payload in ((1, valid[:-1]), (1, valid + b"x"), (1, b"\x00" + valid[1:]),
+                               (1, b"\x02" + valid[1:]), (1, b"\x01\x02" + valid[2:]),
+                               (1, b"\x01\x01" + valid[2:]), (1, valid[:2] + b"\xff" * 8 + valid[10:]),
+                               (-1, valid), (0, valid), (2, valid), (2**63 - 1, b"")):
+            with self.subTest(count=count, payload=payload):
+                self.invoke(listing(), directory_reply(count, payload), failure=15)
+
+    def test_signature_and_mode_checked_before_dispatch(self):
+        self.invoke(listing(arity="3"), failure=15)
+        self.invoke(listing(result=TEXT_RESULT), failure=15)
+        self.invoke(listing(), mode="startup", failure=15)
+
+    def test_byte_result_preserves_nul_and_non_utf8(self):
+        call = [op("PUSH_CONST", "16"), op("INTEROP_CALL", "intrinsic", "random.bytes", "1", TEXT_RESULT)]
+        data = b"\x00\xff" + bytes(range(14))
+        for index in (0, 1, 15):
+            body = [*call, op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text"), op("PUSH_CONST", str(index)),
+                    op("INTEROP_CALL", "intrinsic", "text.byte_at", "2", "i64")]
+            self.assertEqual(self.invoke(body, Exchange("random.bytes", first=16, data=data)), data[index])
+        self.invoke(call, Exchange("random.bytes", first=16, data=data[:-1]), failure=15)
+        self.invoke(call, mode="startup", failure=15)
+
+    def test_settings_services_require_server_mode_and_exact_signature(self):
+        path = op("PUSH_CONST_STR", "path")
+        number = op("PUSH_CONST", "2")
+        for target, arity, inputs, result in (
+            (probe.WRITE, 3, write()[:-1], BOOL_RESULT),
+            (probe.READ, 2, read()[:-1], BYTES_RESULT),
+            (probe.REGULAR, 1, [path], BOOL_RESULT),
+            (probe.HELD, 1, [number], BOOL_RESULT),
+        ):
+            with self.subTest(target=target):
+                call = service(target, arity, result)
+                self.invoke([*inputs, call], failure=15)  # A v5 catalog has no settings file grant.
+                self.invoke([*inputs, call], mode="settings", role="desktop", denied="startup requires server role")
+                for malformed in (service(target, 0, result), service(target, arity, TEXT_RESULT)):
+                    self.invoke([*inputs, malformed], mode="settings", failure=15)
+        # A numeric replace flag, an unconverted string, an array of i64,
+        # and a boolean read limit are all invalid despite similar contents.
+        args = write()
+        for body in (
+            [*args[:4], args[-1]],
+            [*args[:2], *args[3:]],
+            [path, number, op("NEW_ARRAY_LITERAL", "1", "i64"), *args[3:]],
+            [number, *args[1:]],
+            [path, op("PUSH_CONST", "1"), op("CAST", "bool"), read()[-1]],
+            [number, service(probe.REGULAR, 1)],
+            [path, service(probe.HELD, 1)],
+        ):
+            with self.subTest(target=body[-1]):
+                self.invoke(body, mode="settings", failure=15)
+
+    def test_settings_write_separates_path_bytes_and_replace(self):
+        unwrap = op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool")
+        for replace in (False, True):
+            reply = Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), int(replace), value=1)
+            self.assertIs(self.invoke([*write(replace), unwrap], reply, mode="settings", kind="bool"), True)
+        error = b"file.write_bytes_durable: destination already exists"
+        reply = Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), status=3, data=error)
+        self.assertEqual(self.invoke([*write(), op("UNWRAP_VARIANT", "1", BOOL_RESULT, "text")],
+                                     reply, mode="settings", kind="text"), error.decode())
+        for size in (1024 - len(SETTINGS), 1025 - len(SETTINGS)):
+            fill = [op("PUSH_CONST", str(size)), op("PUSH_CONST", "255"),
+                    op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8")]
+            body = [write()[0], *fill, *write()[3:], unwrap]
+            if size + len(SETTINGS) == 1024:
+                ok = Exchange(probe.WRITE, SETTINGS + b"\xff" * size, len(SETTINGS), value=1)
+                self.assertIs(self.invoke(body, ok, mode="settings", kind="bool"), True)
+            else:
+                self.invoke(body, mode="settings", failure=15)
+
+    def test_settings_read_is_a_typed_copy_across_page_reuse(self):
+        unwrap = op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>")
+        data = Exchange(probe.READ, SETTINGS, 262144, data=BINARY)
+        regular = Exchange(probe.REGULAR, SETTINGS, value=1)
+        # Inspect and check the lock before republishing the original array.
+        # Both requests overwrite the shared controller page.
+        body = [*read(), unwrap, op("STORE_LOCAL", "saved"), op("PUSH_CONST_STR", "path"),
+                service(probe.REGULAR, 1), op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool"), op("POP"),
+                op("PUSH_CONST", "42"), service(probe.HELD, 1),
+                op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool"), op("POP"),
+                op("PUSH_CONST_STR", "path"), op("LOAD_LOCAL", "saved"), *write(True)[3:],
+                op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool")]
+        written = Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), 1, value=1)
+        self.assertIs(self.invoke(body, data, regular, Exchange(probe.HELD, first=42, value=1),
+                                  written, mode="settings", kind="bool"), True)
+        for size in (0, 1024):
+            reply = Exchange(probe.READ, SETTINGS, size, data=b"\xff" * size)
+            self.assertEqual(self.invoke([*read(size), unwrap, op("LEN")], reply, mode="settings"), size)
+        self.invoke([*read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<i64>")],
+                    data, mode="settings", failure=14)
+        failed = Exchange(probe.READ, SETTINGS, 262144, data=b"unreadable", status=3)
+        self.assertEqual(self.invoke([*read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "text")],
+                                     failed, mode="settings", kind="text"), "unreadable")
+
+    def test_settings_reject_forged_replies(self):
+        for reply in (
+            Exchange(probe.READ, SETTINGS, 2, data=b"123"),
+            Exchange(probe.READ, SETTINGS, 2, data=b"12", value=1),
+            Exchange(probe.READ, SETTINGS, 2, status=3),
+            Exchange(probe.READ, SETTINGS, 2, status=3, data=b"error", value=1),
+            Exchange(probe.READ, SETTINGS, 2, status=4),
+        ):
+            with self.subTest(reply=reply):
+                self.invoke(read(2), reply, mode="settings", failure=15)
+        for flag, data in ((-1, b""), (2, b""), (1, b"x")):
+            bad = Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), value=flag, data=data)
+            self.invoke(write(), bad, mode="settings", failure=15)
+        # Mutate the header without writing beyond the 1024-byte reply buffer.
+        for offset, value in ((4, 2), (8, 1), (12, 1025), (24, 1), (1192, 1)):
+            with self.subTest(offset=offset):
+                reply = Exchange(probe.READ, SETTINGS, 262144, data=BINARY)
+                self.invoke(read(), reply, mode="settings", failure=15,
+                            corrupt=lambda page: struct.pack_into("<I", page, offset, value))
+
+    def test_startup_nonce_and_settings_checksum_use_exact_lowercase_hex(self):
+        for mode in ("startup", "catalog", "settings"):
+            with self.subTest(mode=mode):
+                self.invoke(entropy(8), mode=mode, failure=15)
+        checksum = [op("PUSH_CONST_STR", "binary"), service("text.to_bytes", 1, "i64"),
+                    service("checksum.sha256_hex", 1, TEXT_RESULT)]
+        for call, target, payload, first, valid in (
+            (entropy(24), "random.hex", b"", 24, b"ab02" * 12),
+            (checksum, "checksum.sha256_hex", BINARY, 0, sha256(BINARY).hexdigest().encode()),
+        ):
+            body = [*call, op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+            good = Exchange(target, payload, first, data=valid)
+            self.assertEqual(self.invoke(body, good, mode="settings", kind="text"), valid.decode())
+            self.invoke(body, Exchange(target, payload, first, value=1, data=valid), mode="settings", failure=15)
+            for raw in (valid[:-1], valid + b"0", valid.upper(), b"z" + valid[1:], valid[:-1] + b"\x00"):
+                with self.subTest(target=target, raw=raw):
+                    self.invoke(body, Exchange(target, payload, first, data=raw), mode="settings", failure=15)
+
+    def test_relay_only_exposes_the_two_virtual_environment_names(self):
+        option = "nil::std::core::Option<text>"
+        lookup = service("environment.get", 1, option)
+        absent = op("IS_VARIANT", "Option::None", option, "void")
+        for key, expected in (("runtime", "/runtime"), ("home", "/home")):
+            body = [op("PUSH_CONST_STR", key), lookup]
+            with self.subTest(key=key):
+                for mode in ("relay", "relay-pattern", "engine"):
+                    self.assertEqual(self.invoke([*body, op("UNWRAP_VARIANT", "1", option, "text")],
+                                                 mode=mode, kind="text"), expected)
+                for mode in ("loopback", "startup", "catalog", "settings"):
+                    self.assertIs(self.invoke([*body, absent], mode=mode, kind="bool"), True)
+                self.invoke(body, mode="relay", role="desktop", denied="startup requires server role")
+        self.assertIs(self.invoke([op("PUSH_CONST_STR", "unmapped"), lookup, absent],
+                                  mode="relay", kind="bool"), True)
+
+    def test_engine_uses_fixed_search_path_and_disables_keyring_without_host_input(self):
+        option = "nil::std::core::Option<text>"
+        lookup = service("environment.get", 1, option)
+        absent = op("IS_VARIANT", "Option::None", option, "void")
+        for key, expected in (("keyring", "off"), ("search_path", "/usr/bin:/bin")):
+            with self.subTest(key=key):
+                body = [op("PUSH_CONST_STR", key), lookup]
+                for mode in ("loopback", "startup", "catalog", "settings", "relay", "relay-pattern"):
+                    self.assertIs(self.invoke([*body, absent], mode=mode, kind="bool"), True)
+                for mode in ("engine", "movie", "health"):
+                    self.assertEqual(self.invoke([*body, op("UNWRAP_VARIANT", "1", option, "text")],
+                                                 mode=mode, kind="text"), expected)
+                    self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+        for mode in ("engine", "movie", "health"):
+            self.assertIs(self.invoke([op("PUSH_CONST_STR", "unmapped"), lookup, absent],
+                                      mode=mode, kind="bool"), True)
+
+    def test_movie_opens_conversion_without_advancing_older_probes(self):
+        result = "nil::std::core::Result<f64,text>"
+        types = (word(1) + text("Box") + word(0) * 2 + word(1) + text(result) + word(2)
+                 + text("Ok") + text("f64") + text("Error") + text("text") + word(0))
+        body = [op("PUSH_CONST_STR", "duration"), service("convert.try_to_f64", 1, result),
+                op("UNWRAP_VARIANT", "1", result, "f64"), op("MATH_FLOOR"), op("CAST", "i64")]
+        for mode in ("basic", "timed", "loopback", "startup", "catalog", "settings",
+                     "relay", "relay-pattern", "engine"):
+            with self.subTest(mode=mode):
+                self.invoke(body, mode=mode, types=types, failure=15)
+        for mode in (None, "movie", "health"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(body, mode=mode, types=types), 30)
+                self.invoke(body, mode=mode, failure=15)  # No Result schema.
+
+    def test_movie_and_health_double_call_limit(self):
+        helper = function("helper", op("RET"))
+
+        def calls(total):
+            # The entry counts as one call. Loop so frame and opcode limits
+            # remain independent of the number of calls under test.
+            return [op("PUSH_CONST", str(total - 1)), op("STORE_LOCAL", "left"),
+                    op("LABEL", "again"), op("CALL", "helper", "0"), op("LOAD_LOCAL", "left"),
+                    op("PUSH_CONST", "1"), op("SUB", "i64"), op("STORE_LOCAL", "left"),
+                    op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
+
+        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
+                self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
+
+    def test_engine_paths_keep_literal_dots_and_empty_filenames(self):
+        for key, parent, name in (
+            ("relative", "", ""), ("bare", "", "beholdd"), ("slash", "/", ""),
+            ("trailing", "bin", ""), ("literal", "a/.", ".."), ("mixed", "/srv/apps/../bin", "service"),
+            ("dotfile", ".beholdd", "config.v2.yaml"), ("manifest", "/state/vendor/beholdd", "manifest.json"),
+        ):
+            for target, expected in (("path.dirname", parent), ("path.basename", name)):
+                with self.subTest(key=key, target=target):
+                    body = [op("PUSH_CONST_STR", key), service(target, 1, "i64")]
+                    self.assertEqual(self.invoke(body, mode="engine", kind="text"), expected)
+        for target in ("path.dirname", "path.basename"):
+            self.invoke([op("PUSH_CONST", "42"), service(target, 1, "i64")], mode="engine", failure=15)
+            self.invoke([op("PUSH_CONST_STR", "bare"), service(target, 1, "text")], mode="engine", failure=15)
+
+    def test_engine_missing_manifest_returns_a_copied_sdk_error(self):
+        error = b"file.read_regular_bytes: cannot open a no-follow regular file"
+        failed = Exchange(probe.READ, MANIFEST, 65536, data=error, status=3)
+        # A second call reuses the entire page before the result is unwrapped.
+        body = [op("PUSH_CONST_STR", "manifest"), op("PUSH_CONST", "65536"), service(probe.READ, 2, BYTES_RESULT),
+                op("PUSH_CONST_STR", "large"), service("file.exists", 1, "i64"), op("POP"),
+                op("UNWRAP_VARIANT", "1", BYTES_RESULT, "text")]
+        self.assertEqual(self.invoke(body, failed, Exchange("file.exists", b"x" * 1024),
+                                     mode="engine", kind="text"), error.decode())
+
+    def test_relay_draw_is_once_after_startup_and_independent_of_journal_bytes(self):
+        first = Exchange("random.hex", first=24, data=b"a1" * 24)
+        relay = Exchange("random.hex", first=8, data=b"0123456789abcdef")
+        journal = Exchange("random.bytes", first=16, data=bytes(range(16)))
+        start = [*entropy(24), op("POP")]
+        body = [*start, op("PUSH_CONST", "16"), service("random.bytes", 1, TEXT_RESULT), op("POP"),
+                *entropy(8), op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+        for mode in ("relay", "relay-pattern", "engine"):
+            self.assertEqual(self.invoke(body, first, journal, relay, mode=mode, kind="text"), relay.data.decode())
+            self.invoke([*body, op("POP"), *entropy(8)], first, journal, relay, mode=mode, failure=15)
+        for mode in ("startup", "catalog", "settings"):
+            with self.subTest(mode=mode):
+                self.invoke([*start, *entropy(8)], first, mode=mode, failure=15)
+        for size in (0, 7, 8, 9, 16, 23, 25):
+            with self.subTest(first=size):
+                self.invoke(entropy(size), mode="relay", failure=15)
+        for size in (0, 7, 9, 16, 24):
+            with self.subTest(second=size):
+                self.invoke([*start, *entropy(size)], first, mode="relay", failure=15)
+        for size in (8, 24):
+            with self.subTest(third=size):
+                self.invoke([*body, op("POP"), *entropy(size)], first, journal, relay, mode="relay", failure=15)
+
+    def test_relay_accepts_only_sixteen_lowercase_hex_digits_or_an_error(self):
+        first = Exchange("random.hex", first=24, data=b"0a" * 24)
+        start = [*entropy(24), op("POP")]
+        body = [*start, *entropy(8), op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+        valid = b"0123456789abcdef"
+        for data in (b"", valid[:-1], valid + b"0", first.data, valid.upper(), valid[:-1] + b"g",
+                     valid[:-1] + b"\x00", b"\xff" + valid[1:]):
+            with self.subTest(data=data):
+                reply = Exchange("random.hex", first=8, data=data)
+                self.invoke(body, first, reply, mode="relay", kind="text", failure=15)
+        self.invoke(body, first, Exchange("random.hex", first=8, data=valid, value=1), mode="relay", failure=15)
+        error = Exchange("random.hex", first=8, status=3, data=b"entropy unavailable")
+        self.assertEqual(self.invoke(body, first, error, mode="relay", kind="text"), error.data.decode())
+        self.invoke([*body, op("POP"), *entropy(8)], first, error, mode="relay", failure=15)
+        self.invoke([*start, *entropy(8)], Exchange("random.hex", first=24, status=3, data=error.data),
+                    mode="relay", failure=15)
+
+    def test_relay_preserves_the_settings_service_limit(self):
+        call = [op("PUSH_CONST_STR", "path"), service("file.exists", 1, "i64")]
+        body = (call + [op("POP")]) * 255 + call
+        replies = [Exchange("file.exists", SETTINGS, value=1)] * 256
+        for mode in ("settings", "relay", "relay-pattern", "engine"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(body, *replies, mode=mode), 1)
+                self.invoke([*body, op("POP"), *call], *replies, mode=mode, failure=15)
+
+    def test_search_requires_a_pattern_adapter_and_exact_abi(self):
+        body = search()
+        for mode in ("settings", "relay"):
+            self.invoke(body, mode=mode, failure=15)
+        self.invoke(body, mode="relay-pattern", role="desktop", denied="startup requires server role")
+        for bad in ([body[2], *body[1:]], [body[0], body[2], *body[2:]], [*body[:2], body[0], *body[3:]],
+                    [*body[:4], body[-1]], [*body[:-1], service("regex.search", 4, "i64")],
+                    [*body[:-1], service("regex.search", 3, "array<i64>")],
+                    [body[0], op("PUSH_CONST_STR", "large"), *body[2:]]):
+            self.invoke(bad, mode="relay-pattern", failure=15)
+
+    def test_search_copies_signed_capture_pairs_before_page_reuse(self):
+        words = (1, 0, 1, -1, -1)
+        reply = Exchange("regex.search", b"(a)?bb", 5, third=1, data=struct.pack("<5q", *words))
+        moved = Exchange("regex.search", b"(a)?bb", 5, -1, data=struct.pack("<q", 3))
+        body = [*search(full=True), op("STORE_LOCAL", "saved"), *search(-1), op("POP"),
+                op("LOAD_LOCAL", "saved")]
+        for i, expected in enumerate(words):
+            read = [*body, op("PUSH_CONST", str(i)), op("GET_INDEX")]
+            self.assertEqual(self.invoke(read, reply, moved, mode="relay-pattern"), expected)
+        for code in (0, 2, 3, 4, 5):
+            result = Exchange("regex.search", b"(a)?bb", 5, data=struct.pack("<q", code))
+            self.assertEqual(self.invoke([*search(), op("PUSH_CONST", "0"), op("GET_INDEX")],
+                                         result, mode="relay-pattern"), code)
+
+    def test_search_fits_maximal_reply_with_live_caller_operands(self):
+        # Group zero and 62 captures fit in 127 words. The caller's two
+        # live integers leave room for only 126 temporary stack slots.
+        words = (1, 0, 1) + (0, 0) * 62
+        reply = Exchange("regex.search", b"()" * 62 + b"bb", 125, third=1, data=struct.pack("<127q", *words))
+        body = [op("PUSH_CONST", "2"), op("PUSH_CONST", "3"), op("PUSH_CONST_STR", "captures"),
+                *search(full=True)[1:], op("LEN"), op("ADD"), op("ADD")]
+        self.assertEqual(self.invoke(body, reply, mode="relay-pattern"), 132)
+
+    def test_search_refuses_malformed_status_and_spans(self):
+        for words in ((), (-1,), (6,), (1,), (0, 0, 0), (1, 0), (1, -1, -1), (1, 0, 2),
+                      (1, 2, 0), (1, 0, 1, -1, 0), (1, 0, 1, 0, -1), (1, 0, 1, 2**63 - 1, 1)):
+            with self.subTest(words=words):
+                reply = Exchange("regex.search", b"(a)?bb", 5, data=struct.pack(f"<{len(words)}q", *words))
+                self.invoke(search(), reply, mode="relay-pattern", failure=15)
+        for value, status, data in ((1, 2, bytes(8)), (0, 3, bytes(8)), (0, 2, bytes(9))):
+            reply = Exchange("regex.search", b"(a)?bb", 5, value=value, status=status, data=data)
+            self.invoke(search(), reply, mode="relay-pattern", failure=15)

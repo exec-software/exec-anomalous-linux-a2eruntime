@@ -1,0 +1,232 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Test idle listeners and the separate single-request health exchange."""
+
+import os
+from hashlib import sha256
+import socket
+import unittest
+from unittest.mock import patch
+
+from a2e.probe_listener import HealthListener, Listener
+
+
+HOST = "127.0.0.1"
+
+
+class ListenerTests(unittest.TestCase):
+    def test_one_idle_wait_then_one_empty_ready_set(self):
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            listener = Listener(sock)
+            handle, _ = listener.listen(*sock.getsockname(), 512)
+            listener.set_blocking(handle, False)
+            with self.assertRaises(ValueError):
+                listener.wait_idle(100)
+            listener.watch(handle, 1)
+            for timeout in (-1, 0, 99, 101, 100.0, True):
+                with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                    listener.wait_idle(timeout)
+            with self.assertRaises(ValueError):
+                listener.next_ready()
+            self.assertEqual(listener.wait_idle(100), (0, ""))
+            self.assertEqual(listener.next_ready(), (0, ""))
+            with self.assertRaises(ValueError):
+                listener.next_ready()
+            with self.assertRaises(ValueError):
+                listener.wait_idle(100)
+
+    def test_unexpected_readiness_never_produces_an_idle_reply(self):
+        with socket.socket() as sock, patch("select.poll") as poll:
+            sock.bind((HOST, 0))
+            listener = Listener(sock)
+            handle, _ = listener.listen(*sock.getsockname(), 512)
+            listener.set_blocking(handle, False)
+            listener.watch(handle, 1)
+            poll.return_value.poll.return_value = [(sock.fileno(), 1)]
+            with self.assertRaises(ValueError):
+                listener.wait_idle(100)
+            with self.assertRaises(ValueError):
+                listener.next_ready()
+            with self.assertRaises(ValueError):
+                listener.wait_idle(100)
+            poll.return_value.poll.assert_called_once_with(100)
+
+    def test_one_listen_on_the_reserved_port_and_caller_cleanup(self):
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            address = sock.getsockname()
+            listener = Listener(sock)
+            handle, error = listener.listen(*address, 512)
+            self.assertEqual(error, "")
+            self.assertGreater(handle, 0)
+            self.assertNotEqual(handle, sock.fileno())
+            self.assertEqual(sock.getsockname(), address)
+            self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)
+            with self.assertRaises(ValueError):
+                listener.listen(*address, 512)
+            with self.assertRaises(ValueError):
+                Listener(sock)
+            self.assertEqual(listener.set_blocking(handle, False), (0, ""))
+            self.assertFalse(os.get_blocking(sock.fileno()))
+            self.assertEqual(listener.watch(handle, 1), (1, ""))
+            with self.assertRaises(ValueError):
+                listener.watch(handle, 1)
+        with socket.socket() as released:
+            released.bind(address)
+
+    def test_invalid_requests_cannot_start_a_listener(self):
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            _, port = sock.getsockname()
+            listener = Listener(sock)
+            for args in (("0.0.0.0", port, 512), ("localhost", port, 512), (HOST, 0, 512),
+                         (HOST, port + 1, 512), (HOST, float(port), 512), (HOST, port, 1),
+                         (HOST, port, 512.0)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    listener.listen(*args)
+                self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 0)
+                self.assertIsNone(listener.handle)
+        with self.assertRaises(ValueError):
+            listener.listen(HOST, port, 512)
+
+    def test_unbound_or_wrong_transport_is_refused(self):
+        with socket.socket() as unbound, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            udp.bind((HOST, 0))
+            for candidate in (None, unbound, udp):
+                with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                    Listener(candidate)
+
+    def test_operations_require_the_exact_handle_and_order(self):
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            listener = Listener(sock)
+            with self.assertRaises(ValueError):
+                listener.set_blocking(0, False)
+            handle, _ = listener.listen(*sock.getsockname(), 512)
+            with self.assertRaises(ValueError):
+                listener.watch(handle, 1)
+            for token, mode in ((handle + 1, False), (handle, True), (handle, 0), (float(handle), False)):
+                with self.assertRaises(ValueError):
+                    listener.set_blocking(token, mode)
+                self.assertTrue(os.get_blocking(sock.fileno()))
+            listener.set_blocking(handle, False)
+            with self.assertRaises(ValueError):
+                listener.set_blocking(handle, False)
+            for token, mask in ((handle + 1, 1), (handle, 0), (handle, True), (handle, 2), (handle, 3)):
+                with self.assertRaises(ValueError):
+                    listener.watch(token, mask)
+            sock.setblocking(True)
+            with self.assertRaises(ValueError):
+                listener.watch(handle, 1)
+        with self.assertRaises(ValueError):
+            listener.watch(handle, 1)
+
+
+class HealthListenerTests(unittest.TestCase):
+    RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nantimatter-next"
+
+    def new_listener(self):
+        sock = self.enterContext(socket.socket())
+        sock.bind((HOST, 0))
+        listener = HealthListener(sock)
+        self.addCleanup(listener.close)
+        handle, _ = listener.listen(*sock.getsockname(), 512)
+        listener.set_blocking(handle, False)
+        listener.watch(handle, 1)
+        return sock, listener, handle
+
+    def receive(self):
+        sock, listener, handle = self.new_listener()
+        def call(name, first=0, second=0):
+            value, error = listener.exchange("net." + name, first, second, b"")
+            self.assertEqual(error, "")
+            return value
+        self.assertEqual(call("wait", 100), 1)
+        self.assertEqual(call("next_ready"), handle * 8 + 1)
+        peer = call("accept", handle)
+        self.assertNotIn(peer, (0, handle, sock.fileno()))
+        with self.assertRaises(ValueError):
+            call("set_blocking", handle)
+        self.assertEqual(call("set_blocking", peer), 0)
+        self.assertEqual(call("set_no_delay", peer, 1), 1)
+        self.assertEqual(call("peer_address", peer), "%s:%s" % listener._client.getsockname())
+        self.assertEqual(call("watch", peer, 1), 2)
+        self.assertEqual(call("accept", handle), 0)
+        self.assertEqual(call("next_ready"), 0)
+        self.assertEqual(call("wait", 100), 1)
+        self.assertEqual(call("next_ready"), peer * 8 + 1)
+        expected = ("GET /healthz HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n"
+                    % sock.getsockname())
+        with self.assertRaises(ValueError):
+            call("receive", peer, 128)
+        self.assertEqual(call("receive", peer, 65536), len(expected))
+        self.assertEqual(call("received"), expected)
+        self.assertEqual(call("next_ready"), 0)
+        return sock, listener, peer
+
+    def test_health_reads_real_response_and_requires_eof(self):
+        sock, listener, peer = self.receive()
+        self.assertIsNone(listener.response)
+        self.assertEqual(listener.exchange("net.send_some", peer, 0, self.RESPONSE),
+                         (len(self.RESPONSE), ""))
+        self.assertEqual(listener.response["sha256"], sha256(self.RESPONSE).hexdigest())
+        self.assertFalse(listener.complete)
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        self.assertEqual(listener.exchange("net.unwatch", peer, 0, b""), (1, ""))
+        self.assertEqual(listener.exchange("net.close", peer, 0, b""), (1, ""))
+        self.assertTrue(listener.complete)
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+        listener.close()
+        self.assertNotEqual(sock.fileno(), -1)
+
+    def test_bad_responses_are_terminal(self):
+        for body in (b"", b"x" * 1025, self.RESPONSE[:-1], self.RESPONSE.replace(b"200", b"500"),
+                     self.RESPONSE.replace(b"15", b"14"),
+                     self.RESPONSE.replace(b"15", b"15\r\nContent-Length: 15"),
+                     self.RESPONSE.replace(b"15", b"15\r\nTransfer-Encoding: chunked")):
+            with self.subTest(body=body[:55]):
+                _, listener, peer = self.receive()
+                for attempt in (body, self.RESPONSE):
+                    with self.assertRaises(ValueError):
+                        listener.exchange("net.send_some", peer, 0, attempt)
+                self.assertIsNone(listener.response)
+                self.assertFalse(listener.complete)
+
+    def test_only_the_fixed_client_is_accepted(self):
+        sock, listener, handle = self.new_listener()
+        with socket.create_connection(sock.getsockname(), timeout=2):
+            listener.exchange("net.wait", 100, 0, b"")
+            listener.exchange("net.next_ready", 0, 0, b"")
+            with self.assertRaises(ValueError):
+                listener.exchange("net.accept", handle, 0, b"")
+            listener.close()
+            self.assertEqual((listener._peer.fileno(), listener._client.fileno()), (-1, -1))
+
+    def test_extra_bytes_before_eof_are_refused(self):
+        _, listener, peer = self.receive()
+        listener.exchange("net.send_some", peer, 0, self.RESPONSE)
+        listener._peer.sendall(b"x")
+        listener.exchange("net.unwatch", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        self.assertFalse(listener.complete)
+
+    def test_invalid_messages_never_connect(self):
+        _, listener, _ = self.new_listener()
+        for args in (("net.next_ready", 0, 0, b""), ("net.wait", 100.0, 0, b""),
+                     ("net.wait", 100, False, b""), ("net.wait", 99, 0, b""),
+                     ("net.wait", 100, 0, b"x"), ("net.wait", 100, 0, "")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                listener.exchange(*args)
+            self.assertIsNone(listener._client)
+
+    def test_close_on_abandoned_exchange_preserves_reservation(self):
+        sock, listener, _ = self.receive()
+        listener.close()
+        listener.close()
+        self.assertEqual((listener._peer.fileno(), listener._client.fileno()), (-1, -1))
+        self.assertFalse(listener.complete)
+        self.assertEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1)

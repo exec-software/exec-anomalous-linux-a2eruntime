@@ -1,31 +1,317 @@
-# A2E Runtime
+# A2E on Linux
 
-A2E is the proposed Linux execution environment for programs built against
-the [Anomalous](https://github.com/exec-software/exec-anomalous) application
-binary interface (ABI). The goal is to reproduce a program failure in
-a Linux debugger, then verify the fix in an Anomalous virtual machine.
+**A2E (Anomalous ABI Execution Environment)** runs Anomalous ABI code in a Linux process for cross-debugging. The first
+target is **Antimatter Next**. One renderer build and two compiled Matrix
+programs feed two launch paths.
 
-**Design status.** This repository contains the [runtime design brief](seed.md)
-and contribution guidance. A loader, Linux implementation of the ABI, and
-runnable binaries are still to come. There is no A2E build or test target yet.
+| Stage | Linux reference | A2E comparison |
+| --- | --- | --- |
+| Load server and desktop | Read the packaged NIL files | Run a freestanding x86-64 ELF using ANPG startup, edition reads and exit |
+| Prepare programs | Already uncompressed | Expand the LZ4 blocks in the guest arena, check the NIL directory and verify SHA-256 |
+| Check the desktop address | In the Linux application | Execute the signed desktop predicate in ANPG before hosted startup |
+| Run both main functions and display the UI | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
+
+A2E can execute individual Matrix functions from either edition without
+the Linux NIL interpreter. The complete application still uses that interpreter
+for both entry points and Linux for filesystem, network, processes and display.
+Direct `main` calls complete both global initializers and run argument and
+configuration checks. Configured launches reach `file.exists` on the server
+and `webview.v1.configure` on the desktop. The optional Linux probes
+exercise those calls in isolation. The guest server opens a nonblocking
+listener, reads its private download catalog, initializes the event journal
+and migrates a disposable Dimension settings store. A second guest can
+reopen it without rewriting it. Both can initialize the Lambda relay and
+validate Goetic's default endpoint. With the Linux test's keyring setting
+they also discover optional engines and tools. The v9 server probes
+validate the default media preferences and complete one idle turn of
+the event loop on a private Linux listener. They stop at the next wait.
+The v10 health probes exercise one readable connection on first launch
+and restart. The guest server parses `GET /healthz`, generates the full
+HTTP response and closes the client. It stops at its third wait.
+The guest desktop runs its own
+`main` through navigation, setup, window close and exit 0. It can use a
+setup-only controller or the real server edition on the verified Linux
+NIL interpreter. The latter exercises Lambda and the first-run wizard.
+See [the loader design](docs/adr/0002-antimatter-next.md),
+[the signed Reliquary experiment](docs/adr/0003-reliquary.md),
+[native calls and limits](docs/adr/0004-native-nil-calls.md),
+[Linux service probes](docs/adr/0005-linux-service-probes.md),
+[timed startup](docs/adr/0006-timed-startup.md),
+[loopback and desktop smoke](docs/adr/0007-loopback-smoke.md),
+[paired desktop and server startup](docs/adr/0008-paired-desktop.md),
+[verified catalogs](docs/adr/0009-verified-catalog.md),
+[settings migration and restart](docs/adr/0010-durable-settings.md),
+[relay startup and SDK pattern matching](docs/adr/0012-relay-startup.md),
+[engine discovery with the keyring disabled](docs/adr/0013-engine-startup.md),
+[the first idle wait](docs/adr/0014-movie-idle-turn.md)
+and [the signed health exchange](docs/adr/0016-signed-health-exchange.md).
+
+A second [direct compatibility test](docs/native-program.md) executes the
+upstream Anomalous program client on Linux. Its original machine code
+exercises console, random-access edition reads, a monotonic clock and
+refused operations. This test needs neither QEMU nor the Linux NIL VM.
 
 [Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
 
-## The debugging workflow
+## Debugging workflow
 
-Consider a program that sends a request to a service and receives an unexpected
-response. The proposed runtime would let a developer do three things.
+Run the Anomalous program in a Linux process and stop at the failing
+request with GDB. Compare the wire format with the upstream ABI, trace
+the Linux calls behind the request and replay the same case on Anomalous
+to check the kernel's behavior and authorization decisions.
 
-1. Load the Anomalous program as a Linux process and stop at the failing request
-   with GDB.
-2. Compare the request’s wire format with the ABI definition and trace the
-   Linux operations used to handle it.
-3. Replay the same case on Anomalous to check the kernel’s response and
-   authorization decision.
+## Build and compare
 
-The first design decision is which operations to support at program startup.
-The [design brief](seed.md) also covers how a loader could map executable
-segments and how the runtime should report operations it cannot implement.
+On x86-64 Linux put this checkout, `exec-anomalous` and
+[Antimatter Next](https://github.com/exec-software/exec-anomalous-reliquary-antimatter)
+in the same parent directory. Use the companion comparison with
+`a2e.linux.probe.v10` support for the health probes. Follow the application's
+Linux SDK, WebView and renderer setup first. From the application checkout run
+
+```sh
+./setup.sh
+.execute/djinn.an inspect
+.execute/djinn.an build both
+.execute/djinn.an build compare
+```
+
+The current pair is under `artifacts/current`. Run `linux/antimatter` and
+`anomalous/antimatter` from there. Keep each directory intact. The A2E
+launcher defaults to a separate profile called `a2e` on port 47156. The
+reference defaults to the ordinary profile on port 47155. Use a fresh named
+instance for the reference if you already have it running. The automated
+comparison uses disposable homes, profiles, ports and workspaces.
+
+The report in `comparison.json` records the admitted Reliquary and verification
+key fingerprints, byte identities, ANPG deliveries, native function results,
+entry barriers, service replies, workspace recovery and both WebView smoke
+results. A matching result only
+covers the exercised paths. The signed service inventory
+counts encoded calls. It neither grants access nor proves a call was reached.
+
+## Repackage or debug an existing pair
+
+From this repository, substitute the absolute paths of a trusted Linux
+bundle built with the updated launcher, a new destination and Anomalous.
+
+```sh
+python3 -m a2e.package "$LINUX_BUNDLE" "$A2E_BUNDLE"
+tests/verify_profile.sh "$ANOMALOUS_ROOT" "$A2E_BUNDLE"
+python3 tests/check_delivery.py "$A2E_BUNDLE"
+python3 tests/check_reliquary.py "$A2E_BUNDLE"
+python3 tests/check_native.py "$A2E_BUNDLE"
+"$A2E_BUNDLE/a2e" inspect "$A2E_BUNDLE/antimatter-next.re"
+A2E_TRACE="$PWD/delivery.jsonl" "$A2E_BUNDLE/antimatter" --serve
+```
+
+## Execute a function without the Linux VM
+
+From the A2E bundle, call the original signed function by its compiled name.
+For a smaller test installation, preserve just `a2e`, `bin/a2e-nil`,
+`libexec/reliquary.pub` and the A2E license alongside the signed application.
+The host needs Python with cryptography and the OpenSSL runtime. Full desktop
+launch still requires the complete bundle.
+
+The first command returns a JSON value of `true`. The second returns
+`Antimatter — test`. The third returns a JSON receipt for the actual
+server entry point. With no configured state or renderer directory, its
+application return value is 2.
+
+```sh
+./a2e call antimatter-next.re desktop antimatter__about_host__trusted_desktop_address http://127.0.0.1:47156/
+ANTIMATTER_INSTANCE=test ./a2e call antimatter-next.re desktop antimatter__desktop__main_window_title
+./a2e call antimatter-next.re server main
+```
+
+## Run the signed entry point without the Linux VM
+
+`exec` invokes `main` directly. It writes the program's captured output and
+returns the program's exit code. In a clean environment these commands
+exercise the real diagnostic paths. Each should print a message and exit 2.
+
+```sh
+./a2e exec antimatter-next.re desktop
+./a2e exec antimatter-next.re desktop /test/provider http://127.0.0.1:47156/ --invalid
+ANTIMATTER_PORT=0 ./a2e exec antimatter-next.re server
+```
+
+For a configured launch, try the following. The guest exits with an A2E
+diagnostic and status 1 on its first unsupported service. It never starts a
+hosted interpreter as a fallback.
+
+```sh
+./a2e exec antimatter-next.re desktop /test/provider http://127.0.0.1:47156/ --smoke
+ANTIMATTER_RENDERER_DIR=/test/renderer ANTIMATTER_STATE_DIR=/test/state ./a2e exec antimatter-next.re server
+```
+
+## Exercise Linux services in a disposable task
+
+Use the Djinn pair for the full test. For manual packaging, export
+`NIL_SDK` pointing to the matching CMake build with SDK sources available.
+Without the sources the packager can only enable the state probes.
+
+```sh
+./a2e probe antimatter-next.re server shared
+./a2e probe antimatter-next.re server busy
+./a2e probe antimatter-next.re server occupied
+./a2e probe antimatter-next.re server fresh
+./a2e probe antimatter-next.re server private
+./a2e probe antimatter-next.re server listener
+./a2e probe antimatter-next.re server startup
+./a2e probe antimatter-next.re server catalog
+./a2e probe antimatter-next.re server catalog-seeded
+./a2e probe antimatter-next.re server settings
+./a2e probe antimatter-next.re server settings-reopen
+./a2e probe antimatter-next.re server relay
+./a2e probe antimatter-next.re server relay-reopen
+./a2e probe antimatter-next.re server engine
+./a2e probe antimatter-next.re server engine-reopen
+./a2e probe antimatter-next.re server movie
+./a2e probe antimatter-next.re server movie-reopen
+./a2e probe antimatter-next.re server health
+./a2e probe antimatter-next.re server health-reopen
+env -u DISPLAY -u WAYLAND_DISPLAY ./a2e probe antimatter-next.re desktop window
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop window
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop smoke
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a ./a2e probe antimatter-next.re desktop paired
+```
+
+For returned programs, read the application exit code in `value`. The shared
+directory, busy lock, occupied loopback port and headless desktop match
+Linux exits 3, 3, 4 and 1. Fresh and private state stop at `net.listen`.
+The hidden window scenario stops at `webview.v1.navigate`. The listener
+scenario registers a readable socket in a private network namespace and
+stops at `random.hex` before accepting a peer. The startup scenario proceeds
+to the first verified directory listing. Both v5 catalog scenarios continue
+through that listing, acquire the settings lock and stop before the first
+durable write. Compare the empty and two-entry results in `services` and
+the work done in `before_journal`.
+
+The v6 `settings` probe creates a 70-byte empty store and replaces it
+with the 176-byte migration under the settings lock. `settings-reopen`
+runs this sequence in `first_launch`, then starts a second guest in the
+same disposable profile. Check `settings` in both receipts for the same
+verified digest. The restart reads the migrated file once and never writes.
+Both reach a later `random.hex` request after the journal and settings
+work.
+
+The v7 `relay` and `relay-reopen` probes grant that eight-byte request
+once per server. They check a private runtime directory, look for the
+compiler in an empty home, and check the model and Goetic preferences.
+With the matching SDK sources, the signed pattern helper returns three
+results and both launches stop at `keyring.lookup_begin`. Expect 70 and
+59 service replies respectively. Without the helper the guest stops at
+`regex.search`. No host keyring is opened. Each blocked probe produces a
+`blocked` JSON result and CLI exit 1.
+
+The v8 `engine` and `engine-reopen` fixtures use the same keyring-off
+setting and tool search path as the disposable Linux reference. They
+require the signed pattern helper. Both check for Beholdd, handle its
+missing manifest, look for Git and gh, and check media preferences.
+With both tools in `/usr/bin`, expect 82 and 71 replies. Each missing
+tool there adds a fallback lookup in `/bin`. Both probes stop at
+`convert.try_to_f64` while checking the default audio duration.
+The Linux control requires `strace` and an absent system Beholdd.
+
+The v9 `movie` and `movie-reopen` fixtures continue through the audio
+duration, three movie binding files and the remaining profile checks.
+The signed scenario allows one real 100 ms poll of the watched listener.
+Look for a successful `net.wait` and `net.next_ready`, both returning
+zero, followed by six clock reads. The second `net.wait` is blocked
+at line 369. Exit 1 is expected. With Git and gh in `/usr/bin` the two
+receipts have 107 and 96 service replies and 75 monotonic samples each.
+The guest never accepts a client or handles an HTTP request here.
+
+The v10 `health` and `health-reopen` fixtures give the listener one
+private client. Two 100 ms waits report one readable socket each, first
+the listener and then its peer. Look for `net.received` with the fixed
+HTTP request and `net.send_some` with status 200 and the SHA-256 of the
+actual response. The client reads 330 bytes, including the 15-byte body
+`antimatter-next`, and observes EOF. With Git and gh in `/usr/bin` the
+receipts have 132 and 121 service replies and 110 monotonic samples each.
+The third `net.wait` reaches the signed limit at line 369. The probe
+exits 1 with a blocked receipt. The restart includes `first_launch`.
+These fixtures do not expose a server to other applications.
+
+The desktop smoke fixture returns
+0 after WebKit loads the actual main page and checks `setup:get` in another
+private namespace. Look for `renderer`, `setup` and the ordered `services`.
+Only `desktop paired` starts a Linux NIL interpreter during a probe. It
+runs the verified server in a disposable profile. Check `paired_server`
+for its identity, four first-run replies, readiness and cleanup. The
+desktop itself runs in the freestanding guest in both scenarios.
+If a busy desktop stops at `TIME_SLEEP` or window close, use the
+[desktop retry check](docs/adr/0011-desktop-retry-budget.md) with a
+completed paired receipt to reproduce the service limit without Xvfb.
+
+## Run a hosted Reliquary session
+
+The application input is **antimatter-next.re**. The `a2e` CLI and platform
+providers live beside it. From a trusted A2E runtime directory, select
+a compatible image by path.
+
+```sh
+./a2e inspect /path/to/antimatter-next.re
+./a2e run /path/to/antimatter-next.re
+./a2e run /path/to/antimatter-next.re --serve
+./a2e unpack /path/to/antimatter-next.re /path/to/new-directory
+```
+
+`inspect` and `unpack` return the same verified identity with `executed: false`.
+The receipt distinguishes the whole Reliquary (`sha256`), the nested entry
+(`entry`, `image_sha256`), the signer (`signature`, `key_sha256`) and the
+two edition hashes (`roles`). It also records `profile`, `application`,
+`architecture`, `abi`, `grants`, `execution` and the expected Linux binary
+digests in `runtime`. Inspection verifies signed requirements. Launch checks
+the installed binaries independently. The latter command exposes the
+signed report as `a2e.json`, an ANEL-compatible ELF named `antimatter-next.an`,
+the two ANPG descriptors, packed editions and renderer. The launcher verifies
+a retained snapshot independently on each run. It creates a temporary
+application directory, uses the runtime's own launch script and removes the
+directory after normal shutdown. Set `A2E_TRACE` to a JSON-lines file to
+observe each admission and each edition delivered to the hosted VM.
+
+This local **A2E1** wire experiment uses ANPROG version 2. Its 64-byte
+Ed25519 signature covers the header, manifest and every payload byte.
+The existing unsigned Anomalous textual NIL profiles have different admission
+rules. The mainline Anomalous kernel and Covenant have not qualified A2E1.
+
+By default the packager creates an owner-only development key once under
+`build/signing/development.key` in this repository. Keep that file out of all
+releases. A missing development key creates a new signing identity. For an
+existing identity, set `A2E_SIGNING_KEY` or use `--key` with an owner-only
+raw 32-byte Ed25519 private key. A missing explicit key is an error. The
+installed verifier reads its 32-byte public key from
+`libexec/reliquary.pub` outside the artifact. Establish trust in the runtime
+and this key separately before using images from elsewhere. The development
+key makes no claim about publisher identity.
+
+The delivery host implements three specific `int 0xf4` sites via a Linux
+signal frame. The guest interpreter adds a fourth for the monotonic clock.
+For GDB, allow those traps with `handle SIGSEGV nostop noprint pass` only
+while debugging this loader. Use a breakpoint on `gate` to inspect requests.
+The host fails on unexpected faults, changed inputs and unavailable mappings.
+It pins the executable region independently of the two application records. Run only trusted local builds.
+**A2E is not a sandbox.**
+
+## Dependencies and checks
+
+Use Python 3.11+ with the `cryptography` package for Ed25519, GNU binutils, a C11 compiler with `-Oz` and `-flto` support, OpenSSL development files,
+the LZ4 runtime and Linux with `MAP_FIXED_NOREPLACE`. The desktop probe also
+needs a C++17 compiler at build time, the matching NIL SDK sources, Linux
+memory file sealing and the same GTK4 and WebKitGTK runtime as the ELF.
+Loopback scenarios from v3 onward require Python 3.12+ with `os.unshare`
+and permission to create user and network namespaces. The Linux listener
+comparison also uses util-linux `unshare`, `ip` and readable procfs.
+The extended server comparison needs `strace`. Independent profile
+verification needs Rust with edition 2024 and the Anomalous source tree.
+It compiles the upstream ELF and program-descriptor libraries directly into
+a temporary directory. The application comparison also uses Xvfb, D-Bus
+and the usual Linux WebView dependencies.
+
+Run `python3 -m unittest discover -s tests -v` for offline checks, including the x86-64 guest on Linux. See
+[CONTRIBUTING.md](CONTRIBUTING.md) and [seed.md](seed.md) for validation
+and the next native milestones.
 
 ## Explore the existing ABI
 
@@ -41,8 +327,7 @@ cd exec-anomalous
 cargo test -p anomalous-abi -p anomalous-elf-adapter --lib
 ```
 
-These tests cover the upstream data structures and executable format. A2E
-will need its own tests for translating operations and reporting failures.
+These tests cover the upstream data structures and executable format.
 The [repository layout decision](https://github.com/exec-software/exec-anomalous/blob/main/docs/adr/0172-adopt-the-gigarepo-layout-and-the-grimoire-term.md)
 explains the planned `linux/a2eruntime/` location in the Anomalous tree.
 

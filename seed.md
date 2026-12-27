@@ -3,7 +3,7 @@
 Handoff document: read this first, then `readme.md`. The full project
 picture (gigarepo architecture, why repositories are shaped this way) lives
 in the main Anomalous repository's `seed.md` and
-[ADR 0172](https://github.com/exec-software/exec-anomalous/blob/main/docs/adr/0172-adopt-the-gigarepo-layout-and-the-grimoire-term.md).
+[ADR 0172](https://github.com/exec-software/exec-anomalous/blob/a3f892917de7b71e723a6cf69db43d7a6cb33d54/docs/adr/0172-adopt-the-gigarepo-layout-and-the-grimoire-term.md).
 
 ## What this repository is
 
@@ -25,31 +25,75 @@ program as a plain Linux process, attach gdb/strace/perf, iterate in
 seconds, then confirm on the real OS path. The owner has called this
 critical to the project going forward.
 
-## Design intent (open — do not treat as decided)
+## First target chosen on 2026-12-25
 
-- **Which ABI surface first.** Candidates, in increasing depth:
-  the control-plane wire layout (`crates/anomalous-abi`, control ABI `0.1`
-  seen in boot logs), the rite gate contract, vessel/supervision IPC, and
-  eventually syscall-shaped kernel services. Start where cross-debugging
-  pays off first — probably control-plane + program entry.
-- **Translation strategy.** Like Wine: a loader that maps Anomalous
-  artifacts (ELF-shaped, see `crates/anomalous-elf-adapter`), plus a
-  shim layer translating ABI calls to Linux. What is emulated vs. what is
-  faked (fake success vs. real behavior) is the central correctness
-  question — Anomalous doctrine requires structured, attributable,
-  recoverable failures, so the shim must not silently invent capability.
-- **Relationship to existing host tooling.** Anomalous already has
-  host-side proof harnesses and `tools/xtask`; A2E is a runtime
-  *implementation* of the ABI, not a test harness. Keep the boundary clear.
-- **Category.** Named `exec-anomalous-linux-a2eruntime`, so the gigarepo
-  layout says it clones at `linux/a2eruntime/` when wired in. It is NOT yet
-  a submodule of Anomalous — wire it in when there is code to build.
+Use Antimatter Next as a live differential test. The daily Linux ELF
+distribution supplies the reference. Its server and desktop are compiled
+NIL editions. [ADR 0002](docs/adr/0002-antimatter-next.md) records the
+experimental ANPG loader and the exact boundary of hosted execution.
+[readme.md](readme.md) gives the commands. [ADR 0003](docs/adr/0003-reliquary.md) describes the signed experimental
+`antimatter-next.re` and its separate A2E verifier. The direct
+[upstream client check](docs/native-program.md) compares Linux execution with
+the booted kernel's program gate receipts. The packaging and loader are in
+this repository. Djinn and the end-to-end comparison live with the app.
 
-## Status and next step
+[ADR 0004](docs/adr/0004-native-nil-calls.md) covers direct calls in the
+guest interpreter. The desktop address decision is enforced on hosted
+startup. Both direct `main` probes finish global initialization. Five
+diagnostic launches match Linux stdout, stderr and exit codes. With normal
+arguments, the first missing effects are server `file.exists` and desktop
+`webview.v1.configure`. The current A2E1 manifest grants only edition reads.
+[ADR 0005](docs/adr/0005-linux-service-probes.md) adds a separate, explicit
+Linux test controller. The server can acquire a disposable state lock and
+the desktop can create a real hidden WebView. Three additional diagnostic
+exits match the release. [ADR 0006](docs/adr/0006-timed-startup.md)
+adds server wall time, an optional signed desktop clock descriptor,
+the real WebView Ready event and a fourth diagnostic match on an occupied
+port. [ADR 0007](docs/adr/0007-loopback-smoke.md) adds a real nonblocking
+listener and a separate desktop smoke through setup and exit 0.
+[ADR 0008](docs/adr/0008-paired-desktop.md) adds a guest desktop with the
+signed server on Linux. Its four first-run replies and Lambda setup screen
+can be compared directly with mainline. [ADR 0009](docs/adr/0009-verified-catalog.md)
+compares empty and populated catalogs, restores fresh preferences and
+checks the initial Dimension store checksum under a private settings lock.
+[ADR 0010](docs/adr/0010-durable-settings.md) compares creation, migration
+and a second process reopening the same settings store with Linux.
+[ADR 0012](docs/adr/0012-relay-startup.md) covers the relay draw,
+private runtime, compiler candidates and Goetic pattern checks. Both
+guests stop at `keyring.lookup_begin`. The disposable Linux control uses
+`ANTIMATTER_KEYRING=off`. [ADR 0013](docs/adr/0013-engine-startup.md)
+binds that setting and the control's tool search path to a separate
+server test. Both launches check Beholdd, Git, gh and media preferences.
+[ADR 0014](docs/adr/0014-movie-idle-turn.md) covers the exact numeric
+subset, NILData updates and the signed `movie` and `movie-reopen` probes.
+Both launches finish the default profile checks, wait on the private
+listener for 100 ms, observe no ready handles and reach the next wait.
+The one-wait policy stops them there. A separate
+[HTTP experiment](docs/adr/0015-private-healthz-experiment.md) completes
+one private connection and compares the entire health response with the
+Linux ELF. [ADR 0016](docs/adr/0016-signed-health-exchange.md) adds
+the signed v10 `health` and `health-reopen` probes. Each answers one
+fixed HTTP request and stops at the third wait. The next step is to
+compare repeated requests and the renderer's actual startup traffic
+before connecting the guest desktop to the guest server. Keep the
+standalone smoke test, mixed run and fully hosted workflow separate.
 
-Seed only: README, contributors, license, this document. Next step is an
-owner session choosing the first ABI surface and drafting the loader/shim
-architecture as an ADR-grade note in this repository before code.
+## What remains
+
+1. Preserve the reference workflow and the observed input identities. Exercise
+   both paths when changing any application, interpreter or ABI dependency.
+2. Qualify the native NIL interpreter for both the v4 service and v3 desktop,
+   including the actual edition sizes. The compressed representation is a
+   local loading convention. A canonical native deployment needs explicit
+   manifest admission, resource accounting and task-bound service grants.
+3. Move real effects behind those grants in measured steps. Start with
+   workspace read and write, network and process calls, then the WebView
+   and input path. Report unsupported operations as failures.
+4. Repeat the edit, save, shutdown and reopen test in a booted guest before
+   calling the application native. The hosted result alone cannot qualify it.
+
+The intended gigarepo location is `linux/a2eruntime/`. The checkout can run
+independently. Parent wiring is separate from the application experiment.
 
 ## Related
 

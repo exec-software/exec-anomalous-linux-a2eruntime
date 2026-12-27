@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""A2E's experimental signed Antimatter Reliquary reader and Linux launcher."""
+
+import json
+import os
+from hashlib import sha256
+from pathlib import Path
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+HEADER = struct.Struct("<8sHH4s6Q")
+PROFILE = (b"ANPROG\r\n", 2, 64, b"A2E1")
+LIMIT = 128 << 20
+MANIFEST_LIMIT = 2 << 20
+SIGNATURE = 64
+DATA = "share/antimatter/"
+ENTRY = "antimatter-next.an"
+ROLES = ("server", "desktop")
+FIXED = {ENTRY, DATA + "icon.png", DATA + "release-version"} | {
+    DATA + role + ext for role in ROLES for ext in (".anpg", ".nil.lz4")
+}
+RUNTIME = ("bin/nilinterpreter", "bin/nilbuild", "lib/libnilwebview.so")
+POLICY = {"schema": "reliquary.a2e.antimatter.v1", "application": "antimatter-next",
+          "entry": ENTRY, "architecture": "x86_64", "abi": "ANPG-v1",
+          "grants": ["edition_read"], "arena_bytes": 64 << 20}
+ROOT = Path(__file__).resolve().parent
+
+
+# Optional requests to the Linux test supervisor. The ANPG ceiling above is
+# unchanged. Neither ordinary execution nor old images activate this policy.
+PROBE_OPS = {
+    "server": ["file.exists", "file.create_private_directory", "file.is_private_directory",
+               "file.acquire_file_lock"],
+    "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show", "webview.v1.close"],
+}
+TIMED_OPS = {
+    "server": [*PROBE_OPS["server"], "std_time.now", "net.listen"],
+    "desktop": [*PROBE_OPS["desktop"], "std_time.monotonic_milliseconds",
+                "webview.v1.poll", "webview.v1.event_number", "webview.v1.event_text",
+                "webview.v1.release_event", "webview.v1.set_minimum_window_size"],
+}
+
+
+LOOPBACK_OPS = {
+    "server": [*TIMED_OPS["server"], "net.set_blocking", "net.watch", "std_time.monotonic_milliseconds"],
+    "desktop": [*TIMED_OPS["desktop"], "webview.v1.navigate", "webview.v1.evaluate_function"],
+}
+STARTUP_OPS = {**LOOPBACK_OPS, "server": [*LOOPBACK_OPS["server"], "random.hex",
+                                        "file.is_executable", "file.inspect_rooted_directory",
+                                        "file.probe_verified_rooted_path",
+                                        "file.create_verified_rooted_private_directory"]}
+CATALOG_OPS = {**STARTUP_OPS, "server": [*STARTUP_OPS["server"], "file.list_verified_rooted_directory",
+                                        "file.inspect_verified_rooted_directory", "file.read_owned_rooted_snapshot",
+                                        "random.bytes", "checksum.sha256_hex"]}
+CATALOG_POLICY = {"path": "/state/model-downloads", "limit": 4096, "reply_bytes": 1024,
+                  "fixtures": ["catalog", "catalog-seeded"],
+                  "missing": ["pensieve", "ny-tools.json", "tasks.json", "idle-compaction.json",
+                              "impulse-schedule.json", "/share/antimatter/vendor/pensieve"],
+                  "snapshot_bytes": 4096, "journal_bytes": 16, "draws": 1,
+                  "settings": "/state/dimension-settings", "lock": "settings.lock", "checksum": "ADKS1-empty"}
+SETTINGS_OPS = {**CATALOG_OPS, "server": [*CATALOG_OPS["server"], "file.write_bytes_durable",
+                                          "file.is_private_regular_file", "file.read_regular_bytes",
+                                          "file.file_lock_is_held"]}
+SETTINGS_POLICY = {
+    "fixtures": ["settings", "settings-reopen"], "path": "/state/dimension-settings/settings.bin",
+    "read_limit": 262144, "reopen": "same-inode-read-only",
+    "create_sha256": "77952b500a71470e2a22ad909df889680ddc3edd4323a74f3694d13b55d932de",
+    "replace_sha256": "b55fb544df4339410482a5c21160fa86da903052e3e28c0281e0c9d066fbf9af",
+}
+RELAY_POLICY = {
+    "fixtures": ["relay", "relay-reopen"], "random_bytes": 8, "draws": 1,
+    "runtime": "/runtime", "home": "/home",
+    "sdk_candidates": ["/home/Desktop/exec-nil-framework/sdk/nilcompiler",
+                       "/home/exec-nil-framework/sdk/nilcompiler"],
+    "missing": ["model-download-location", "goetic-preferences.json"],
+}
+ENGINE_POLICY = {
+    "fixtures": ["engine", "engine-reopen"], "keyring": "off", "search_path": "/usr/bin:/bin",
+    "beholdd": ["/state/vendor/beholdd/bin/beholdd", "/usr/bin/beholdd", "/bin/beholdd"],
+    "manifest": "/state/vendor/beholdd/manifest.json", "read_limit": 65536,
+    "missing": ["/home/.beholdd/config.v2.yaml", "/state/vendor/beholdd/share/config.example.yaml",
+                "/state/vulkan-workload-selection.json", "/state/image-generation.json",
+                "/state/audio-generation.json"],
+    "tools": ["git", "gh"],
+}
+MOVIE_POLICY = {
+    "fixtures": ["movie", "movie-reopen"], "call_limit": 8192,
+    "clock_limit": 96, "local_limit": 256,
+    "missing": ["/state/movie-generator-binding.json", "/state/movie-comfy-binding.json",
+                "/state/movie-video-endpoint-binding.json"],
+    "rooted_missing": ["/state/universes", "/state/node-agent"],
+    "profile_missing": ["/state/desktop-avatar.json", "/state/features.json", "/state/local-providers.json"],
+    "wait": {"timeout_ms": 100, "count": 1, "ready": 0},
+}
+HEALTH_OPS = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
+              "net.received", "net.send_some", "net.unwatch", "net.close")
+HEALTH_POLICY = {
+    "fixtures": ["health", "health-reopen"], "call_limit": 8192, "clock_limit": 128, "local_limit": 256,
+    "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
+    "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
+    "response": {"status": 200, "max_bytes": 1024}, "clients": 1,
+}
+PAIRED_SERVER = {"execution": "linux-hosted-nil", "role": "server",
+                 "network": "private-loopback", "profile": "disposable"}
+# Pin the actual desktop/main.matrix page-check, including line breaks.
+# A new script needs a reviewed policy change even in a signed image.
+SMOKE = {"script_sha256": "41798892166e2153a710b47882e95d6aafe75a220a681a2ec3b96a370772c192",
+         "setup_function": "antimatter__setup__default_setup", "sleep_ms": 25}
+
+
+def clock_descriptor(base):
+    clock = bytearray(base)
+    struct.pack_into("<Q", clock, 48, 2 | 4)
+    return clock.hex()
+
+
+def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
+                 relay=False, pattern="", engine=False, movie=False, health=False):
+    # The separate listener and timed desktop descriptors never change
+    # ordinary grants. Omitting the listener retains the exact v2 policy.
+    loopback = listener is not None
+    require(not startup or loopback, "startup requires a listener")
+    require(not catalog or startup, "catalog requires startup")
+    require(not settings or catalog, "settings requires catalog")
+    require(not relay or settings, "relay requires settings")
+    require(pattern == "" or (relay and is_digest(pattern)), "bad pattern adapter identity")
+    require(not engine or pattern, "engine requires the relay pattern adapter")
+    require(not movie or engine, "movie requires engine")
+    require(not health or movie, "health requires movie")
+    version = (10 if health else 9 if movie else 8 if engine else 7 if relay else 6 if settings else
+               5 if catalog else 4 if startup else 3 if loopback else 2)
+    ops = SETTINGS_OPS if settings else {2: TIMED_OPS, 3: LOOPBACK_OPS, 4: STARTUP_OPS, 5: CATALOG_OPS}[version]
+    if pattern:
+        ops = {**ops, "server": [*ops["server"], "regex.search"]}
+    if movie:
+        ops = {**ops, "server": [*ops["server"], "net.wait", "net.next_ready"]}
+    if health:
+        ops = {**ops, "server": [*ops["server"], *HEALTH_OPS]}
+    policy = {"schema": f"a2e.linux.probe.v{version}",
+              "adapter_sha256": adapter, "operations": ops if adapter else dict(ops, desktop=[]),
+              "desktop_anpg": clock_descriptor(desktop) if adapter else ""}
+    if loopback:
+        policy["listener_anpg"] = clock_descriptor(listener)
+    if loopback and adapter:
+        policy["smoke"] = SMOKE
+    if startup:
+        policy["startup"] = {"random_bytes": 24, "draws": 1, "root": "/state",
+                             "git_candidates": ["/usr/bin/git", "/bin/git"], "child": "model-downloads"}
+        if adapter:
+            policy["paired_server"] = PAIRED_SERVER
+    if catalog:
+        policy["catalog"] = CATALOG_POLICY
+    if settings:
+        policy["settings"] = SETTINGS_POLICY
+    if relay:
+        policy["relay"] = RELAY_POLICY
+    if pattern:
+        policy["pattern_sha256"] = pattern
+    if engine:
+        policy["engine"] = ENGINE_POLICY
+    if movie:
+        policy["movie"] = MOVIE_POLICY
+    if health:
+        policy["health"] = HEALTH_POLICY
+    return policy
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def canonical(obj):
+    return json.dumps(obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("ascii")
+
+
+def snapshot(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit, "invalid regular file or size")
+        data = stream.read(limit + 1)
+        require(len(data) == info.st_size, "input length changed")
+        return data
+
+
+def encode(files, report, signer, public):
+    chunks = [{"path": name, "length": len(data), "sha256": digest(data)}
+              for name, data in sorted(files.items())]
+    manifest = canonical({**POLICY, "report": report, "key_sha256": digest(public), "chunks": chunks})
+    offset = HEADER.size + len(manifest)
+    size = sum(row["length"] for row in chunks)
+    total = offset + size + SIGNATURE
+    require(total <= LIMIT and len(manifest) <= MANIFEST_LIMIT, "Reliquary exceeds profile")
+    header = HEADER.pack(*PROFILE, HEADER.size, len(manifest), offset, size, total, 0)
+    signed = header + manifest + b"".join(files[row["path"]] for row in chunks)
+    return signed + signer.sign(signed)
+
+
+def sections(manifest, payload):
+    chunks = manifest["chunks"]
+    require(type(chunks) is list and 0 < len(chunks) <= 4096, "invalid chunk count")
+    spans = {}
+    at, previous = 0, ""
+    for row in chunks:
+        require(type(row) is dict and set(row) == {"path", "length", "sha256"}, "invalid chunk record")
+        name, n = row["path"], row["length"]
+        require(type(name) is str and previous < name and "\\" not in name and
+                all(piece not in ("", ".", "..") for piece in name.split("/")) and
+                all(c.isprintable() for c in name), "unsafe or unordered chunk path")
+        require(name in FIXED or name.startswith(DATA + "renderer/"), "unknown application chunk")
+        require(type(n) is int and 0 <= n <= len(payload) - at, "invalid chunk length")
+        part = payload[at:at+n]
+        require(digest(part) == row["sha256"], "chunk digest mismatch")
+        spans[name] = part
+        previous, at = name, at + n
+    require(at == len(payload) and FIXED <= spans.keys() and DATA + "renderer/index.html" in spans,
+            "missing or unclaimed application data")
+    return spans
+
+
+def is_digest(value):
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def check_roles(report, spans):
+    require(report["schema"] == "a2e.antimatter.v1" and
+            report["execution"] == "linux-hosted-nil" and report["native_anomalous_execution"] is False
+            and report["delivery"] == "ANPG v1, int 0xf4, LZ4 block" and
+            type(report["roles"]) is dict and set(report["roles"]) == set(ROLES)
+            and all(type(v) is dict and is_digest(v.get("sha256")) for v in report["roles"].values())
+            and type(report["runtime"]) is dict and set(report["runtime"]) == set(RUNTIME)
+            and all(is_digest(value) for value in report["runtime"].values()),
+            "unsupported application contract")
+    if "linux_probe" in report:
+        probe = report["linux_probe"]
+        require(type(probe) is dict and probe.get("schema") in
+                ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
+                 "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
+                 "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10"),
+                "unknown Linux probe profile")
+        adapter = probe["adapter_sha256"]
+        require(adapter == "" or is_digest(adapter),
+                "bad WebView adapter identity")
+        if probe["schema"] != "a2e.linux.probe.v1":
+            health = probe["schema"] == "a2e.linux.probe.v10"
+            movie = health or probe["schema"] == "a2e.linux.probe.v9"
+            engine = movie or probe["schema"] == "a2e.linux.probe.v8"
+            relay = engine or probe["schema"] == "a2e.linux.probe.v7"
+            settings = relay or probe["schema"] == "a2e.linux.probe.v6"
+            catalog = settings or probe["schema"] == "a2e.linux.probe.v5"
+            startup = catalog or probe["schema"] == "a2e.linux.probe.v4"
+            listener = spans[DATA + "server.anpg"] if startup or probe["schema"] == "a2e.linux.probe.v3" else None
+            policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
+                                  startup=startup, catalog=catalog, settings=settings, relay=relay,
+                                  pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie, health=health)
+        else:
+            policy = {"schema": "a2e.linux.probe.v1", "adapter_sha256": adapter,
+                      "operations": PROBE_OPS if adapter else dict(PROBE_OPS, desktop=[])}
+        require(canonical(probe) == canonical(policy), "unknown Linux probe operations or descriptor")
+        if "smoke" in policy:
+            opcodes = report["roles"]["desktop"].get("opcodes")
+            require(type(opcodes) is dict and type(opcodes.get("TIME_SLEEP")) is int
+                    and opcodes["TIME_SLEEP"] > 0, "missing desktop sleep opcode")
+        expected = policy["operations"]
+        for role in ROLES:
+            inventory = report["roles"][role].get("interop_targets")
+            require(type(inventory) is list and all(
+                type(site) is dict and set(site) == {"namespace", "target", "sites"}
+                and type(site["namespace"]) is str and type(site["target"]) is str
+                and type(site["sites"]) is int and site["sites"] > 0
+                for site in inventory), "invalid Linux probe edition inventory")
+            declared = {(site["namespace"], site["target"]) for site in inventory}
+            requests = {("std_time", name[9:]) if name.startswith("std_time.") else ("intrinsic", name)
+                        for name in expected[role]}
+            require(requests <= declared, "requested Linux probe outside edition inventory")
+    prefix = DATA + "renderer/"
+    renderer = {name[len(prefix):]: digest(value) for name, value in spans.items() if name.startswith(prefix)}
+    require(renderer == report["renderer"], "wrong renderer inventory")
+    image = spans[ENTRY]
+    require(8192 + 160 <= len(image) <= 65536 and bytes(image[:6]) == b"\x7fELF\x02\x01" and
+            digest(image) == report["image_sha256"], "guest image mismatch")
+    for i, role in enumerate(ROLES):
+        meta = report["roles"][role]
+        packed = spans[DATA + role + ".nil.lz4"]
+        n = len(packed)
+        raw = meta["size_bytes"]
+        require(0 < n <= 16 << 20 and type(raw) is int and 0 < raw <= (64 << 20) - n and
+                meta["packed_bytes"] == n and digest(packed) == meta["packed_sha256"],
+                "edition size or digest mismatch")
+        record = struct.pack("<QQ32s32s", n, raw, sha256(packed).digest(), bytes.fromhex(meta["sha256"]))
+        start = len(image) - 160 + 80 * i
+        require(len(meta["sha256"]) == 64 and image[start:start+80] == record, "wrong guest role record")
+        descriptor = struct.pack("<4sHH6Q8xB191s", b"ANPG", 1, 256, 0x804000, 64 << 20,
+                                 0x41, n, 0, 2, len(role), role.encode("ascii"))
+        require(spans[DATA + role + ".anpg"] == descriptor, "unexpected ANPG grant or role")
+
+
+def admit(data, public):
+    require(HEADER.size + SIGNATURE < len(data) <= LIMIT and len(public) == 32, "invalid image or key size")
+    fields = HEADER.unpack_from(data)
+    require(fields[:4] == PROFILE, "expected a signed A2E1 Reliquary")
+    start, n, pos, size, total, reserved = fields[4:]
+    require(start == HEADER.size and 0 < n <= MANIFEST_LIMIT and pos == start + n and
+            pos + size + SIGNATURE == total == len(data) and reserved == 0, "invalid Reliquary extent")
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(data[-SIGNATURE:], data[:-SIGNATURE])
+    except InvalidSignature as error:
+        raise ValueError("Reliquary signature verification failed") from error
+    raw = data[start:pos]
+    manifest = json.loads(raw.decode("ascii"))
+    require(type(manifest) is dict and canonical(manifest) == raw and
+            set(manifest) == POLICY.keys() | {"report", "key_sha256", "chunks"} and
+            all(manifest[k] == v for k, v in POLICY.items()) and manifest["key_sha256"] == digest(public),
+            "noncanonical manifest, policy or signing key")
+    spans = sections(manifest, memoryview(data)[pos:pos+size])
+    check_roles(manifest["report"], spans)
+    receipt = {"event": "reliquary.admitted", "sha256": digest(data), "key_sha256": digest(public),
+               "profile": "A2E1", "execution": "linux-hosted-nil", "native_anomalous_execution": False,
+               "bytes": len(data), "chunks": len(spans), "signature": "Ed25519"}
+    return receipt, manifest["report"], spans
+
+
+def project(root, report, spans):
+    for name, chunk in spans.items():
+        path = root / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(chunk)
+    (root / "a2e.json").write_bytes(canonical(report) + b"\n")
+
+
+def trace(receipt):
+    path = os.environ.get("A2E_TRACE")
+    if path:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "ab") as stream:
+            require(stat.S_ISREG(os.fstat(fd).st_mode), "expected a regular trace file")
+            stream.write(canonical(receipt) + b"\n")
+
+
+def run(receipt, report, spans, args):
+    for rel in RUNTIME:
+        require(digest(snapshot(ROOT / rel, LIMIT)) == report["runtime"][rel], "incompatible Linux runtime")
+    with tempfile.TemporaryDirectory(prefix="a2e-") as tmp:
+        root = Path(tmp)
+        project(root, report, spans)
+        for name in ("bin", "lib", "licenses", "vendor", DATA + "instance.sh", DATA + "vendor"):
+            source = ROOT / name
+            if source.exists():
+                (root / name).symlink_to(source)
+        launcher = root / "antimatter"
+        shutil.copyfile(ROOT / "libexec/launch", launcher)
+        launcher.chmod(0o700)
+        trace(receipt)
+        # Keep the projection alive across desktop restarts and forward shutdown.
+        child = subprocess.Popen([launcher, *args])
+        def forward(signum, _frame):
+            child.send_signal(signum)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, forward)
+        code = child.wait()
+        return code if code >= 0 else 128 - code
+
+
+def call(receipt, report, spans, args, *, entry=False, scenario=None):
+    require(len(args) >= 2 and args[0] in ROLES, "call requires ROLE FUNCTION [TEXT ...]")
+    role, function, *arguments = args
+    with tempfile.TemporaryDirectory(prefix="a2e-call-") as temp:
+        root = Path(temp)
+        # The paired desktop explicitly opts into a verified Linux server.
+        # All other probes and direct calls stay independent of that interpreter.
+        data = root / DATA
+        data.mkdir(parents=True)
+        for name in (ENTRY, DATA + role + ".nil.lz4", DATA + role + ".anpg"):
+            (root / name).write_bytes(spans[name])
+        command = [ROOT / "bin/a2e-nil", root / ENTRY, role, data / (role + ".nil.lz4"),
+                   data / (role + ".anpg"), function, *arguments]
+        trace(receipt)
+        if scenario is not None:
+            require("linux_probe" in report, "image has no Linux probe policy")
+            policy = report["linux_probe"]
+            if role == "desktop" and policy.get("desktop_anpg"):
+                (data / "desktop.anpg").write_bytes(bytes.fromhex(policy["desktop_anpg"]))
+            if scenario in RELAY_POLICY["fixtures"]:
+                require(role == "server" and "relay" in policy, "no signed relay scenario")
+            if scenario in ENGINE_POLICY["fixtures"]:
+                require(role == "server" and "engine" in policy, "no signed engine scenario")
+            if scenario in MOVIE_POLICY["fixtures"]:
+                require(role == "server" and "movie" in policy, "no signed movie scenario")
+            if scenario in HEALTH_POLICY["fixtures"]:
+                require(role == "server" and "health" in policy, "no signed health scenario")
+            if role == "server" and scenario in ("listener", "startup", *CATALOG_POLICY["fixtures"],
+                                                 *SETTINGS_POLICY["fixtures"], *RELAY_POLICY["fixtures"],
+                                                 *ENGINE_POLICY["fixtures"], *MOVIE_POLICY["fixtures"],
+                                                 *HEALTH_POLICY["fixtures"]):
+                require("listener_anpg" in policy, "no signed listener scenario")
+                require(scenario != "startup" or "startup" in policy, "no signed startup scenario")
+                require(scenario not in CATALOG_POLICY["fixtures"] or "catalog" in policy, "no signed catalog scenario")
+                require(scenario not in SETTINGS_POLICY["fixtures"] or "settings" in policy, "no signed settings scenario")
+                (data / "server.anpg").write_bytes(bytes.fromhex(policy["listener_anpg"]))
+            renderer = None
+            if role == "desktop" and scenario in ("smoke", "paired"):
+                require("smoke" in policy, "no signed desktop smoke scenario")
+                require(scenario != "paired" or "paired_server" in policy, "no signed paired server")
+                prefix = DATA + "renderer/"
+                renderer = {k[len(prefix):]: v for k, v in spans.items() if k.startswith(prefix)}
+                for ext in (".nil.lz4", ".anpg"):
+                    name = DATA + "server" + ext
+                    (root / name).write_bytes(spans[name])
+            sys.dont_write_bytecode = True
+            sys.path.insert(0, str(ROOT / "libexec"))
+            from a2e_probe import probe
+            response = probe(ROOT, root, receipt, report, role, scenario, command, snapshot, renderer)
+            print(json.dumps(response, sort_keys=True))
+            return 1 if response["status"] == "blocked" else 0
+        result = subprocess.run(command, stdout=subprocess.PIPE, timeout=15)
+        if result.returncode:
+            return 1
+        reply = json.loads(result.stdout)
+        require(reply["sha256"] == report["roles"][role]["sha256"] and reply["function"] == function
+                and reply["role"] == role and reply["execution"] == "anpg-native-nil",
+                "NIL result did not match the requested function and edition")
+        if entry:
+            require(type(reply["value"]) is int and 0 <= reply["value"] <= 255 and
+                    isinstance(reply["stdout"], str), "invalid program return")
+            sys.stdout.buffer.write(reply["stdout"].encode("utf-8"))
+            return reply["value"]
+        print(json.dumps({**reply, "reliquary_sha256": receipt["sha256"]}, sort_keys=True))
+        return 0
+
+
+def main(args):
+    if len(args) < 2 or args[0] not in ("inspect", "unpack", "run", "call", "exec", "probe"):
+        raise ValueError("usage: a2e inspect FILE | unpack FILE NEW-DIR | run FILE [APP-OPTION] | exec FILE ROLE [ARG ...] | probe FILE ROLE SCENARIO | call FILE ROLE FUNCTION [TEXT ...]")
+    command, path, *rest = args
+    receipt, report, spans = admit(snapshot(path, LIMIT), snapshot(ROOT / "libexec/reliquary.pub", 32))
+    if command == "probe":
+        require(len(rest) == 2 and rest[0] in ROLES, "probe requires ROLE SCENARIO")
+        return call(receipt, report, spans, [rest[0], "main"], scenario=rest[1])
+    if command == "exec":
+        require(rest and rest[0] in ROLES, "exec requires ROLE [ARG ...]")
+        return call(receipt, report, spans, [rest[0], "main", *rest[1:]], entry=True)
+    if command == "call":
+        return call(receipt, report, spans, rest)
+    if command == "run":
+        return run(receipt, report, spans, rest)
+    if command == "unpack":
+        require(len(rest) == 1, "unpack requires a new directory")
+        target = Path(rest[0])
+        target.mkdir(mode=0o700, exist_ok=False)
+        try:
+            project(target, report, spans)
+        except BaseException:
+            shutil.rmtree(target)
+            raise
+    else:
+        require(not rest, "inspect takes one path")
+    # Consumers can identify a verified application without projecting it.
+    # Runtime hashes are signed requirements. The actual binaries are
+    # checked separately at launch, even after a successful inspection.
+    identity = {k: POLICY[k] for k in ("application", "entry", "architecture", "abi", "grants")}
+    print(json.dumps({**receipt, **identity, "executed": False, "image_sha256": report["image_sha256"],
+                      "runtime": report["runtime"],
+                      "roles": {k: v["sha256"] for k, v in report["roles"].items()}}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ImportError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, struct.error, RecursionError) as exc:
+        print(f"a2e: {exc}", file=sys.stderr)
+        sys.exit(1)
