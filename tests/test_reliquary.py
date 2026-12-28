@@ -26,7 +26,7 @@ HEALTH_SITES = (
 
 
 def probe_edition(role, timed=False, loopback=False, startup=False, catalog=False, settings=False, pattern=False,
-                  wait=False, health=False):
+                  wait=False, health=False, renderer_index=False):
     # Generate the inventory by decoding instructions, just like the packager.
     server = role == "server"
     args = (1, 1, 1, 2) if server else (1, 3, 1, 1)
@@ -87,6 +87,9 @@ def probe_edition(role, timed=False, loopback=False, startup=False, catalog=Fals
         for name, count, kind in HEALTH_SITES:
             calls.append(instruction("INTEROP_CALL", "intrinsic", name, str(count),
                                      f"nil::std::core::Result<{kind},text>"))
+    if renderer_index and server:
+        calls.append(instruction("INTEROP_CALL", "intrinsic", "file.read_rooted_snapshot", "3",
+                                 "nil::std::core::Result<nil::std::io::FileSnapshot,text>"))
     functions = word(1) + function("main", *calls, instruction("RET"))
     return image(4 if server else 3, 2 if server else 0, {2: functions})
 
@@ -107,10 +110,11 @@ class SignedTests(unittest.TestCase):
         self.install_editions()
 
     def install_editions(self, timed_roles=(), *, loopback=False, startup=False, catalog=False, settings=False,
-                         pattern=False, wait=False, health=False):
+                         pattern=False, wait=False, health=False, renderer_index=False):
         records = bytearray()
         for role in re.ROLES:
-            raw = probe_edition(role, role in timed_roles, loopback, startup, catalog, settings, pattern, wait, health)
+            raw = probe_edition(role, role in timed_roles, loopback, startup, catalog, settings,
+                                pattern, wait, health, renderer_index)
             packed = compress(raw)
             records += struct.pack("<QQ32s32s", len(packed), len(raw),
                                    bytes.fromhex(re.digest(packed)), bytes.fromhex(re.digest(raw)))
@@ -902,6 +906,100 @@ class SignedTests(unittest.TestCase):
                     ValueError, "unknown Linux probe operations"):
                 re.admit(self.signed(), self.public)
 
+    def test_v13_binds_the_index_request_and_only_the_signed_renderer_entry(self):
+        self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
+                              pattern=True, wait=True, health=True, renderer_index=True)
+        server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
+        base = dict(listener=server, startup=True, catalog=True, settings=True, relay=True,
+                    pattern=re.digest(b"matcher"), engine=True, movie=True, health=True, wide=True)
+        with self.assertRaisesRegex(ValueError, "renderer index requires repeat"):
+            re.probe_policy("", desktop, **base, renderer_index=True)
+        old = re.probe_policy("", desktop, **base, repeat=True)
+        policy = re.probe_policy("", desktop, **base, repeat=True, renderer_index=True)
+        scope = dict(old["health"], fixtures=["index", "index-reopen"], step_limit=327680, cell_limit=10240,
+                     call_limit=10240, clock_limit=192,
+                     request={"method": "GET", "path": "/", "max_bytes": 128},
+                     setup={"path": "/state/setup.json", "function": "antimatter__setup__default_setup"},
+                     snapshot={"path": "/renderer/index.html", "max_bytes": 2048,
+                               "read_limit": 2097152, "modified_ms": 1700000000000},
+                     response={"status": 200, "max_bytes": 2816})
+        ops = dict(old["operations"], server=[*old["operations"]["server"], "file.read_rooted_snapshot"])
+        self.assertEqual(policy, dict(old, schema="a2e.linux.probe.v13", index=scope, operations=ops))
+        for profile, role in ((old, "server"), (policy, "desktop")):
+            self.report["linux_probe"] = profile
+            admitted = re.admit(self.signed(), self.public)
+            with patch.object(re.subprocess, "Popen") as start:
+                for name in scope["fixtures"]:
+                    with self.assertRaisesRegex(ValueError, "no signed index"):
+                        re.call(*admitted, [role, "main"], scenario=name)
+                start.assert_not_called()
+
+        changes = [dict(old, index=scope), dict(policy, operations=old["operations"]),
+                   dict(policy, repeat=scope), dict(policy, index=old["repeat"])]
+        changes.extend(dict(policy, index={k: v for k, v in scope.items() if k != key}) for key in scope)
+        for key, value in (("clients", True), ("clients", 2), ("cell_limit", 10241), ("fixtures", ["index", "serve"]),
+                           ("step_limit", 327681), ("local_limit", 289), ("clock_limit", 193),
+                           ("call_limit", 10241)):
+            changes.append(dict(policy, index=dict(scope, **{key: value})))
+        for section, delta in (("wait", {"count": 4}), ("request", {"method": "POST"}),
+                               ("request", {"path": "/index.html"}), ("request", {"max_bytes": 129}),
+                               ("setup", {"path": "/state/other"}), ("setup", {"function": "override"}),
+                               ("snapshot", {"path": "/renderer/other"}), ("snapshot", {"max_bytes": 2049}),
+                               ("snapshot", {"read_limit": 2097153}), ("snapshot", {"modified_ms": 0}),
+                               ("response", {"status": 404}), ("response", {"max_bytes": 2817})):
+            changed = deepcopy(policy)
+            changed["index"][section].update(delta)
+            changes.append(changed)
+        for change in changes:
+            self.report["linux_probe"] = change
+            with self.subTest(index=change.get("index")), self.assertRaisesRegex(
+                    ValueError, "unknown Linux probe operations"):
+                re.admit(self.signed(), self.public)
+
+        self.report["linux_probe"] = policy
+        self.files[re.DATA + "renderer/assets/other.js"] = b"other"
+        self.report["renderer"]["assets/other.js"] = re.digest(b"other")
+        admitted = re.admit(self.signed(), self.public)
+
+        def check_projection(bundle, root, receipt, report, role, scenario, command, snapshot, renderer):
+            self.assertEqual(command[4].read_bytes(), bytes.fromhex(policy["listener_anpg"]))
+            if scenario in scope["fixtures"]:
+                self.assertEqual((root / re.DATA / "server.anpg").read_bytes(), server)
+                self.assertEqual(renderer, {"index.html": b"renderer"})
+            else:
+                self.assertIsNone(renderer)
+            return {"status": "blocked"}
+
+        with patch.dict(re.sys.modules, {"a2e_probe": probe}), patch.object(re.sys, "path", list(re.sys.path)), \
+                patch.object(re.sys, "dont_write_bytecode", True), patch.object(re, "trace"), \
+                patch.object(probe, "probe", side_effect=check_projection), patch("builtins.print"):
+            for name in (*scope["fixtures"], "repeat", "health"):
+                self.assertEqual(re.call(*admitted, ["server", "main"], scenario=name), 1)
+        inventory = self.report["roles"]["server"]["interop_targets"]
+        inventory[:] = [site for site in inventory if site["target"] != "file.read_rooted_snapshot"]
+        with self.assertRaisesRegex(ValueError, "outside edition inventory"):
+            re.admit(self.signed(), self.public)
+
+    def test_v13_limits_only_the_renderer_index_snapshot(self):
+        self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
+                              pattern=True, wait=True, health=True, renderer_index=True)
+        server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
+        for enabled in (True, False):
+            self.report["linux_probe"] = re.probe_policy(
+                "", desktop, listener=server, startup=True, catalog=True, settings=True, relay=True,
+                pattern=re.digest(b"matcher"), engine=True, movie=True, health=True, wide=True, repeat=True,
+                renderer_index=enabled)
+            for size in (0, 1, 2048, 2049):
+                body = b"x" * size
+                self.files[re.DATA + "renderer/index.html"] = body
+                self.report["renderer"]["index.html"] = re.digest(body)
+                with self.subTest(enabled=enabled, size=size):
+                    if enabled and size in (0, 2049):
+                        with self.assertRaisesRegex(ValueError, "invalid signed renderer index size"):
+                            re.admit(self.signed(), self.public)
+                    else:
+                        re.admit(self.signed(), self.public)
+
     def test_health_operations_are_ordered_and_require_server_inventory(self):
         options = dict(loopback=True, startup=True, catalog=True, settings=True, pattern=True, wait=True)
         for present in (False, True):
@@ -946,6 +1044,8 @@ class SignedTests(unittest.TestCase):
                 install_probe(stage, self.report, wide_locals=True)
             with self.assertRaisesRegex(ValueError, "matching SDK pattern adapter"):
                 install_probe(stage, self.report, repeat_health=True)
+            with self.assertRaisesRegex(ValueError, "matching SDK pattern adapter"):
+                install_probe(stage, self.report, renderer_index=True)
             install_probe(stage, self.report)
         _, report, spans = re.admit(self.signed(), self.public)
         expected = re.probe_policy("", spans[re.DATA + "desktop.anpg"], listener=spans[re.DATA + "server.anpg"],
@@ -955,7 +1055,7 @@ class SignedTests(unittest.TestCase):
 
     def test_packager_selects_the_requested_profile_with_the_matching_pattern_adapter(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
-                              pattern=True, wait=True, health=True)
+                              pattern=True, wait=True, health=True, renderer_index=True)
         stage = self.path.parent
         (stage / re.DATA).mkdir(parents=True)
         for role in re.ROLES:
@@ -982,6 +1082,10 @@ class SignedTests(unittest.TestCase):
             policy = re.admit(self.signed(), self.public)[1]["linux_probe"]
             install_probe(stage, self.report, repeat_health=True)
             repeat = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            install_probe(stage, self.report, renderer_index=True)
+            index = re.admit(self.signed(), self.public)[1]["linux_probe"]
+        self.assertEqual(index["schema"], "a2e.linux.probe.v13")
+        self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))
         self.assertEqual(policy["schema"], "a2e.linux.probe.v11")
         self.assertEqual(policy["pattern_sha256"], re.digest(b"matcher"))
@@ -989,7 +1093,7 @@ class SignedTests(unittest.TestCase):
 
     def test_relay_engine_movie_and_health_recheck_the_signed_helper_before_launch(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
-                              pattern=True, wait=True, health=True)
+                              pattern=True, wait=True, health=True, renderer_index=True)
         server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
         options = dict(listener=server, startup=True, catalog=True, settings=True,
                        relay=True, pattern=re.digest(b"original helper"))
@@ -1005,12 +1109,13 @@ class SignedTests(unittest.TestCase):
                 patch.object(re, "ROOT", root), patch.object(probe, "private_loopback"), \
                 patch.object(probe.socket, "socket", side_effect=RuntimeError("listener")) as listen, \
                 patch.object(re.subprocess, "Popen") as start:
-            for version in range(7, 13):
+            for version in range(7, 14):
                 policy = self.report["linux_probe"] = re.probe_policy(
                     "", desktop, **options, engine=version >= 8, movie=version >= 9,
-                    health=version >= 10, wide=version >= 11, repeat=version >= 12)
+                    health=version >= 10, wide=version >= 11, repeat=version >= 12, renderer_index=version >= 13)
                 archive.write_bytes(self.signed())
-                scenarios = [s for family in ("relay", "engine", "movie", "health", "repeat") if family in policy
+                scenarios = [s for family in ("relay", "engine", "movie", "health", "repeat", "index")
+                             if family in policy
                              for s in policy[family]["fixtures"]]
                 for scenario in scenarios:
                     with self.subTest(schema=policy["schema"], scenario=scenario), self.assertRaisesRegex(
@@ -1027,7 +1132,7 @@ class SignedTests(unittest.TestCase):
 
     def test_engine_movie_and_health_select_distinct_modes_with_the_original_listener_descriptor(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
-                              pattern=True, wait=True, health=True)
+                              pattern=True, wait=True, health=True, renderer_index=True)
         server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
         options = dict(listener=server, startup=True, catalog=True, settings=True,
                        relay=True, pattern=re.digest(b"matcher"), engine=True)
@@ -1047,14 +1152,15 @@ class SignedTests(unittest.TestCase):
                 patch.object(re, "ROOT", root), patch.object(probe, "private_loopback") as isolate, \
                 patch.object(probe.socket, "socket"), patch.object(probe, "Listener"), \
                 patch.object(probe, "HealthListener"), \
+                patch.object(probe, "guest_setup", return_value={"value": "{}"}), \
                 patch.object(re.subprocess, "Popen", side_effect=check_command) as start:
-            for version in range(8, 13):
+            for version in range(8, 14):
                 policy = self.report["linux_probe"] = re.probe_policy(
                     "", desktop, **options, movie=version >= 9, health=version >= 10,
-                    wide=version >= 11, repeat=version >= 12)
+                    wide=version >= 11, repeat=version >= 12, renderer_index=version >= 13)
                 admitted = re.admit(self.signed(), self.public)
                 prefix = "--wide-" if version >= 11 else "--"
-                for family, switch in (("repeat", "--repeat-probe-fd"),
+                for family, switch in (("index", "--index-probe-fd"), ("repeat", "--repeat-probe-fd"),
                                        ("health", prefix + "health-probe-fd"), ("movie", prefix + "movie-probe-fd"),
                                        ("engine", "--engine-probe-fd"),
                                        ("relay", "--relay-pattern-probe-fd"), ("settings", "--settings-probe-fd")):

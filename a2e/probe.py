@@ -36,6 +36,9 @@ WIRE = struct.Struct("<IIIqq")  # sequence, operation, length, first, second
 WRITE, REGULAR, READ, HELD = SETTINGS_ONLY = ("file.write_bytes_durable", "file.is_private_regular_file",
                                              "file.read_regular_bytes", "file.file_lock_is_held")
 SEARCH = "regex.search"
+INDEX_READ = "file.read_rooted_snapshot"
+# This region holds the clock extension only after the guest exits.
+BULK = 1208
 HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                "net.received", "net.send_some", "net.unwatch", "net.close")
 OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
@@ -48,7 +51,7 @@ OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_priva
               "file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory",
               "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
               "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex", *SETTINGS_ONLY, SEARCH,
-              "net.wait", "net.next_ready", *HEALTH_ONLY)
+              "net.wait", "net.next_ready", *HEALTH_ONLY, INDEX_READ)
 CATALOG = ("file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory")
 STARTUP_ONLY = ("random.hex", "file.is_executable", "file.inspect_rooted_directory", *CATALOG)
 LIST, INSPECT, SNAPSHOT = ("file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
@@ -307,20 +310,30 @@ def pattern_search(fd, raw, split, start, full):
 def serve(channel, controller, allowed, events, reservation=None, listener=None, pattern_fd=None):
     number, code, size, first, second = WIRE.unpack_from(channel, 4)
     limit = 256 if "TIME_SLEEP" in allowed or "random.hex" in allowed else 32 if "webview.v1.poll" in allowed else 16
-    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS)
-            and size <= 1024, "bad probe request or sequence")
+    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS),
+            "bad probe request or sequence")
     op = OPERATIONS[code]
     require(op in allowed, "probe operation denied")
-    raw = bytes(channel[32:32+size])
+    index = isinstance(listener, HealthListener) and listener.index is not None and INDEX_READ in allowed
+    bulk = index and op == "net.send_some"
+    require(size <= (2816 if bulk else 1024), "bad probe request or sequence")
+    offset = BULK if bulk else 32
+    raw = bytes(channel[offset:offset+size])
     text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some") else raw.decode()
     third, = struct.unpack_from("<q", channel, 1192)
     if isinstance(controller, StateGrant):
         require((not third or op in (LIST, SNAPSHOT, SEARCH)) and
-                (op.startswith("net.") or op in ("random.hex", SEARCH) or op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
-                (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
+                (op.startswith("net.") or op in ("random.hex", SEARCH, INDEX_READ) or
+                 op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
+                 (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
         if isinstance(listener, HealthListener) and listener.watching and op.startswith("net."):
             controller.movie_event(op)
             value, error = listener.exchange(op, first, second, raw)
+        elif op == INDEX_READ:
+            require(index and listener.watching and not second, "no admitted renderer index")
+            controller.index_snapshot(text, first)
+            digest = sha256(listener.index).hexdigest()
+            value, error = 1700000000000, ""
         elif op in HEALTH_ONLY:
             raise ValueError("health operation requires a watched test listener")
         elif op == "net.listen":
@@ -441,7 +454,9 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     if op in ("file.inspect_rooted_directory", "file.create_verified_rooted_private_directory", INSPECT) and not error:
         path = text.encode()
         reply, data = len(path), path + data
-    require(len(data) <= 1024, "excessive service reply")
+    if op == INDEX_READ:
+        data = listener.index + digest.encode("ascii")
+    require(len(data) <= (2048 + 64 if op == INDEX_READ else 1024), "excessive service reply")
     row = {"operation": op, "value": value, "error": error}
     if op == SEARCH:
         row = {"operation": op, "pattern_bytes": first, "input_bytes": size - first,
@@ -458,6 +473,9 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row = {"operation": op, "path": text, "limit": first, "error": error}
         if not error:
             row.update(bytes=len(data), sha256=sha256(data).hexdigest())
+    elif op == INDEX_READ:
+        row = dict(operation=op, path="/renderer/index.html", limit=first,
+                   modified_ms=value, bytes=len(listener.index), sha256=digest, error="")
     elif op == "net.wait":
         row["timeout_ms"] = first
     elif op == "net.send_some":
@@ -486,14 +504,16 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row["field"] = text
     events.append(row)
     WIRE.pack_into(channel, 4, number, code, len(data), reply, 0)
-    channel[32:32+len(data)] = data
+    offset = BULK if op == INDEX_READ else 32
+    channel[offset:offset+len(data)] = data
     channel[0] = 3 if error else 2
 
 
-def guest_setup(command, report, root, env):
+def guest_setup(command, report, root, env, *, index=False):
     # Use the untouched server edition's own fresh-state default. This function
     # has neither a service channel nor a clock grant. Bind it to the same image.
-    function = report["linux_probe"]["smoke"]["setup_function"]
+    policy = report["linux_probe"]
+    function = policy["index"]["setup"]["function"] if index else policy["smoke"]["setup_function"]
     data = command[3].parent
     result = subprocess.run([*command[:2], "server", data / "server.nil.lz4", data / "server.anpg", function],
                             cwd=root, env=env, capture_output=True, timeout=15)
@@ -524,12 +544,13 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
     return second
 
 
-REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen", "repeat-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 13)}
+REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
+          "repeat-reopen", "index-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 14)}
 
 
 def _check_fixture(policy, family, scenario):
-    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12}[family]
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12, "index": 13}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
@@ -546,7 +567,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
     repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
-    health = repeat or (role == "server" and scenario in ("health", "health-reopen"))
+    index = role == "server" and scenario in ("index", "index-reopen")
+    if not index:
+        allowed = [op for op in allowed if op != INDEX_READ]
+    health = index or repeat or (role == "server" and scenario in ("health", "health-reopen"))
     movie = health or (role == "server" and scenario in ("movie", "movie-reopen"))
     engine = movie or (role == "server" and scenario in ("engine", "engine-reopen"))
     relay = engine or (role == "server" and scenario in ("relay", "relay-reopen"))
@@ -576,10 +600,16 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
             limits = policy[scenario.removesuffix("-reopen")]
             require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
-            if repeat:
-                require(limits.get("clients") == 2 and limits.get("wait") == {"timeout_ms": 100, "count": 4, "ready": 1}
+            if index:
+                require(INDEX_READ in allowed and limits.get("cell_limit") == 10240
+                        and files and set(files) == {"index.html"}
+                        and 0 < len(files["index.html"]) <= 2048, "missing signed renderer index")
+            if repeat or index:
+                clients = 2 if repeat else 1
+                require(limits.get("clients") == clients and
+                        limits.get("wait") == {"timeout_ms": 100, "count": 2 * clients, "ready": 1}
                         and limits.get("clock_limit") == 192 and limits.get("call_limit") == 10240
-                        and limits.get("step_limit") == 327680, "unexpected repeat limits")
+                        and limits.get("step_limit") == 327680, f"unexpected {scenario} limits")
                 output["step_limit"] = limits["step_limit"]
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
@@ -613,12 +643,18 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 reservation = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
                 reservation.bind(("127.0.0.1", 0))
                 if health:
-                    listener = HealthListener(reservation, clients=2 if repeat else 1)
+                    listener = HealthListener(reservation, clients=2 if repeat else 1,
+                                              index=bytes(files["index.html"]) if index else None)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
                 env["ANTIMATTER_PORT"] = str(reservation.getsockname()[1])
             controller = resources.enter_context(state or StateGrant(root, "fresh" if scenario == "occupied" else scenario))
+            if index:
+                default = guest_setup(command, report, root, env, index=True)
+                setup = (default["value"] + "\n").encode()
+                controller.prepare_index(setup)
+                output["setup"] = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
             env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
         else:
             require(scenario in ("window", "smoke", "paired"), "expected desktop window, smoke or paired probe")
@@ -641,7 +677,9 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         channel = resources.enter_context(mmap.mmap(fd, 4096))
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if repeat:
+        if index:
+            switch = "--index-probe-fd"
+        elif repeat:
             switch = "--repeat-probe-fd"
         elif movie:
             width = "wide-" if version >= 11 else ""
@@ -681,11 +719,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if timed:
             count, reserved = struct.unpack_from("<II", channel, 1056)
             clock = role == "desktop" or loopback
-            limit = 192 if repeat else 128 if health else 96 if movie else 16
+            limit = 192 if repeat or index else 128 if health else 96 if movie else 16
             require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
             samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
             if count > 16:
-                samples.extend(struct.unpack_from(f"<{count-16}q", channel, 1208))
+                samples.extend(struct.unpack_from(f"<{count-16}q", channel, BULK))
             require(all(t >= 0 for t in samples) and samples == sorted(samples), "bad monotonic time")
             output["anpg"] = {"grants": ["edition_read"] + (["clock_read"] if clock else []),
                               "monotonic_ms": samples}
@@ -705,10 +743,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                           ("steps", "calls", "globals", "patterns", "value", "stdout")})
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
-                    "incomplete health exchange or unexpected stop")
-        if repeat:
+                    "incomplete HTTP exchange or unexpected stop")
+        if repeat or index:
             require(0 < output["steps"] <= output["step_limit"] and 0 < output["calls"] <= output["call_limit"],
-                    "repeat probe exceeded execution limits")
+                    "HTTP probe exceeded execution limits")
+        if repeat:
             replies = [event for event in events if event["operation"] == "net.send_some"]
             require(len(replies) == 2 and replies[0] == replies[1], "missing or differing health responses")
     if paired:

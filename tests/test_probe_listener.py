@@ -1,6 +1,6 @@
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Test idle listeners and the bounded health exchanges."""
+"""Test idle listeners and the bounded health and renderer exchanges."""
 
 import os
 from hashlib import sha256
@@ -126,17 +126,17 @@ class ListenerTests(unittest.TestCase):
 class HealthListenerTests(unittest.TestCase):
     RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nantimatter-next"
 
-    def new_listener(self, clients=1):
+    def new_listener(self, clients=1, **options):
         sock = self.enterContext(socket.socket())
         sock.bind((HOST, 0))
-        listener = HealthListener(sock, clients=clients)
+        listener = HealthListener(sock, clients=clients, **options)
         self.addCleanup(listener.close)
         handle, _ = listener.listen(*sock.getsockname(), 512)
         listener.set_blocking(handle, False)
         listener.watch(handle, 1)
         return sock, listener, handle
 
-    def receive(self, reservation=None):
+    def receive(self, reservation=None, *, path="/healthz"):
         sock, listener, handle = reservation or self.new_listener()
         def call(name, first=0, second=0):
             value, error = listener.exchange("net." + name, first, second, b"")
@@ -156,8 +156,8 @@ class HealthListenerTests(unittest.TestCase):
         self.assertEqual(call("next_ready"), 0)
         self.assertEqual(call("wait", 100), 1)
         self.assertEqual(call("next_ready"), peer * 8 + 1)
-        expected = ("GET /healthz HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n"
-                    % sock.getsockname())
+        host, port = sock.getsockname()
+        expected = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
         with self.assertRaises(ValueError):
             call("receive", peer, 128)
         self.assertEqual(call("receive", peer, 65536), len(expected))
@@ -210,6 +210,45 @@ class HealthListenerTests(unittest.TestCase):
             with self.subTest(clients=clients), self.assertRaises(ValueError):
                 self.new_listener(clients)
 
+    def test_index_requires_one_client_and_bounded_immutable_bytes(self):
+        for clients, index in ((2, b"x"), (1, b""), (1, b"x" * 2049), (1, "x"), (1, bytearray(b"x"))):
+            with self.subTest(clients=clients, kind=type(index), size=len(index)), self.assertRaises(ValueError):
+                self.new_listener(clients, index=index)
+
+    @staticmethod
+    def padded_reply(body, size):
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nX-Pad: ".encode()
+        return header.ljust(size - len(body) - 4, b"x") + b"\r\n\r\n" + body
+
+    def test_index_inclusive_limits_and_close_after_one_client(self):
+        for index, size in ((b"x", 128), (b"y" * 2048, 2816)):
+            with self.subTest(size=size):
+                _, listener, peer = self.receive(self.new_listener(index=index), path="/")
+                reply = self.padded_reply(index, size)
+                self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (size, ""))
+                self.assertEqual(listener.response, dict(status=200, sha256=sha256(reply).hexdigest(),
+                                                         body_sha256=sha256(index).hexdigest(), body_bytes=len(index)))
+                self.assertFalse(listener.complete)
+                self.assertEqual(listener.exchange("net.unwatch", peer, 0, b""), (1, ""))
+                self.assertEqual(listener.exchange("net.close", peer, 0, b""), (1, ""))
+                self.assertTrue(listener.complete)
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.wait", 100, 0, b"")
+
+    def test_index_refuses_wrong_body_framing_and_oversize_without_retry(self):
+        index = b"x" * 1577
+        reply = self.padded_reply(index, 2035)
+        for bad in (self.RESPONSE, reply[:-1] + b"y", reply.replace(b"200", b"404"),
+                    reply.replace(b"1577", b"1576"), reply.replace(b"X-Pad: ", b"Transfer-Encoding: "),
+                    reply.replace(b"X-Pad:", b"Content-Length: 1577\r\nX-Pad:"), self.padded_reply(index, 2817)):
+            with self.subTest(size=len(bad), header=bad[:60]):
+                _, listener, peer = self.receive(self.new_listener(index=index), path="/")
+                for attempt in (bad, reply):
+                    with self.assertRaises(ValueError):
+                        listener.exchange("net.send_some", peer, 0, attempt)
+                self.assertIsNone(listener.response)
+                self.assertFalse(listener.complete)
+
     def test_health_reads_real_response_and_requires_eof(self):
         sock, listener, peer = self.receive()
         self.assertIsNone(listener.response)
@@ -228,7 +267,8 @@ class HealthListenerTests(unittest.TestCase):
         self.assertNotEqual(sock.fileno(), -1)
 
     def test_bad_responses_are_terminal(self):
-        for body in (b"", b"x" * 1025, self.RESPONSE[:-1], self.RESPONSE.replace(b"200", b"500"),
+        for body in (b"", b"x" * 1025, self.padded_reply(b"antimatter-next", 1025),
+                     self.RESPONSE[:-1], self.RESPONSE.replace(b"200", b"500"),
                      self.RESPONSE.replace(b"15", b"14"),
                      self.RESPONSE.replace(b"15", b"15\r\nContent-Length: 15"),
                      self.RESPONSE.replace(b"15", b"15\r\nTransfer-Encoding: chunked")):

@@ -38,6 +38,7 @@ SETTINGS = "dimension-settings"
 SETTINGS_PATH = "/state/dimension-settings"
 SETTINGS_LOCK = SETTINGS_PATH + "/settings.lock"
 STORE_PATH = SETTINGS_PATH + "/settings.bin"
+INDEX_SETUP = b'{"showOnStartup":true}\n'
 CREATE_ERROR = (0, "file.write_bytes_durable: destination already exists")
 UNCERTAIN = (0, "file.write_bytes_durable: publication durability uncertain")
 INSPECT_CHILD = "file.inspect_verified_rooted_directory"
@@ -207,6 +208,8 @@ class StateGrantTests(unittest.TestCase):
     def lock_startup(self, scenario="startup"):
         grant = self.first_launch.enter_context(StateGrant(self.parent, scenario))
         self.assertFalse(grant.starting)
+        if scenario == "index":
+            grant.prepare_index(INDEX_SETUP)
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
         for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
@@ -214,7 +217,7 @@ class StateGrantTests(unittest.TestCase):
                 grant.request(op, name)
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
-                                                     "relay", "engine", "movie", "health", "repeat"))
+                                                     "relay", "engine", "movie", "health", "repeat", "index"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1127,18 +1130,109 @@ class StateGrantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grant.movie_event("net.wait")
 
-    def health_exchange(self, grant):
-        now = "std_time.now"
-        for op in ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
-                   "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
-                   "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
-                   "net.received", now, "net.next_ready", now, now, "net.send_some", now,
-                   "net.unwatch", "net.close", *([now] * 5)):
+    def http_events(self, grant, events):
+        for op in events:
             with self.assertRaises(ValueError):
                 grant.settings_evidence()
             with self.assertRaises(ValueError):
                 grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
             grant.movie_event(op)
+
+    def http_request(self, grant):
+        now = "std_time.now"
+        self.http_events(grant, ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
+                                 "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
+                                 "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
+                                 "net.received", now, "net.next_ready", now))
+
+    def http_response(self, grant):
+        now = "std_time.now"
+        self.http_events(grant, (now, "net.send_some", now, "net.unwatch", "net.close", *([now] * 5)))
+
+    def health_exchange(self, grant):
+        self.http_request(grant)
+        self.http_response(grant)
+
+    def index_grant(self):
+        grant = self.profile_grant("index")
+        self.http_request(grant)
+        root = identity(self.state)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, "setup.json")
+        self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        for guessed, name in (("0:0", "setup.json"), (root, "../setup.json"), (root, "other.json")):
+            with self.subTest(guessed=guessed, name=name), self.assertRaises(ValueError):
+                grant.catalog(PROBE, "/state", guessed, name)
+        self.assertEqual(grant.catalog(PROBE, "/state", root, "setup.json"), "file")
+        return grant
+
+    def test_index_snapshot_requires_ordered_single_use_and_preserves_setup_on_restart(self):
+        grant = self.index_grant()
+        setup = self.state / "setup.json"
+        self.assertEqual(setup.read_bytes(), INDEX_SETUP)
+        self.assertEqual(stat.S_IMODE(setup.stat().st_mode), 0o600)
+        with self.assertRaises(ValueError):
+            grant.movie_event("std_time.now")
+        with self.assertRaises(ValueError):
+            grant.request("file.read_rooted_snapshot", "/renderer/index.html")
+        for name, limit in (("../index.html", 2097152), ("assets/app.js", 2097152),
+                            ("index.html", 2048), ("index.html", 2097152.0)):
+            with self.subTest(name=name, limit=limit), self.assertRaises(ValueError):
+                grant.index_snapshot(name, limit)
+        grant.index_snapshot("index.html", 2097152)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with patch("os.write", side_effect=AssertionError("unexpected setup rewrite")), grant.reopen() as second:
+            with self.assertRaises(ValueError):
+                second.prepare_index(INDEX_SETUP + b" ")
+            second.prepare_index(INDEX_SETUP)
+            self.assertEqual(setup.read_bytes(), INDEX_SETUP)
+            with self.assertRaises(ValueError):
+                second.index_snapshot("index.html", 2097152)
+
+    def test_index_rechecks_setup_bytes_and_identity_after_probe(self):
+        grant = self.index_grant()
+        with patch("os.read", return_value=b"different"), self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        setup = self.state / "setup.json"
+        setup.rename(self.parent / "original")
+        setup.touch(mode=0o600)
+        setup.write_bytes(INDEX_SETUP)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+
+    def test_index_requires_live_settings_lock_during_snapshot(self):
+        grant = self.index_grant()
+        lock = self.state / SETTINGS / "settings.lock"
+        lock.unlink()
+        lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+
+    def test_index_verifies_setup_again_before_completion(self):
+        grant = self.index_grant()
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        (self.state / "setup.json").write_bytes(b"{}\n")
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def test_index_setup_rejects_invalid_inputs_and_other_scenarios(self):
+        with StateGrant(self.parent, "index") as grant:
+            for setup in (b"", b"x" * 32769, bytearray(INDEX_SETUP), "text"):
+                with self.subTest(kind=type(setup), size=len(setup)), self.assertRaises(ValueError):
+                    grant.prepare_index(setup)
+            self.assertFalse(self.state.exists())
+        with StateGrant(self.parent, "private") as grant:
+            with self.assertRaises(ValueError):
+                grant.prepare_index(INDEX_SETUP)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot("index.html", 2097152)
 
     def test_health_requires_ordered_socket_work_and_live_locks(self):
         grant = self.profile_grant("health")

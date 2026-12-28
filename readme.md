@@ -29,7 +29,8 @@ The v10 and v11 health probes exercise one readable connection on first launch
 and restart. The guest server parses `GET /healthz`, generates the full
 HTTP response and closes the client. It stops at its third wait.
 The opt-in v12 repeat probe also serves a second client on that same
-listener before stopping at the fifth wait.
+listener before stopping at the fifth wait. The opt-in v13 probe serves
+the signed renderer index on first launch and restart.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -47,8 +48,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [engine discovery with the keyring disabled](docs/adr/0013-engine-startup.md),
 [the first idle wait](docs/adr/0014-movie-idle-turn.md),
 [the signed health exchange](docs/adr/0016-signed-health-exchange.md),
-[the Particle server's local limit](docs/adr/0017-particle-server-locals.md)
-and [two sequential HTTP exchanges](docs/adr/0019-repeat-health.md).
+[the Particle server's local limit](docs/adr/0017-particle-server-locals.md),
+[two sequential HTTP exchanges](docs/adr/0019-repeat-health.md)
+and [the signed renderer index](docs/adr/0020-signed-renderer-index.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -135,6 +137,30 @@ or `repeat-reopen` in the new bundle. Exit 1 with a complete receipt blocked
 at the fifth `net.wait` is expected. The comparison command above returns
 zero only after validating both launches. The test grants no additional
 ANPG services and accepts no outside clients.
+
+## Compare the renderer index
+
+Use a fresh pair and the SDK that built the Linux release. The v13
+checker exercises one `GET /` on each launch. It compares all response
+bytes through EOF, the signed HTML body, the rooted snapshot and the
+settings migration. Both sides use a disposable profile seeded with
+the signed server's default setup and a fixed index modification time.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-index
+python3 -B tests/check_repeat.py --renderer-index "$PAIR" > "$PAIR/index.json"
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+Look for `matches_linux` in both reports. In the bundle, the standalone
+`./a2e probe antimatter-next.re server index-reopen` returns 1 with a
+receipt blocked at the third `net.wait`. The checker requires that exact
+stop on each launch. Only the signed index is available to this read.
+A page over 2,048 bytes or a complete reply over 2,816 bytes fails the
+check. Loading dependent assets and creating the first setup file remain
+separate work.
 
 ## Execute a function without the Linux VM
 

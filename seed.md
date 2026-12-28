@@ -80,11 +80,12 @@ local-variable budget needed to finish the same probes with Particle.
 `repeat` and `repeat-reopen` probes. One guest listener accepts two
 successive clients across four waits. On first launch and restart,
 the complete HTTP responses matched the paired Linux interpreter.
-Next compare a real renderer request before connecting the guest desktop
-to the guest server. The signed index page exceeds the current 1024-byte
-message limit. Check the rooted file snapshot and multi-part delivery
-requirements before extending that interface. Keep the
-standalone smoke test, mixed run and fully hosted workflow separate.
+[ADR 0020](docs/adr/0020-signed-renderer-index.md) covers the v13
+`index` and `index-reopen` probes. With a private setup file seeded by
+the signed server, the complete response to `GET /` matched Linux on
+both launches. Next compare dependent assets and first-run setup
+creation before connecting the guest desktop to the guest server.
+Keep the standalone smoke test, mixed run and hosted workflow separate.
 
 ## What remains
 
