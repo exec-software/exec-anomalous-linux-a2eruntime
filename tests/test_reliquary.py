@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import struct
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,10 +13,10 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from a2e import probe, reliquary as re
-from a2e.package import compress, deployment, descriptor, install_probe, signing_key
+from a2e.package import compress, deployment, descriptor, install_probe, seal, signing_key, verify_first_run_profile
 from a2e.inspect_nil import inspect_edition
 from a2e.probe_state import INITIAL_STORE, MIGRATION_STORE
-from check_reliquary import check_assets, check_live, check_session
+from check_reliquary import check_assets, check_live, check_profile, check_session
 from test_inspect_nil import function, image, instruction, word
 
 
@@ -1415,6 +1416,100 @@ class SignedTests(unittest.TestCase):
             trace.assert_not_called()
             start.assert_not_called()
 
+    def install_profile(self):
+        _, old, _, renderer, _ = self.install_live()
+        live = dict(old["live"], bridge=["setup:get", "user:get"],
+                    profile_function="antimatter__preferences__default_profile")
+        policy = self.report["linux_probe"] = dict(old, schema="a2e.linux.probe.v17", live=live)
+        return old, policy, renderer
+
+    def test_v17_only_extends_the_live_read_bridge(self):
+        old, policy, renderer = self.install_profile()
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        scope = policy["live"]
+        check_live(renderer, scope, old["session"], first_run_profile=True)
+        with self.assertRaisesRegex(ValueError, "first-run profile requires live"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], first_run_profile=True)
+        for changed in (old["live"], dict(scope, bridge=["user:get"]), dict(scope, bridge=["setup:get"]),
+                        dict(scope, bridge=scope["bridge"][::-1]), dict(scope, bridge=[*scope["bridge"], "user:set"]),
+                        dict(scope, profile_function="main"), dict(scope, profile_function=None),
+                        dict(scope, fixtures=["profile"]), dict(scope, ready="profile")):
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, old["session"], first_run_profile=True)
+        self.report["linux_probe"] = dict(old, live=scope)
+        with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, scope, old["session"])
+
+    def test_v17_checks_the_exact_signed_edition_and_fresh_profile_json(self):
+        self.install_profile()
+        receipt = re.admit(self.signed(), self.public)[0]
+        receipt["roles"] = {role: self.report["roles"][role]["sha256"] for role in re.ROLES}
+        fresh = {"name": "", "pronouns": "", "about": "", "updatedAt": 0}
+        reply = dict(event="nil.executed", execution="anpg-native-nil", role="server", function=re.PROFILE_FUNCTION,
+                     sha256=receipt["roles"]["server"], reliquary_sha256=receipt["sha256"], value=json.dumps(fresh))
+        stage = self.path.parent
+
+        def verify(row):
+            output = CompletedProcess([], 0, json.dumps(row).encode(), b"")
+            with patch("a2e.package.subprocess.run", return_value=output) as run:
+                verify_first_run_profile(stage, self.report, receipt)
+                self.assertEqual(run.call_args.args[0], [stage / "a2e", "call", stage / "antimatter-next.re",
+                                                         "server", re.PROFILE_FUNCTION])
+                self.assertNotIn("A2E_TRACE", run.call_args.kwargs["env"])
+
+        verify(reply)
+        check_profile(reply, receipt)
+        changes = [dict(reply, **{key: "wrong"}) for key in reply if key != "value"]
+        for value in (fresh, "null", "not JSON", '[""]', '{"name":"other",' + reply["value"][1:],
+                      json.dumps(dict(fresh, extra="")), json.dumps({"name": "", "about": "", "updatedAt": 0})):
+            changes.append(dict(reply, value=value))
+        for key, value in (("name", "saved"), ("pronouns", "they"), ("about", None),
+                           ("updatedAt", 1), ("updatedAt", False), ("updatedAt", 0.0)):
+            changes.append(dict(reply, value=json.dumps(dict(fresh, **{key: value}))))
+        for changed in changes:
+            with self.subTest(changed=changed):
+                with self.assertRaises(ValueError):
+                    verify(changed)
+                with self.assertRaises((ValueError, AssertionError)):
+                    check_profile(changed, receipt)
+
+    def test_v17_seal_requires_a_successful_edition_only_guest_call(self):
+        old, policy, _ = self.install_profile()
+        for label, profile in (("legacy", old), ("missing", policy), ("fresh", policy)):
+            stage = self.path.parent / label
+            for name, body in self.files.items():
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).write_bytes(body)
+            (stage / "antimatter").touch()
+            self.report["linux_probe"] = profile
+            if label == "fresh":
+                # Keep the real signed CLI and inspect what it hands to the guest.
+                binary = stage / "bin/a2e-nil"
+                binary.parent.mkdir()
+                reply = dict(event="nil.executed", execution="anpg-native-nil", role="server",
+                             function=re.PROFILE_FUNCTION, sha256=self.report["roles"]["server"]["sha256"],
+                             value='{"name":"","about":"","pronouns":"","updatedAt":0}')
+                binary.write_text(
+                    "#!/usr/bin/env python3\nfrom pathlib import Path\nimport sys\n"
+                    "_, image, role, edition, descriptor, symbol = sys.argv\n"
+                    f"assert role == 'server' and symbol == {re.PROFILE_FUNCTION!r}\n"
+                    f"assert Path(descriptor).read_bytes() == {self.files[re.DATA + 'server.anpg']!r}\n"
+                    f"assert Path(edition).read_bytes() == {self.files[re.DATA + 'server.nil.lz4']!r}\n"
+                    f"print({json.dumps(reply)!r})\n")
+                binary.chmod(0o700)
+            with self.subTest(label=label), patch("builtins.print"):
+                if label == "missing":
+                    with self.assertRaisesRegex(ValueError, "edition-only server call"):
+                        seal(stage, self.report, self.path, False)
+                else:
+                    seal(stage, self.report, self.path, False)
+
     def test_v13_limits_only_the_renderer_index_snapshot(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
                               pattern=True, wait=True, health=True, renderer_index=True)
@@ -1547,6 +1642,12 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(live["live"]["members"], session["session"]["members"])
             check_live(stage / re.DATA / "renderer", live["live"], session["session"])
             self.assertTrue((stage / "libexec/probe_live.py").is_file())
+            install_probe(stage, self.report, first_run_profile=True)
+            profile = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(profile, dict(live, schema="a2e.linux.probe.v17",
+                                          live=dict(live["live"], bridge=["setup:get", "user:get"],
+                                                    profile_function=re.PROFILE_FUNCTION)))
+            check_live(stage / re.DATA / "renderer", profile["live"], session["session"], first_run_profile=True)
         self.assertEqual(index["schema"], "a2e.linux.probe.v13")
         self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))

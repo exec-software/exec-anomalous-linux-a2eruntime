@@ -4,6 +4,7 @@
 import argparse
 import ctypes as c
 from hashlib import sha256
+import json
 import stat
 import os
 from pathlib import Path
@@ -161,7 +162,8 @@ def signing_key(path, create):
 
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
-                  renderer_assets=False, renderer_session=False, live_renderer=False):
+                  renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False):
+    live_renderer = live_renderer or first_run_profile
     renderer_session = renderer_session or live_renderer
     renderer_assets = renderer_assets or renderer_session
     # The WebView and pattern adapters need the matching SDK source tree. A Linux
@@ -215,7 +217,37 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         listener=(stage / "share/antimatter/server.anpg").read_bytes(), startup=True, catalog=True,
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
-        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts)
+        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
+        first_run_profile=first_run_profile)
+
+
+def verify_first_run_profile(stage, report, receipt):
+    # Call the packaged image itself. The direct entry path projects only
+    # server.anpg (edition_read), with no service channel or clock descriptor.
+    function = report["linux_probe"]["live"]["profile_function"]
+    env = {"HOME": str(stage.parent), "TMPDIR": str(stage.parent), "PATH": os.environ.get("PATH", os.defpath),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([stage / "a2e", "call", stage / "antimatter-next.re", "server", function],
+                            cwd=stage.parent, env=env, capture_output=True, timeout=30)
+    if result.returncode or result.stderr:
+        raise ValueError(f"first-run profile requires an edition-only server call to {function}")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate first-run profile field")
+        return obj
+
+    reply = json.loads(result.stdout, object_pairs_hook=unique)
+    if (type(reply) is not dict or reply.get("event") != "nil.executed"
+            or reply.get("execution") != "anpg-native-nil" or reply.get("role") != "server"
+            or reply.get("function") != function or reply.get("sha256") != report["roles"]["server"]["sha256"]
+            or reply.get("reliquary_sha256") != receipt["sha256"] or type(reply.get("value")) is not str):
+        raise ValueError("wrong first-run profile function, edition or return type")
+    profile = json.loads(reply["value"], object_pairs_hook=unique)
+    if (profile != {"name": "", "pronouns": "", "about": "", "updatedAt": 0}
+            or type(profile["updatedAt"]) is not int):
+        raise ValueError("server did not return the fresh first-run profile")
 
 
 def seal(stage, report, key_path, create):
@@ -242,6 +274,8 @@ def seal(stage, report, key_path, create):
     artifact = stage / "antimatter-next.re"
     artifact.write_bytes(image)
     artifact.chmod(0o444)
+    if report.get("linux_probe", {}).get("schema") == "a2e.linux.probe.v17":
+        verify_first_run_profile(stage, report, receipt)
     for name in reliquary.FIXED:
         (stage / name).unlink()
     shutil.rmtree(stage / reliquary.DATA / "renderer")
@@ -250,7 +284,7 @@ def seal(stage, report, key_path, create):
 
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
-            renderer_assets=False, renderer_session=False, live_renderer=False):
+            renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -315,7 +349,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                 raise ValueError(f"ANPG delivery mismatch for {role}")
         install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
                       renderer_index=renderer_index, renderer_assets=renderer_assets,
-                      renderer_session=renderer_session, live_renderer=live_renderer)
+                      renderer_session=renderer_session, live_renderer=live_renderer, first_run_profile=first_run_profile)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -338,8 +372,10 @@ if __name__ == "__main__":
                         help="sign v15 for one server serving the index and all direct assets (includes v14)")
     parser.add_argument("--live-renderer", action="store_true",
                         help="sign v16 for the desktop WebView and guest renderer server (includes v15)")
+    parser.add_argument("--first-run-profile", action="store_true",
+                        help="verify the guest's fresh profile before publishing v17 for desktop live (includes v16)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
             renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
-            live_renderer=args.live_renderer)
+            live_renderer=args.live_renderer, first_run_profile=args.first_run_profile)

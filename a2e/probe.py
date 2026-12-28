@@ -527,15 +527,18 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     channel[0] = 3 if error else 2
 
 
-def guest_setup(command, report, root, env, *, index=False):
+def guest_setup(command, report, root, env, *, index=False, profile=False):
     # Use the untouched server edition's own fresh-state default. This function
     # has neither a service channel nor a clock grant. Bind it to the same image.
     policy = report["linux_probe"]
-    function = policy["index"]["setup"]["function"] if index else policy["smoke"]["setup_function"]
+    if profile:
+        function = policy["live"]["profile_function"]
+    else:
+        function = policy["index"]["setup"]["function"] if index else policy["smoke"]["setup_function"]
     data = command[3].parent
     result = subprocess.run([*command[:2], "server", data / "server.nil.lz4", data / "server.anpg", function],
                             cwd=root, env=env, capture_output=True, timeout=15)
-    require(result.returncode == 0 and not result.stderr, "guest setup failed")
+    require(result.returncode == 0 and not result.stderr, f"guest default failed for {function}")
     reply = json.loads(result.stdout)
     require(reply["execution"] == "anpg-native-nil" and reply["role"] == "server"
             and reply["function"] == function and reply["sha256"] == report["roles"]["server"]["sha256"]
@@ -564,7 +567,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 17)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 18)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -589,6 +592,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
     live = scenario == "live"
     live_server = live_listener is not None
+    fresh_profile = live and version == 17
     require((not live and not live_server) or (live and role == ("server" if live_server else "desktop")),
             "live renderer must start from the desktop")
     session = live_server or (role == "server" and scenario in ("session", "session-reopen"))
@@ -599,8 +603,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         members = limits.get("members")
         session_members(members, live=live)
         if live:
-            require(limits.get("order") == "index-then-browser" and limits.get("bridge") == ["setup:get"]
-                    and limits.get("ready") == "ready", "invalid live renderer contract")
+            bridge = ["setup:get", "user:get"] if fresh_profile else ["setup:get"]
+            profile_function = "antimatter__preferences__default_profile" if fresh_profile else None
+            require(limits.get("order") == "index-then-browser" and limits.get("bridge") == bridge
+                    and limits.get("profile_function") == profile_function and limits.get("ready") == "ready",
+                    "invalid live renderer contract")
         require([name for name in members if not name.endswith(".ttf")] == policy.get("asset", {}).get("members")
                 and files and
                 set(files) == {"index.html", *members} and 0 < len(files["index.html"]) <= 2048 and
@@ -718,7 +725,9 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             if index:
                 default = guest_setup(command, report, root, env, index=True)
                 setup = (default["value"] + "\n").encode()
-                if session:
+                if fresh_profile:
+                    controller.prepare_index(setup, session=members, fresh_profile=True)
+                elif session:
                     controller.prepare_index(setup, session=members)
                 else:
                     controller.prepare_index(setup, asset=asset)
@@ -752,7 +761,12 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                             return _launch(bundle, server_root, receipt, report, "server", scenario,
                                            server_command, snapshot, files, live_listener=listener)
 
-                        renderer = resources.enter_context(LiveRenderer(files, setup, members, launch))
+                        profile = None
+                        if fresh_profile:
+                            output["profile"] = guest_setup(command, report, root, env, profile=True)
+                            profile = output["profile"]["value"]
+                        renderer = resources.enter_context(
+                            LiveRenderer(files, setup, members, launch, profile=profile))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))
                 allowed = [*allowed, "TIME_SLEEP"]
@@ -839,6 +853,9 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         # event loop for its completion witness.
         if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
             output["settings"] = controller.settings_evidence()
+            if fresh_profile:
+                # settings_evidence rechecks absence under the state lock.
+                output["user_json_absent"] = True
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
                     "incomplete HTTP exchange or unexpected stop")

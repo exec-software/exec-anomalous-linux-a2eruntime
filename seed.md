@@ -96,10 +96,13 @@ those captured bodies.
 The WebView requests all 19 signed static files, including the CSS font,
 from one running guest server. Both roles run without the Linux NIL
 interpreter. All complete HTTP responses matched the Linux reference.
-The setup-only controller still refuses `user:get`. The About you page
-needs both reads. Next compare that fresh profile with Linux and verify
-the first-run form itself. Setup creation, saving and event streaming
-remain separate. Keep the smoke test, mixed run and hosted workflow.
+The v16 setup-only controller still refuses `user:get`.
+[ADR 0025](docs/adr/0025-first-run-profile.md) adds the v17 opt-in for
+a server edition with a callable empty profile. Both first-run reads
+matched fresh Linux, and the About you form loaded. The surrounding
+desktop still takes its fallback path. Compare the surface and layout
+reads next. Setup creation, saving and event streaming remain separate.
+Keep the smoke test, mixed run and hosted workflow.
 
 ## What remains
 

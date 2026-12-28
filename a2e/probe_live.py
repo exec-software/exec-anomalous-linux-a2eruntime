@@ -3,6 +3,7 @@
 """Hand real WebView connections to a bounded guest server on the same listener."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from queue import Empty, Queue
 import select
 import socket
@@ -11,10 +12,10 @@ from time import monotonic
 
 if __package__:
     from .probe_listener import HealthListener, _handles
-    from .probe_renderer import Renderer
+    from .probe_renderer import Renderer, _unique
 else:
     from probe_listener import HealthListener, _handles
-    from probe_renderer import Renderer
+    from probe_renderer import Renderer, _unique
 
 
 class LiveListener(HealthListener):
@@ -109,8 +110,16 @@ class LiveListener(HealthListener):
 class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
-    def __init__(self, files, setup, members, launch):
+    def __init__(self, files, setup, members, launch, *, profile=None):
         super().__init__(files, setup)
+        if profile is not None:
+            # Only a fresh, empty profile can be served without a state read.
+            value = json.loads(profile, object_pairs_hook=_unique)
+            if (not setup or setup.get("showOnStartup") is not True or
+                    value != {"name": "", "pronouns": "", "about": "", "updatedAt": 0} or
+                    type(value["updatedAt"]) is not int):
+                raise ValueError("unexpected first-run profile")
+            self._profile = json.dumps({"ok": True, "result": value}, separators=(",", ":")).encode()
         self._members = tuple(members)
         self._launch = launch
         self.pending = Queue(maxsize=len(members) + 1)
@@ -186,8 +195,13 @@ class LiveRenderer(Renderer):
 
     def receipt(self):
         record = super().receipt()
+        if self._profile is not None:
+            if not self._profile_requests or not self.server or self.server.get("user_json_absent") is not True:
+                raise ValueError("missing fresh profile evidence")
+            record.update(profile_requests=self._profile_requests, bridge_sha256=dict(self._bridge_sha256))
+        replies = len(self._order) + record["setup_requests"] + self._profile_requests
         if (not self.server or self._unused or set(record["files"]) != set(self._files)
                 or not self._order or self._order[0] != "index.html" or not record["setup_requests"]
-                or record["requests"] != len(self._order) + record["setup_requests"] + record["rejected"]):
+                or record["requests"] != replies + record["rejected"]):
             raise ValueError("incomplete live renderer delivery")
         return dict(record, order=self._order)

@@ -25,6 +25,31 @@ class LinuxRendererTests(unittest.TestCase):
         self.client.getsockname.return_value = (linux.HOST, 54321)
         self.head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(self.index)}\r\n\r\n".encode()
 
+    def test_first_run_posts_are_same_origin_and_read_only(self):
+        body = b'{"ok":true,"result":{"name":"","pronouns":"","about":"","updatedAt":0}}'
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+                b"Content-Length: 71\r\n\r\n")
+        for channel in ("user:set", "setup:complete", "user:get ", "other"):
+            with self.assertRaises(ValueError):
+                linux._bridge(45678, channel)
+        self.socket.assert_not_called()
+        self.client.recv.side_effect = [head, body, b""]
+        result = linux._bridge(45678, "user:get")
+        self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+        self.assertEqual(result["value"], dict(name="", pronouns="", about="", updatedAt=0))
+        payload = b'{"channel":"user:get","args":[]}'
+        self.client.sendall.assert_called_once_with(
+            b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+            b"Content-Type: application/json\r\nContent-Length: " + str(len(payload)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + payload)
+        for invalid in (head.replace(b"200", b"403") + body, head.replace(b"71", b"72") + body,
+                        head.replace(b"application/json", b"text/plain") + body,
+                        head + body.replace(b"true", b"null"), head + body.replace(b"true", b"1   "),
+                        head + body.replace(b"result", b"wrong!"), head + body + b" "):
+            self.client.recv.side_effect = [invalid, b""]
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                linux._bridge(45678, "user:get")
+
     def test_renderer_reads_exact_body_and_eof(self):
         self.client.recv.side_effect = [self.head, self.index[:1024], self.index[1024:], b""]
         result = linux._exchange(45678, index=self.index)
@@ -206,6 +231,38 @@ class RendererSessionTests(unittest.TestCase):
         self.setup = b"{}\n"
         for name, body in {"index.html": self.index, **self.assets}.items():
             (self.source / name).write_bytes(body)
+
+    def test_first_run_creates_its_own_setup_and_never_publishes_user_json(self):
+        with patch.object(linux.subprocess, "Popen") as launch:
+            process = launch.return_value
+            process.returncode = 0
+            process.communicate.return_value = (b'{"pid":1}', b"")
+
+            def worker(command, *, cwd, **kwargs):
+                self.assertIn("--profile-worker", command)
+                state = cwd / "state"
+                self.assertEqual(list(state.iterdir()), [])
+                settings = state / "dimension-settings/settings.bin"
+                settings.parent.mkdir()
+                settings.write_bytes(b"initial")
+                (state / "setup.json").write_bytes(setup)
+                if profile == "file":
+                    (state / "user.json").write_bytes(b"{}")
+                elif profile == "link":
+                    (state / "user.json").symlink_to(state / "missing")
+                return process
+
+            launch.side_effect = worker
+            options = dict(setup=self.setup, members=self.members, first_run_profile=True)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, **options)
+            launch.assert_not_called()
+            setup, profile = self.setup, None
+            result, = linux.check_linux(self.root, live=True, **options)
+            self.assertIs(result["user_json_absent"], True)
+            for setup, profile in ((b"changed", None), (self.setup, "file"), (self.setup, "link")):
+                with self.subTest(setup=setup, profile=profile), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, live=True, **options)
 
     def test_linux_session_stages_only_these_members_and_serves_them_on_one_process(self):
         (self.source / "assets/other-abcdefgh.js").write_bytes(b"extra")

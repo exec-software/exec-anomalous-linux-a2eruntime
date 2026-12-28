@@ -671,6 +671,27 @@ class ProbeTests(unittest.TestCase):
                                 "live", ["a2e-nil"], reliquary.snapshot, change.get("files", page))
                 isolate.assert_not_called()
 
+    def test_profile_version_and_pure_function_must_agree_before_launch(self):
+        script = "assets/main-12345678.js"
+        page = {"index.html": b"HTML", script: b"JS"}
+        both = ["setup:get", "user:get"]
+        for version, bridge, function in ((16, both, reliquary.PROFILE_FUNCTION),
+                                          (17, ["setup:get"], reliquary.PROFILE_FUNCTION),
+                                          (17, both, "main"), (17, both, None),
+                                          (17, [*both, "user:save"], reliquary.PROFILE_FUNCTION)):
+            report = self.repeat_report(renderer_index=True, asset_members=[script],
+                                        renderer_session=True, live_fonts=[])
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            policy["schema"] = f"a2e.linux.probe.v{version}"
+            policy["live"].update(bridge=bridge, profile_function=function)
+            with self.subTest(version=version, bridge=bridge, function=function), \
+                    patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaises(ValueError):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
+                isolate.assert_not_called()
+
     def test_session_projects_fixed_slots_without_adding_server_arguments(self):
         names = ["assets/a-12345678.js", "assets/b-12345678.css"]
         files = {names[1]: b"CSS", names[0]: b"JS", "index.html": b"HTML"}

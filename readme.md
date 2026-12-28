@@ -37,6 +37,8 @@ The v15 session serves the page and those dependencies from a single
 guest server, then repeats the sequence after restart. The v16 live
 probe connects the guest desktop's WebView to the guest server. It
 includes CSS-linked TrueType fonts and uses the browser's request order.
+With a compatible application build, v17 also loads the first page of
+the setup wizard using the server edition's own empty profile.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -59,7 +61,8 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the signed renderer index](docs/adr/0020-signed-renderer-index.md),
 [its direct dependencies](docs/adr/0022-signed-renderer-assets.md),
 [one persistent renderer session](docs/adr/0023-renderer-session.md)
-and [live WebView requests](docs/adr/0024-live-renderer.md).
+[live WebView requests](docs/adr/0024-live-renderer.md)
+and [the first-run profile](docs/adr/0025-first-run-profile.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -285,11 +288,33 @@ decision and the migrated settings store. The guest server stops at the
 first wait after the final close.
 
 A successful comparison means the guest desktop observed `ready` and
-exited 0. The controller answers only `setup:get` with the guest's fresh
+exited 0. In v16 the controller answers only `setup:get` with the guest's fresh
 default. The first-run wizard still shows a settings error because
 `user:get` is unavailable. Event streaming, other bridge calls and saving
 a workspace remain outside this probe. Use the hosted comparison for the
 complete application workflow.
+
+## Compare the first-run wizard
+
+Use a matching pair of editions whose server exposes the pure function
+`antimatter__preferences__default_profile`. Select a fresh output
+directory. These commands require the same SDK and test environment as
+the live comparison.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --first-run-profile
+python3 -B tests/check_live.py --first-run-profile "$PAIR" > "$PAIR/first-run.json"
+```
+
+Packaging checks the signed function before publishing the v17 bundle.
+With an earlier application, use `--live-renderer` for v16 instead.
+The v17 test requires WebView to read both `setup:get` and `user:get`.
+It compares the delivered JSON bytes with two real Linux bridge replies
+from an initially empty state directory. The A2E controller still seeds
+setup and answers these reads from the guest defaults. Both tests check
+that no user file appears. The first wizard page can now display the
+empty fields. Saving, existing profiles and the surrounding workspace
+are outside this check.
 
 ## Execute a function without the Linux VM
 

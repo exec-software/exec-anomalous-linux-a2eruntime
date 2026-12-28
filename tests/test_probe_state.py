@@ -217,7 +217,7 @@ class StateGrantTests(unittest.TestCase):
             members = list(SESSION)
             if scenario == "live":
                 members.append("assets/font-abcdefgh.ttf")
-            grant.prepare_index(INDEX_SETUP, session=members)
+            grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live")
             members.clear()
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
@@ -1221,6 +1221,37 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restarted.prepare_index(INDEX_SETUP, asset="assets/other-abcdefgh.js")
             restarted.prepare_index(INDEX_SETUP, asset=name)
+
+    def test_fresh_live_session_refuses_a_profile_appearing_under_lock(self):
+        grant = self.index_grant("live")
+        user = self.state / "user.json"
+        for kind in ("file", "link", "directory"):
+            if kind == "file":
+                user.write_text("{}")
+            elif kind == "link":
+                user.symlink_to("missing")
+            else:
+                user.mkdir()
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "unexpected user profile"):
+                grant.index_snapshot("index.html", 2097152)
+            if kind == "directory":
+                user.rmdir()
+            else:
+                user.unlink()
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        for name in (*SESSION, "assets/font-abcdefgh.ttf"):
+            self.http_request(grant)
+            grant.index_snapshot(name, 2097152)
+            self.http_response(grant)
+        user.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "unexpected user profile"):
+            grant.settings_evidence()
+
+    def test_profile_precondition_cannot_be_added_to_a_server_session(self):
+        with StateGrant(self.parent, "session") as grant, self.assertRaises(ValueError):
+            grant.prepare_index(INDEX_SETUP, session=SESSION, fresh_profile=True)
+        self.assertFalse(self.state.exists())
 
     def test_live_snapshots_require_index_then_every_member_once(self):
         font = "assets/font-abcdefgh.ttf"

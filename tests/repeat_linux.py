@@ -76,7 +76,7 @@ def _targets(asset, members, *, live=False):
     return (None, *(_member(name, live=live) for name in members))
 
 
-def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False):
+def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False, first_run_profile=False):
     if not isinstance(setup, bytes) or not 0 < len(setup) <= 32768:
         raise ValueError("Expected the guest's setup bytes")
     targets = _targets(asset, members, live=live)
@@ -85,10 +85,12 @@ def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False):
     directory.mkdir(mode=0o700)
     if asset is not None or members is not None:
         (directory / "assets").mkdir(mode=0o700)
-    seed = root / "state/setup.json"
-    seed.touch(mode=0o600, exist_ok=False)
-    seed.write_bytes(setup)
-    snapshots = {seed: _snapshot(seed)}
+    snapshots = {}
+    if not first_run_profile:
+        seed = root / "state/setup.json"
+        seed.touch(mode=0o600, exist_ok=False)
+        seed.write_bytes(setup)
+        snapshots[seed] = _snapshot(seed)
     total = 0
     for target in targets:
         page = directory / _member(target, live=live)
@@ -103,15 +105,7 @@ def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False):
     return snapshots
 
 
-def _exchange(port, *, index=None, asset=None, live=False):
-    if asset is not None:
-        path, expected, limit = "/" + _member(asset, live=live), index, ASSET_LIMIT + 1024
-    else:
-        path, expected, limit = ("/healthz", BODY, 1024) if index is None else ("/", index, 2816)
-    if type(expected) is not bytes or not 0 < len(expected) <= (ASSET_LIMIT if asset is not None else INDEX_LIMIT):
-        raise ValueError("Invalid expected Linux response size")
-    request = (f"GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n"
-               "Connection: close\r\n\r\n").encode("ascii")
+def _request(port, path, request, limit):
     response = bytearray()
     deadline = time.monotonic() + 15
     with socket.create_connection((HOST, port), timeout=5) as client:
@@ -136,9 +130,49 @@ def _exchange(port, *, index=None, asset=None, live=False):
         if not colon or not name or name != name.strip():
             raise ValueError("Malformed Linux response header")
         fields.setdefault(name.lower(), []).append(value.strip())
-    if (not separator or status != b"HTTP/1.1 200 OK" or body != expected
-            or fields.get(b"content-length") != [str(len(expected)).encode("ascii")]
+    if (not separator or status != b"HTTP/1.1 200 OK"
+            or fields.get(b"content-length") != [str(len(body)).encode("ascii")]
             or b"transfer-encoding" in fields):
+        raise ValueError(f"Unexpected Linux {path} response")
+    return client_port, fields, body, response
+
+
+def _bridge(port, channel):
+    if channel not in ("setup:get", "user:get"):
+        raise ValueError("Expected a first-run read")
+    payload = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode()
+    host = f"{HOST}:{port}"
+    request = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+               f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+               "Connection: close\r\n\r\n").encode("ascii") + payload
+    _, fields, body, _ = _request(port, "/api/bridge", request, 4096 + 1024)
+    if (len(body) > 4096 or fields.get(b"content-type") not in
+            ([b"application/json"], [b"application/json; charset=utf-8"])):
+        raise ValueError(f"Unexpected Linux {channel} metadata")
+    reply = json.loads(body)
+    if (type(reply) is not dict or set(reply) != {"ok", "result"} or reply["ok"] is not True
+            or type(reply["result"]) is not dict):
+        raise ValueError(f"Unexpected Linux {channel} result")
+    return {"status": 200, "value": reply["result"], "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
+
+
+def _require_no_profile(root):
+    # Include symlinks with missing targets. No entry may be published by a read.
+    if os.path.lexists(root / "state/user.json"):
+        raise ValueError("Linux unexpectedly published user.json")
+
+
+def _exchange(port, *, index=None, asset=None, live=False):
+    if asset is not None:
+        path, expected, limit = "/" + _member(asset, live=live), index, ASSET_LIMIT + 1024
+    else:
+        path, expected, limit = ("/healthz", BODY, 1024) if index is None else ("/", index, 2816)
+    if type(expected) is not bytes or not 0 < len(expected) <= (ASSET_LIMIT if asset is not None else INDEX_LIMIT):
+        raise ValueError("Invalid expected Linux response size")
+    request = (f"GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n"
+               "Connection: close\r\n\r\n").encode("ascii")
+    client_port, fields, body, response = _request(port, path, request, limit)
+    if body != expected:
         raise ValueError(f"Unexpected Linux {path} response")
     if asset is not None:
         kind = {".js": b"text/javascript; charset=utf-8", ".css": b"text/css; charset=utf-8",
@@ -154,7 +188,7 @@ def _exchange(port, *, index=None, asset=None, live=False):
             "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _run(linux, port, *, renderer=False, asset=None, members=None, live=False):
+def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -177,6 +211,10 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False):
                     for name in _targets(asset, members, live=live)]
     command = [linux / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", data / "server.nil", "--"]
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
+    if first_run_profile:
+        _require_no_profile(root)
+        if os.path.lexists(root / "state/setup.json"):
+            raise ValueError("Expected an unseeded first-run Linux profile")
     process = subprocess.Popen(command, env=env, stdout=sys.stderr)
     try:
         # Wait for LISTEN without spending an extra request on readiness.
@@ -193,18 +231,27 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False):
             time.sleep(0.1)
         options = {"live": True} if live else {}
         exchanges = [_exchange(port, index=body, asset=name, **options) for name, body in requests]
+        result = {"pid": process.pid, "port": port, "exchanges": exchanges}
+        if first_run_profile:
+            _require_no_profile(root)
+            result["bridge"] = {}
+            for channel in ("setup:get", "user:get"):
+                result["bridge"][channel] = _bridge(port, channel)
+                _require_no_profile(root)
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if not renderer and len({e["response_sha256"] for e in exchanges}) != 1:
             raise ValueError("Linux health response changed between requests")
-        return {"pid": process.pid, "port": port, "exchanges": exchanges}
+        return result
     finally:
         process.kill()
         process.wait(timeout=5)
 
 
-def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False):
+def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False):
     """Repeat on a shared profile, or replay a single live WebView launch in browser order."""
+    if first_run_profile and not live:
+        raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live else ("fresh", "restart")
     if asset is not None or members is not None or live:
         _targets(asset, members, live=live)
@@ -226,13 +273,16 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             path.mkdir(mode=0o700)
         snapshots = {}
         if setup is not None:
-            snapshots = _seed_renderer(root, linux, setup, asset=asset, members=members, live=live)
+            snapshots = _seed_renderer(root, linux, setup, asset=asset, members=members, live=live,
+                                       first_run_profile=first_run_profile)
         env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "ANTIMATTER_KEYRING": "off", **paths}
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
         for phase, port in zip(phases, ports, strict=True):
             mode = "--renderer-worker" if setup is not None else "--worker"
-            if members is not None:
+            if first_run_profile:
+                mode = "--profile-worker"
+            elif members is not None:
                 mode = "--live-worker" if live else "--session-worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
             if members is not None:
@@ -258,7 +308,14 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                     raise ValueError(f"Linux {phase} changed {path.name}")
             generation = _snapshot(settings)
             published = generation[-1]
-            runs.append({"phase": phase, **json.loads(output),
+            result = json.loads(output)
+            if first_run_profile:
+                _require_no_profile(root)
+                seed = root / "state/setup.json"
+                if not stat.S_ISREG(seed.lstat().st_mode) or seed.read_bytes() != setup:
+                    raise ValueError("Linux first-run setup differs from the guest default")
+                result["user_json_absent"] = True
+            runs.append({"phase": phase, **result,
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
             if phase == "fresh":
                 saved = generation
@@ -268,9 +325,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker"):
+    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
-                              live=sys.argv[1] == "--live-worker")))
+                              live=sys.argv[1] != "--session-worker", first_run_profile=sys.argv[1] == "--profile-worker")))
     elif len(sys.argv) == 5 and sys.argv[1] == "--renderer-worker":
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, asset=sys.argv[4])))
     elif len(sys.argv) == 4 and sys.argv[1] in ("--worker", "--renderer-worker"):
