@@ -42,14 +42,14 @@ def capture(role, descriptor, fd=None, mode=""):
     subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
-                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a8",
+                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000ac",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
-             "index": 13, "asset": 14, "session": 15}
-    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session")
-    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32)
+             "index": 13, "asset": 14, "session": 15, "live": 15}
+    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session", "live")
+    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32) | (int(mode == "live") << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
@@ -75,7 +75,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 16)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 17)}.get(policy.get("schema"), 0)
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
@@ -143,6 +143,13 @@ for role in ("server", "desktop"):
                             raise ValueError("wrong renderer session members")
                         with channel(session=members) as session_fd:
                             capture(role, base, session_fd, "session")
+                    if revision >= 16:
+                        live = policy.get("live", {}).get("members")
+                        if (not live or live != sorted(set(live)) or not set(members).issubset(live)
+                                or policy["live"].get("clients") != len(live) + 1):
+                            raise ValueError("wrong live renderer members")
+                        with channel(session=live) as live_fd:
+                            capture(role, base, live_fd, "live")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -153,7 +160,7 @@ fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
-                  "repeat-server", "index-server", "asset-server", "session-server"] {
+                  "repeat-server", "index-server", "asset-server", "session-server", "live-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -168,7 +175,7 @@ fn main() {
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
                                   "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
-                                  "asset-server" | "session-server") {
+                                  "asset-server" | "session-server" | "live-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

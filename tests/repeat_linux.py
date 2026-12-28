@@ -29,18 +29,19 @@ def _snapshot(path):
     return (st.st_dev, st.st_ino, st.st_mode, st.st_mtime_ns, path.read_bytes())
 
 
-def _member(asset):
+def _member(asset, *, live=False):
     if asset is None:
         return "index.html"
     # Leave 60 bytes for GET /, the HTTP version, headers and a five-digit port.
     if (type(asset) is not str or len(asset) > 68 or
-            not re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset)):
+            not re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css|ttf)", asset)
+            or (not live and asset.endswith(".ttf"))):
         raise ValueError("Invalid Linux renderer asset name")
     return asset
 
 
-def read_renderer(directory, asset):
-    name = _member(asset)
+def read_renderer(directory, asset, *, live=False):
+    name = _member(asset, live=live)
     limit = INDEX_LIMIT if asset is None else ASSET_LIMIT
     # Hold each directory while opening its child. Never traverse a symlink
     # or wait on a special file while staging the reference response.
@@ -63,21 +64,22 @@ def read_renderer(directory, asset):
     return data
 
 
-def _targets(asset, members):
+def _targets(asset, members, *, live=False):
     """None requests the index. A session follows it with each signed asset in order."""
-    if members is None:
+    if members is None and not live:
         _member(asset)
         return (asset,)
     if (asset is not None or type(members) is not list or not 1 <= len(members) <= 19
-            or any(type(name) is not str for name in members) or members != sorted(set(members))):
+            or any(type(name) is not str for name in members)
+            or len(set(members)) != len(members) or (not live and members != sorted(members))):
         raise ValueError("Expected ordered distinct Linux renderer assets")
-    return (None, *(_member(name) for name in members))
+    return (None, *(_member(name, live=live) for name in members))
 
 
-def _seed_renderer(root, linux, setup, *, asset=None, members=None):
+def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False):
     if not isinstance(setup, bytes) or not 0 < len(setup) <= 32768:
         raise ValueError("Expected the guest's setup bytes")
-    targets = _targets(asset, members)
+    targets = _targets(asset, members, live=live)
     # Match the guest's Last-Modified metadata without touching the release.
     directory = root / "renderer"
     directory.mkdir(mode=0o700)
@@ -89,8 +91,8 @@ def _seed_renderer(root, linux, setup, *, asset=None, members=None):
     snapshots = {seed: _snapshot(seed)}
     total = 0
     for target in targets:
-        page = directory / _member(target)
-        data = read_renderer(linux / "share/antimatter/renderer", target)
+        page = directory / _member(target, live=live)
+        data = read_renderer(linux / "share/antimatter/renderer", target, live=live)
         total += len(data)
         if total > 4 << 20:
             raise ValueError("Linux renderer session exceeds 4 MiB")
@@ -101,9 +103,9 @@ def _seed_renderer(root, linux, setup, *, asset=None, members=None):
     return snapshots
 
 
-def _exchange(port, *, index=None, asset=None):
+def _exchange(port, *, index=None, asset=None, live=False):
     if asset is not None:
-        path, expected, limit = "/" + _member(asset), index, ASSET_LIMIT + 1024
+        path, expected, limit = "/" + _member(asset, live=live), index, ASSET_LIMIT + 1024
     else:
         path, expected, limit = ("/healthz", BODY, 1024) if index is None else ("/", index, 2816)
     if type(expected) is not bytes or not 0 < len(expected) <= (ASSET_LIMIT if asset is not None else INDEX_LIMIT):
@@ -139,9 +141,10 @@ def _exchange(port, *, index=None, asset=None):
             or b"transfer-encoding" in fields):
         raise ValueError(f"Unexpected Linux {path} response")
     if asset is not None:
-        kind = b"text/javascript" if asset.endswith(".js") else b"text/css"
+        kind = {".js": b"text/javascript; charset=utf-8", ".css": b"text/css; charset=utf-8",
+                ".ttf": b"font/ttf"}[Path(asset).suffix]
         modified = formatdate(INDEX_MTIME_NS // 1_000_000_000, usegmt=True).encode("ascii")
-        if (fields.get(b"content-type") != [kind + b"; charset=utf-8"]
+        if (fields.get(b"content-type") != [kind]
                 or fields.get(b"etag") != [b'"' + sha256(expected).hexdigest().encode("ascii") + b'"']
                 or fields.get(b"last-modified") != [modified]):
             raise ValueError(f"Unexpected Linux {path} metadata")
@@ -151,7 +154,7 @@ def _exchange(port, *, index=None, asset=None):
             "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _run(linux, port, *, renderer=False, asset=None, members=None):
+def _run(linux, port, *, renderer=False, asset=None, members=None, live=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -168,8 +171,10 @@ def _run(linux, port, *, renderer=False, asset=None, members=None):
             port = reservation.getsockname()[1]
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
-    requests = ([(name, read_renderer(directory, name)) for name in _targets(asset, members)]
-                if renderer else [(None, None)] * 2)
+    requests = [(None, None)] * 2
+    if renderer:
+        requests = [(name, read_renderer(directory, name, live=live))
+                    for name in _targets(asset, members, live=live)]
     command = [linux / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", data / "server.nil", "--"]
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
     process = subprocess.Popen(command, env=env, stdout=sys.stderr)
@@ -186,7 +191,8 @@ def _run(linux, port, *, renderer=False, asset=None, members=None):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Linux listener unavailable")
             time.sleep(0.1)
-        exchanges = [_exchange(port, index=body, asset=name) for name, body in requests]
+        options = {"live": True} if live else {}
+        exchanges = [_exchange(port, index=body, asset=name, **options) for name, body in requests]
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if not renderer and len({e["response_sha256"] for e in exchanges}) != 1:
@@ -197,17 +203,18 @@ def _run(linux, port, *, renderer=False, asset=None, members=None):
         process.wait(timeout=5)
 
 
-def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None):
-    """Run the requested traffic twice with one profile, restarting the server between passes."""
-    if asset is not None or members is not None:
-        _targets(asset, members)
+def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False):
+    """Repeat on a shared profile, or replay a single live WebView launch in browser order."""
+    phases = ("fresh",) if live else ("fresh", "restart")
+    if asset is not None or members is not None or live:
+        _targets(asset, members, live=live)
         if setup is None:
             raise ValueError("Renderer assets require a setup fixture")
     linux = linux.resolve(strict=True)
     if ports is None:
-        ports = (0, 0)
-    elif len(ports) != 2 or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
-        raise ValueError("Expected a fresh and a restart port")
+        ports = (0,) * len(phases)
+    elif len(ports) != len(phases) or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
+        raise ValueError("Expected one Linux port per launch")
     with tempfile.TemporaryDirectory(prefix="a2e-repeat-linux-") as folder:
         root = Path(folder).resolve()
         home = root / "home"
@@ -217,14 +224,16 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             paths[f"XDG_{kind.upper()}_HOME"] = home / kind
         for path in paths.values():
             path.mkdir(mode=0o700)
-        snapshots = _seed_renderer(root, linux, setup, asset=asset, members=members) if setup is not None else {}
+        snapshots = {}
+        if setup is not None:
+            snapshots = _seed_renderer(root, linux, setup, asset=asset, members=members, live=live)
         env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "ANTIMATTER_KEYRING": "off", **paths}
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
-        for phase, port in zip(("fresh", "restart"), ports):
+        for phase, port in zip(phases, ports, strict=True):
             mode = "--renderer-worker" if setup is not None else "--worker"
             if members is not None:
-                mode = "--session-worker"
+                mode = "--live-worker" if live else "--session-worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
             if members is not None:
                 command.extend(members)
@@ -259,8 +268,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 5 and sys.argv[1] == "--session-worker":
-        print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:])))
+    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker"):
+        print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
+                              live=sys.argv[1] == "--live-worker")))
     elif len(sys.argv) == 5 and sys.argv[1] == "--renderer-worker":
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, asset=sys.argv[4])))
     elif len(sys.argv) == 4 and sys.argv[1] in ("--worker", "--renderer-worker"):

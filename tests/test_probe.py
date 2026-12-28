@@ -544,13 +544,14 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
-    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False):
-        policy = reliquary.probe_policy("", b"", listener=bytes(160), startup=True,
+    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None):
+        adapter = "" if live_fonts is None else "f" * 64
+        policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
                                         pattern=sha256(b"pattern").hexdigest(), engine=True,
                                         movie=True, health=True, wide=True, repeat=True,
                                         renderer_index=renderer_index, asset_members=asset_members,
-                                        renderer_session=renderer_session)
+                                        renderer_session=renderer_session, live_fonts=live_fonts)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -648,6 +649,27 @@ class ProbeTests(unittest.TestCase):
                         probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
                                     "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
                     isolate.assert_not_called()
+
+    def test_live_requires_signed_desktop_and_complete_projection_before_namespace(self):
+        script, font = "assets/main-12345678.js", "assets/font-12345678.ttf"
+        page = {"index.html": b"HTML", script: b"JS", font: b"TTF"}
+        for change in ({"order": "any"}, {"ready": "done"}, {"bridge": ["desktop:get"]},
+                       {"fixtures": []}, {"members": [script]}, {"members": [script, font]},
+                       {"service_limit": 1025}, {"total_bytes": 4194305}, {"schema": "a2e.linux.probe.v15"},
+                       {"role": "server"}, {"files": {"index.html": b"HTML", script: b"JS"}}):
+            report = self.repeat_report(renderer_index=True, asset_members=[script], renderer_session=True,
+                                        live_fonts=[font])
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            elif not change.keys() & {"role", "files"}:
+                policy["live"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaises(ValueError):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, change.get("role", "desktop"),
+                                "live", ["a2e-nil"], reliquary.snapshot, change.get("files", page))
+                isolate.assert_not_called()
 
     def test_session_projects_fixed_slots_without_adding_server_arguments(self):
         names = ["assets/a-12345678.js", "assets/b-12345678.css"]

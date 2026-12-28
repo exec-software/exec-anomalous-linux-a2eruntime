@@ -213,8 +213,10 @@ class StateGrantTests(unittest.TestCase):
             grant.prepare_index(INDEX_SETUP)
         if scenario == "asset":
             grant.prepare_index(INDEX_SETUP, asset="assets/main-abcdefgh.js")
-        if scenario == "session":
+        if scenario in ("session", "live"):
             members = list(SESSION)
+            if scenario == "live":
+                members.append("assets/font-abcdefgh.ttf")
             grant.prepare_index(INDEX_SETUP, session=members)
             members.clear()
         grant.request(MKDIR, "/state")
@@ -225,7 +227,7 @@ class StateGrantTests(unittest.TestCase):
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
                                                      "relay", "engine", "movie", "health", "repeat",
-                                                     "index", "asset", "session"))
+                                                     "index", "asset", "session", "live"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1219,6 +1221,31 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restarted.prepare_index(INDEX_SETUP, asset="assets/other-abcdefgh.js")
             restarted.prepare_index(INDEX_SETUP, asset=name)
+
+    def test_live_snapshots_require_index_then_every_member_once(self):
+        font = "assets/font-abcdefgh.ttf"
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "live").index_snapshot("index.html", 2097152)
+        grant = self.index_grant("live")
+        for name in (*SESSION, font):
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097152)
+        seen = []
+        for name in ("index.html", font, *reversed(SESSION)):
+            if seen:
+                self.http_request(grant)
+            for wrong in (*seen, "assets/z-abcdefgh.ttf", "../" + name):
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    grant.index_snapshot(wrong, 2097152)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097153)
+            grant.index_snapshot(name, 2097152)
+            seen.append(name)
+            self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
 
     def test_session_pins_member_order_and_checks_setup_only_on_first_request(self):
         grant = self.index_grant("session")

@@ -9,7 +9,8 @@ programs feed two launch paths.
 | Load server and desktop | Read the packaged NIL files | Run a freestanding x86-64 ELF using ANPG startup, edition reads and exit |
 | Prepare programs | Already uncompressed | Expand the LZ4 blocks in the guest arena, check the NIL directory and verify SHA-256 |
 | Check the desktop address | In the Linux application | Execute the signed desktop predicate in ANPG before hosted startup |
-| Run both main functions and display the UI | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
+| Load the renderer in the v16 test | Linux server provides the comparison responses | Both guest entry points run in A2E with a Linux WebView and a setup-only bridge |
+| Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
 the Linux NIL interpreter. The complete application still uses that interpreter
@@ -33,7 +34,9 @@ listener before stopping at the fifth wait. The opt-in v13 probe serves
 the signed renderer index on first launch and restart. The v14 probe
 checks individual JavaScript and CSS dependencies named by that page.
 The v15 session serves the page and those dependencies from a single
-guest server, then repeats the sequence after restart.
+guest server, then repeats the sequence after restart. The v16 live
+probe connects the guest desktop's WebView to the guest server. It
+includes CSS-linked TrueType fonts and uses the browser's request order.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -54,8 +57,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the Particle server's local limit](docs/adr/0017-particle-server-locals.md),
 [two sequential HTTP exchanges](docs/adr/0019-repeat-health.md),
 [the signed renderer index](docs/adr/0020-signed-renderer-index.md),
-[its direct dependencies](docs/adr/0022-signed-renderer-assets.md)
-and [one persistent renderer session](docs/adr/0023-renderer-session.md).
+[its direct dependencies](docs/adr/0022-signed-renderer-assets.md),
+[one persistent renderer session](docs/adr/0023-renderer-session.md)
+and [live WebView requests](docs/adr/0024-live-renderer.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -257,6 +261,35 @@ capture in `requested_uncaptured_members`. The server has already exited
 when the desktop starts. The setup-only controller supplies headers and
 the setup response. This test does not exercise live browser connections
 to the guest server or the full application bridge.
+
+## Compare a live guest desktop and server
+
+Use a fresh output directory and the application SDK that built the Linux
+reference. The v16 comparison needs Python 3.12+, user and network
+namespaces, the WebView provider's Linux dependencies, Xvfb, xauth and
+D-Bus. Set `X11_TEST_BIN` if the X11 tools are outside the system path.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --live-renderer
+python3 -B tests/check_live.py "$PAIR" > "$PAIR/live.json"
+```
+
+The checker stages the guest without the Linux NIL interpreter, hosted
+launcher or loose renderer files. It runs `./a2e probe antimatter-next.re
+desktop live` on a private display. WebView requests the page, scripts,
+styles and font from one guest server. The controller forwards a bounded
+GET per file and sends the guest's complete HTTP reply on the requesting
+socket. A separate Linux server then receives the same GETs in the observed
+order. The check compares all response bytes including headers, the setup
+decision and the migrated settings store. The guest server stops at the
+first wait after the final close.
+
+A successful comparison means the guest desktop observed `ready` and
+exited 0. The controller answers only `setup:get` with the guest's fresh
+default. The first-run wizard still shows a settings error because
+`user:get` is unavailable. Event streaming, other bridge calls and saving
+a workspace remain outside this probe. Use the hosted comparison for the
+complete application workflow.
 
 ## Execute a function without the Linux VM
 

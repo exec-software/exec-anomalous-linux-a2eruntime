@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import re
+import select
 import socket
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -143,13 +144,16 @@ class Renderer:
             self.address = "http://" + self._host + "/"
             listener.listen(_CLIENTS)
             listener.settimeout(0.05)
-            self._pool = ThreadPoolExecutor(max_workers=_CLIENTS, thread_name_prefix="renderer")
-            self._thread = Thread(target=self._accept, name="renderer-listener")
-            self._thread.start()
+            self._start()
         except BaseException:
             listener.close()
             raise
         return self
+
+    def _start(self):
+        self._pool = ThreadPoolExecutor(max_workers=_CLIENTS, thread_name_prefix="renderer")
+        self._thread = Thread(target=self._accept, name="renderer-listener")
+        self._thread.start()
 
     def __exit__(self, *exc):
         self._stop.set()
@@ -169,6 +173,9 @@ class Renderer:
                 try:
                     client, _ = self._listener.accept()
                     break
+                except BlockingIOError:
+                    # A guest listener must remain nonblocking.
+                    select.select([self._listener], [], [], 0.05)
                 except TimeoutError:
                     pass
             else:
@@ -183,14 +190,21 @@ class Renderer:
             self._pool.submit(self._serve, client)
         self._listener.close()
 
+    def _static(self, client, name):
+        return self._files[name]
+
     def _serve(self, client):
+        status = None
         try:
             try:
                 name = _read(client, self._host, self._setup)
                 if name is None:
                     mime, data = "application/json", self._setup
                 else:
-                    mime, data, digest = self._files[name]
+                    resource = self._static(client, name)
+                    if resource is None:  # The live guest owned this response.
+                        return
+                    mime, data, digest = resource
                 with self._lock:
                     if len(data) > self._budget:
                         raise ValueError("renderer transfer limit")
@@ -212,7 +226,11 @@ class Renderer:
                     else:
                         self._served[name] = digest
         except OSError:
-            pass  # a disconnected or timed-out client has no delivery receipt
+            # Count abandoned connections without double-counting a 403
+            # whose peer closed before reading the refusal.
+            if status != "403 Forbidden":
+                with self._lock:
+                    self._rejected += 1
         finally:
             with self._lock:
                 self._clients.remove(client)

@@ -1,0 +1,193 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Hand real WebView connections to a bounded guest server on the same listener."""
+
+from concurrent.futures import ThreadPoolExecutor
+from queue import Empty, Queue
+import select
+import socket
+from threading import Event
+from time import monotonic
+
+if __package__:
+    from .probe_listener import HealthListener, _handles
+    from .probe_renderer import Renderer
+else:
+    from probe_listener import HealthListener, _handles
+    from probe_renderer import Renderer
+
+
+class LiveListener(HealthListener):
+    """Serialize admitted browser GETs. The guest writes to the original peer."""
+
+    live = True
+
+    def __init__(self, reservation, browser, members):
+        self.browser = browser
+        self.names = ("index.html", *members)
+        self.slot = 0
+        self.ready = Event()
+        self._done = None
+        super().__init__(reservation, index=browser.body("index.html"),
+                         session={name: browser.body(name) for name in members})
+
+    @property
+    def port(self):
+        return self._endpoint[1]
+
+    def _connect(self):
+        # The SDK sees one ready peer per turn. Other parsed connections
+        # remain in the bounded browser queue until the guest closes this one.
+        self.ready.set()
+        deadline = monotonic() + 12
+        while not self.browser.cancelled.is_set() and monotonic() < deadline:
+            try:
+                name, self._peer, self._done = self.browser.pending.get(timeout=0.05)
+                break
+            except Empty:
+                continue
+        else:
+            raise ValueError("live browser did not supply the next signed request")
+        self.slot = self.names.index(name)
+        self._select(name if self.slot else None, self.browser.body(name))
+        self._received = self.response = None
+        return 1
+
+    def _accept(self):
+        if self._peer.getsockname() != self._endpoint or self._peer.getpeername()[0] != "127.0.0.1":
+            raise ValueError("wrong live browser peer")
+        self._token = next(_handles)
+        return self._token
+
+    def _address(self):
+        return "%s:%s" % self._peer.getpeername()
+
+    def _empty_queue(self):
+        return 0  # Only the currently dispatched peer is visible to the guest.
+
+    def _send_request(self):
+        return 1  # The browser worker has already read and checked the request.
+
+    def _receive(self):
+        # Keep the browser-selected path and listener port. The application
+        # gets a canonical GET without cookies, credentials or extra headers.
+        self._received = self._request.decode("ascii")
+        return len(self._request)
+
+    def _send_response(self, payload):
+        limit = (2 << 20) + 1024 if self.asset else 2816
+        if not 0 < len(payload) <= limit:
+            raise ValueError("invalid live response length")
+        self._validate_response(payload, self.index)
+        # Validate before releasing bytes to WebView. Never replace a guest
+        # response with bytes from the package or a generated HTTP header.
+        left = memoryview(payload)
+        deadline = monotonic() + 3
+        while left:
+            if monotonic() >= deadline or self.browser.cancelled.is_set():
+                raise ValueError("live browser response timed out")
+            try:
+                n = self._peer.send(left[:65536])
+            except BlockingIOError:
+                select.select([], [self._peer], [], 0.05)
+                continue
+            if not n:
+                raise ValueError("live browser closed during response")
+            left = left[n:]
+        return len(payload)
+
+    def _close_peer(self):
+        self._peer.shutdown(socket.SHUT_WR)
+        self._peer.close()
+        self.browser.delivered(self.names[self.slot], self.response)
+        self._remaining -= 1
+        self.complete = self._remaining == 0
+        self._done.set()
+        return 1
+
+
+class LiveRenderer(Renderer):
+    """Share one private listener between WebView, the setup bridge and A2E."""
+
+    def __init__(self, files, setup, members, launch):
+        super().__init__(files, setup)
+        self._members = tuple(members)
+        self._launch = launch
+        self.pending = Queue(maxsize=len(members) + 1)
+        self.cancelled = Event()
+        self._unused = {"index.html", *members}
+        self._order = []
+        self.server = None
+
+    def body(self, name):
+        return self._files[name][1]
+
+    def __enter__(self):
+        if hasattr(self, "_listener"):
+            raise ValueError("live renderer already used")
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="guest-server")
+        try:
+            self._listener.bind(("127.0.0.1", 0))
+            self._host = "127.0.0.1:" + str(self._listener.getsockname()[1])
+            self.address = "http://" + self._host + "/"
+            listener = LiveListener(self._listener, self, self._members)
+            self._task = self._worker.submit(self._launch, listener)
+            self._task.add_done_callback(lambda _: listener.ready.set())
+            if not listener.ready.wait(12):
+                raise ValueError("guest listener startup timed out")
+            if self._task.done():
+                self._task.result()
+                raise ValueError("guest listener stopped before navigation")
+            self._start()
+        except BaseException:
+            self.cancelled.set()
+            self._worker.shutdown(wait=True)
+            self._listener.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        # The desktop has closed. A missing request must not strand either
+        # the guest task or a browser worker waiting for its connection.
+        # Keep the original desktop error if cancelling a waiting server
+        # creates a second error. A server that failed first gets priority.
+        stopped = self._task.done()
+        self.cancelled.set()
+        try:
+            self._worker.shutdown(wait=True)
+            if stopped or exc[0] is None:
+                self.server = self._task.result()
+        finally:
+            super().__exit__(*exc)
+
+    def _static(self, client, name):
+        with self._lock:
+            if (name not in self._unused or (name != "index.html" and "index.html" in self._unused)
+                    or self.cancelled.is_set()):
+                raise ValueError("live request outside renderer session")
+            self._unused.remove(name)
+            done = Event()
+            self.pending.put_nowait((name, client, done))
+        while not done.wait(0.05):
+            if self.cancelled.is_set() or self._task.done():
+                break
+        return None
+
+    def delivered(self, name, response):
+        with self._lock:
+            if (name in self._served or name in self._unused or
+                    response["body_sha256"] != self._files[name][2] or response["body_bytes"] > self._budget):
+                raise ValueError("unexpected live browser delivery")
+            self._order.append(name)
+            self._served[name] = response["body_sha256"]
+            self._bytes += response["body_bytes"]
+            self._budget -= response["body_bytes"]
+
+    def receipt(self):
+        record = super().receipt()
+        if (not self.server or self._unused or set(record["files"]) != set(self._files)
+                or not self._order or self._order[0] != "index.html" or not record["setup_requests"]
+                or record["requests"] != len(self._order) + record["setup_requests"] + record["rejected"]):
+            raise ValueError("incomplete live renderer delivery")
+        return dict(record, order=self._order)

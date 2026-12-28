@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Compare one live guest WebView's static HTTP traffic with a fresh Linux server."""
+
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+
+from check_repeat import check_launch, check_snapshot, compare_sockets, reliquary, require, setup_bytes
+from repeat_linux import check_linux, read_renderer
+
+
+GUEST_FILES = (
+    "a2e", "antimatter-next.re", "bin/a2e-nil", "lib/libnilwebview.so",
+    "libexec/reliquary.pub", "libexec/probe-pattern", "libexec/probe-webview",
+    "libexec/a2e_probe.py", "libexec/probe_listener.py", "libexec/probe_live.py",
+    "libexec/probe_renderer.py", "libexec/probe_state.py",
+)
+
+
+def stage_guest(source, target):
+    """Relocate the guest without the hosted launcher, Linux NIL VM or unpacked renderer."""
+    target.mkdir(mode=0o700)
+    for name in GUEST_FILES:
+        file = source / name
+        require(file.is_file() and not file.is_symlink(), f"missing regular guest file {name}")
+        dest = target / name
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copy2(file, dest)
+
+
+def run_webview(bundle, image):
+    """Run only the packaged launch path, isolated from the user's display and session bus."""
+    tools = os.environ.get("X11_TEST_BIN")
+    xvfb = shutil.which("xvfb-run", path=f"{tools}:{os.defpath}" if tools else None)
+    dbus = shutil.which("dbus-run-session", path=os.defpath)
+    require(xvfb and dbus, "live comparison requires xvfb-run and dbus-run-session")
+    xvfb = Path(xvfb).absolute()
+    with tempfile.TemporaryDirectory(prefix="a2e-live-", dir="/tmp") as folder:
+        root = Path(folder)
+        cookie = root / "Xauthority"
+        cookie.touch(mode=0o600)
+        env = dict(HOME=folder, TMPDIR=folder, XDG_RUNTIME_DIR=folder, LANG="C.UTF-8",
+                   PATH=f"{xvfb.parent}:{os.defpath}", GTK_A11Y="none")
+        # Capture inside the wrapper so D-Bus diagnostics cannot change the receipt.
+        command = [dbus, "--", xvfb, "-a", "-f", cookie, "/bin/sh", "-c",
+                   'exec "$@" >receipt.json 2>probe.stderr', "probe",
+                   bundle / "a2e", "probe", image, "desktop", "live"]
+        before = time.monotonic_ns() // 1_000_000
+        process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            diagnostics, _ = process.communicate(timeout=120)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=5)
+            raise
+        after = time.monotonic_ns() // 1_000_000
+        errors = root / "probe.stderr"
+        require(errors.is_file(), diagnostics.decode(errors="replace") or "WebView launch failed")
+        require(process.returncode == 0 and not errors.stat().st_size,
+                errors.read_text(errors="replace") or f"desktop live exited with {process.returncode}")
+        guest = json.loads((root / "receipt.json").read_bytes())
+        for run in (guest, guest["live_server"]):
+            require(all(before <= t <= after for t in run["anpg"]["monotonic_ms"]),
+                    "clock sample outside the live launch")
+        return guest
+
+
+def check_window(guest, address, smoke):
+    """Consume every WebView event, binding navigation and readiness to this window."""
+    samples = guest["anpg"]["monotonic_ms"]
+    require(guest["anpg"]["grants"] == ["edition_read", "clock_read"] and 3 <= len(samples) <= 16
+            and all(type(t) is int and t >= 0 for t in samples) and samples == sorted(samples)
+            and all(b - a >= smoke["sleep_ms"] for a, b in zip(samples[2:], samples[3:]))
+            and len(guest["services"]) <= 256, "invalid desktop clock or service accounting")
+    rows = iter(guest["services"])
+    handles, operations = set(), set()
+    sequence = 0
+
+    def call(name, expected=None, **fields):
+        row = next(rows, None)
+        require(row is not None, f"missing WebView {name}")
+        value = row["value"]
+        operation = "TIME_SLEEP" if name == "TIME_SLEEP" else "webview.v1." + name
+        wanted = dict(operation=operation, value=value, error="", **fields)
+        require(reliquary.canonical(row) == reliquary.canonical(wanted)
+                and type(value) is (str if name == "event_text" else int)
+                and (expected is None or value == expected), f"incorrect WebView {name}")
+        return value
+
+    def event(kind, operation):
+        nonlocal sequence
+        handle = call("poll")
+        require(handle > 0 and handle not in handles, "invalid WebView event handle")
+        handles.add(handle)
+        call("event_number", window, field="window")
+        call("event_number", kind, field="kind")
+        current = call("event_number", field="sequence")
+        require(current > sequence, "out-of-order WebView event")
+        sequence = current
+        call("event_number", operation, field="operation")
+        call("event_number", int(kind != 1), field="value_kind")
+        for field in ("source_kind", "frame_kind", "failure_kind"):
+            call("event_number", 0, field=field)
+        payload = call("event_text", field="payload_json")
+        for field in ("source_url", "source_origin", "detail"):
+            call("event_text", "", field=field)
+        call("release_event", 1)
+        return payload
+
+    def completion(name, kind, **fields):
+        operation = call(name, **fields)
+        require(operation > 0 and operation not in operations, "invalid WebView operation")
+        operations.add(operation)
+        return json.loads(event(kind, operation))
+
+    require(0 <= call("configure") <= 7, "WebView configuration failed")
+    window = call("window")
+    handles.add(window)
+    require(window > 0 and event(1, 0) == "", "invalid window creation")
+    call("set_minimum_window_size", 1)
+    require(completion("navigate", 3, address=address) == address, "wrong WebView destination")
+    call("show", 1)
+    # One clock for creation, one for navigation and one for each page check.
+    for i in range(2, len(samples)):
+        result = completion("evaluate_function", 5, script_sha256=smoke["script_sha256"])
+        if i == len(samples) - 1:
+            require(result == "ready", "WebView did not read setup")
+        else:
+            require(result in ("Renderer not mounted", "Setup request pending"), "unexpected readiness retry")
+            call("TIME_SLEEP", 0, ms=smoke["sleep_ms"])
+    call("close", 1)
+    require(next(rows, None) is None, "unexpected services after WebView close")
+
+
+def check_desktop(guest, receipt, report, files, setup, port):
+    policy = report["linux_probe"]
+    require(guest["event"] == "linux.probe" and guest["scenario"] == "live" and guest["role"] == "desktop"
+            and guest["network"] == "private-loopback" and guest["execution"] == "anpg-native-nil"
+            and guest["sha256"] == report["roles"]["desktop"]["sha256"]
+            and guest["reliquary_sha256"] == receipt["sha256"] and "paired_server" not in guest
+            and guest["status"] == "returned" and type(guest["value"]) is int and guest["value"] == 0
+            and guest["stdout"] == "Antimatter WebView loaded the renderer and read application setup.\n"
+            and all(type(guest[k]) is int and guest[k] > 0 for k in ("steps", "calls", "globals", "patterns")),
+            "wrong live desktop identity or exit")
+    decision = guest["setup"]
+    require(decision["event"] == "nil.executed" and decision["execution"] == "anpg-native-nil"
+            and decision["role"] == "server" and decision["sha256"] == report["roles"]["server"]["sha256"]
+            and decision["function"] == policy["smoke"]["setup_function"] == policy["live"]["setup"]["function"]
+            and all(type(decision[k]) is int and decision[k] > 0 for k in ("steps", "reads", "calls"))
+            and (decision["value"] + "\n").encode() == setup, "wrong live setup result")
+    value = json.loads(setup)
+    require(value["showOnStartup"] is True, "expected fresh setup")
+    reply = json.dumps({"ok": True, "result": value}, separators=(",", ":"), allow_nan=False).encode()
+    renderer = guest["renderer"]
+    order = renderer["order"]
+    require(type(order) is list and order[:1] == ["index.html"] and sorted(order[1:]) == policy["live"]["members"]
+            and len(order) == policy["live"]["clients"] and set(order) == set(files)
+            and renderer["files"] == {name: sha256(body).hexdigest() for name, body in files.items()},
+            "wrong live renderer order or body digests")
+    require(all(type(renderer[k]) is int for k in ("bytes", "requests", "setup_requests", "rejected"))
+            and renderer["setup_requests"] > 0 and renderer["rejected"] >= 0
+            and renderer["requests"] == len(order) + renderer["setup_requests"] + renderer["rejected"] <= 512
+            and renderer["bytes"] == sum(map(len, files.values())) + len(reply) * renderer["setup_requests"],
+            "wrong live renderer transfer counts")
+    address = f"http://127.0.0.1:{port}/"
+    require(type(port) is int and 1 <= port <= 65535 and renderer["address"] == address,
+            "WebView and guest server used different listeners")
+    check_window(guest, address, policy["smoke"])
+    # The server reaches its first wait before the window starts. At least
+    # one subsequent server sample must cover a request from this window.
+    server_times = guest["live_server"]["anpg"]["monotonic_ms"]
+    require(server_times[0] <= guest["anpg"]["monotonic_ms"][0] <= server_times[-1],
+            "server and WebView clocks do not overlap")
+    return {name: files[name] for name in order[1:]}
+
+
+def check(pair):
+    linux, bundle = pair / "linux", pair / "anomalous"
+    image = bundle / "antimatter-next.re"
+    receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
+                                              reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
+    policy = report.get("linux_probe", {})
+    require(policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
+    for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
+        require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
+    for role in ("server", "desktop"):
+        edition = linux / f"share/antimatter/{role}.nil"
+        require(sha256(edition.read_bytes()).hexdigest() == report["roles"][role]["sha256"],
+                f"mismatched Linux {role}")
+    files = {}
+    for name in ("index.html", *policy["live"]["members"]):
+        body = bytes(spans[reliquary.DATA + "renderer/" + name])
+        target = None if name == "index.html" else name
+        require(body == read_renderer(linux / "share/antimatter/renderer", target, live=True),
+                f"Linux renderer differs from signed {name}")
+        files[name] = body
+    with tempfile.TemporaryDirectory(prefix="a2e-live-guest-") as folder:
+        minimal = Path(folder) / "guest"
+        stage_guest(bundle, minimal)
+        setup = setup_bytes(minimal, minimal / image.name, report, folder)
+        guest = run_webview(minimal, minimal / image.name)
+    server = guest["live_server"]
+    require(server["event"] == "linux.probe" and "first_launch" not in server, "expected one live guest launch")
+    rows = check_launch(server, "live", receipt, report)
+    port = rows[0]["port"]
+    assets = check_desktop(guest, receipt, report, files, setup, port)
+    index = files["index.html"]
+    check_snapshot(server, policy["live"], index, setup, assets=assets)
+    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True)
+    require(control["phase"] == "fresh" and server["settings"]["published_sha256"] == control["settings_sha256"]
+            and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
+    compare_sockets(rows, control, index=index, assets=assets)
+    return {"matches_linux": True, "scope": "live renderer static HTTP responses",
+            "guest_bundle_files": list(GUEST_FILES), "reliquary": receipt, "guest": guest, "linux": control}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
+    print(json.dumps(check(parser.parse_args().pair.resolve(strict=True)), indent=2))

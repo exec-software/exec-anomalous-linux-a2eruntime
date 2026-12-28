@@ -7,8 +7,9 @@
 #define A2E_NIL_PROBE_H
 #include <stdint.h>
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
-/* Private host flag next to the mode, outside both signed launch records. */
+/* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
+#define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
 #define PROBE_PAGE ((ProbePage *)(uintptr_t)0x802000)
 enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_CONFIGURE, PROBE_WINDOW, PROBE_SHOW, PROBE_CLOSE,
@@ -34,6 +35,14 @@ static inline uint32_t probe_clock_limit(uint32_t mode) {
     if (mode == PROBE_REPEAT || mode == PROBE_INDEX || mode == PROBE_ASSET) return REPEAT_SAMPLES;
     return mode == PROBE_HEALTH ? HEALTH_SAMPLES : mode == PROBE_MOVIE ? MOVIE_SAMPLES : CLOCK_SAMPLES;
 }
+/* Retain the validated table in the private page after the 256-byte ANPG
+ * descriptor. Subsequent controller replies cannot retarget a slot. */
+typedef struct {
+    uint8_t names[SESSION_CLIENTS][ASSET_NAME + 1];
+    uint8_t clients;
+} ProbeBindings;
+#define PROBE_BINDINGS ((ProbeBindings *)(uintptr_t)0x801100)
+_Static_assert(sizeof(ProbeBindings) <= 4096 - 256, "probe names exceed private page");
 typedef struct {
     uint32_t state, sequence, operation, length;
     int64_t first, second;
@@ -50,16 +59,18 @@ typedef struct {
         uint8_t bulk[2816];
         /* Session clock overflow goes in the retired transfer mapping. */
         struct {
-            uint8_t names[SESSION_CLIENTS][ASSET_NAME + 1];
-            uint8_t clients;
+            ProbeBindings bindings;
             uint32_t cells_used, text_bytes;
+            uint8_t slot; /* Live mode only, sampled on net.received. */
         } session;
     };
 } ProbePage;
 _Static_assert(__builtin_offsetof(ProbePage,more_clocks) == 1208 && sizeof(ProbePage) <= 4096,
                "probe wire geometry");
-_Static_assert(__builtin_offsetof(ProbePage,session.clients) == 2588 &&
-               __builtin_offsetof(ProbePage,session.cells_used) == 2592, "session wire geometry");
+_Static_assert(__builtin_offsetof(ProbePage,session.bindings.clients) == 2588 &&
+               __builtin_offsetof(ProbePage,session.cells_used) == 2592 &&
+               __builtin_offsetof(ProbePage,session.slot) == 2600 && SESSION_CLIENTS <= 32,
+               "session wire geometry");
 _Static_assert((SESSION_SAMPLES - CLOCK_SAMPLES) * sizeof(int64_t) <= ASSET_MAPPING,
                "session clock storage");
 int64_t monotonic_read(uint64_t sequence);

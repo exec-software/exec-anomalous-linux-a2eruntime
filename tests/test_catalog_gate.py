@@ -39,6 +39,7 @@ SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
+FONT_NAME = b"assets/z-12345678.ttf"
 ASSET = bytes(range(256)) * 8192
 
 
@@ -129,6 +130,17 @@ def asset_reply():
                     data=ASSET + sha256(ASSET).hexdigest().encode())
 
 
+def choose_slots(*slots):
+    """Only the selector accompanying net.received may affect this turn."""
+    choices = iter(slots)
+
+    def select(page):
+        code = probe.WIRE.unpack_from(page, 4)[1]
+        page[2600] = next(choices) if probe.OPERATIONS[code] == "net.received" else 255
+
+    return select
+
+
 def entropy(size):
     return [op("PUSH_CONST", str(size)), service("random.hex", 1, TEXT_RESULT)]
 
@@ -164,7 +176,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
-              "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+              "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
     if types is not None:
@@ -199,11 +211,12 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        asset = mode in ("asset", "session") and asset_name is not None
+        session = mode in ("session", "live")
+        asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
         with probe.memory_file("catalog-test", asset=asset) as fd, mmap.mmap(fd, length) as page:
-            if asset and mode == "session":
+            if asset and session:
                 for i, name in enumerate(session_names[:20]):
                     start = 1208 + i * 69
                     page[start:start+len(name)] = name
@@ -216,7 +229,7 @@ class CatalogGateTests(unittest.TestCase):
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health", "repeat", "index", "asset", "session"):
+            if session or mode in ("health", "wide-health", "repeat", "index", "asset"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -235,7 +248,7 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        start = bulk if mode in ("index", "asset", "session") and exchange.target == "net.send_some" else 32
+                        start = bulk if (asset or mode == "index") and exchange.target == "net.send_some" else 32
                         self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
@@ -254,7 +267,7 @@ class CatalogGateTests(unittest.TestCase):
                 if clocks is not None:
                     self.assertEqual(struct.unpack_from("<II", page, 1056), (clocks, 0))
                     samples = struct.unpack_from("<16q", page, 1064)
-                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 4096 if mode == "session" else 1208)
+                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 4096 if session else 1208)
                     self.assertGreater(samples[0], 0)
                     self.assertEqual(samples, tuple(sorted(samples)))
                 if denied:
@@ -408,23 +421,83 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="session",
                                      session_names=names), 1)
 
+    def test_live_pins_one_slot_per_request_in_browser_order(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, replies = health_program(turns)
+        # The selected font is required even if the request for the first
+        # asset would have succeeded in the ordered session.
+        for wrong in (index_read(), index_read(name="asset"), second[17][0]):
+            self.invoke([*body, *wrong], *replies, mode="live", session_names=names,
+                        corrupt=choose_slots(0, 2), failure=15)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="session", session_names=names,
+                    corrupt=choose_slots(0, 2), failure=15)
+        font = (index_read(name="font"), replace(index_reply(), payload=FONT_NAME))
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        turns += [font] + second[17:] + third[3:17] + [asset] + third[17:]
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 2, 1)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="live", session_names=names,
+                    corrupt=choose_slots(0, 2, 1), failure=15)
+        names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(18)), FONT_NAME)
+        body, replies = health_program(first[:17] + [(index_read(), index_reply())] + first[17:] +
+                                       second[3:17] + [font] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 19)), 1)
+
+    def test_live_cannot_retarget_a_bound_name_through_the_shared_page(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+
+        def retarget():
+            select = choose_slots(0, 1)
+
+            def change(page):
+                select(page)
+                page[1208 + 69:1208 + 138] = FONT_NAME.ljust(69, b"\0")
+
+            return change
+
+        body, replies = health_program(turns)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="live", corrupt=retarget(), failure=15)
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        body, replies = health_program(turns + [asset] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live", corrupt=retarget()), 1)
+
+    def test_live_rejects_out_of_order_index_reuse_and_invalid_slots_on_receipt(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        index = first[:17] + [(index_read(), index_reply())] + first[17:]
+        font = second[3:17] + [(index_read(name="font"), replace(index_reply(), payload=FONT_NAME))] + second[17:]
+        for events, slots in ((first[:16], (1,)), (index + second[3:16], (0, 0)),
+                              (index + second[3:16], (0, 3)), (index + second[3:16], (0, 255)),
+                              (index + font + third[3:16], (0, 2, 2))):
+            with self.subTest(slots=slots):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="live", session_names=names,
+                            corrupt=choose_slots(*slots), failure=15)
+
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
-        self.invoke(body, mode="session", role="desktop", denied="startup requires server role")
-        self.invoke(body, mode="session", asset_name=None, denied="bad Linux probe channel")
-        for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
-            self.invoke(body, mode="session", session_names=names, denied="bad renderer session")
-        for tail in ((ASSET_NAME, ASSET_NAME), (ASSET_NAME, b"assets/a-12345678.js"),
-                     (b"assets/../a.js",), (b"assets/" + b"x" * 62,), (b"index.html",)):
-            self.invoke(body, mode="session", session_names=(b"index.html", *tail), denied="bad asset transfer")
-        names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(19)))
-        self.assertEqual(self.invoke(body, mode="session", session_names=names), 1)
+        for mode in ("session", "live"):
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
+            for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
+                self.invoke(body, mode=mode, session_names=names, denied="bad renderer session")
+            for tail in ((ASSET_NAME, ASSET_NAME), (ASSET_NAME, b"assets/a-12345678.js"),
+                         (b"assets/../a.js",), (b"assets/" + b"x" * 62,), (b"index.html",)):
+                self.invoke(body, mode=mode, session_names=(b"index.html", *tail), denied="bad asset transfer")
+            names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(19)))
+            self.assertEqual(self.invoke(body, mode=mode, session_names=names), 1)
 
     def test_session_service_count_includes_non_network_operations(self):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
-        self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode="session"), 1)
-        self.invoke(call * 1025, *replies, mode="session", failure=15)
+        for mode in ("session", "live"):
+            self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
+            self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
     def test_asset_requires_a_bound_name_and_an_exact_transfer_channel(self):
         self.invoke(index_read(name="asset"), mode="asset", role="desktop", denied="startup requires server role")
@@ -533,7 +606,8 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("session", 1920, 288), ("asset", 192, 288), ("index", 192, 288), ("repeat", 192, 288),
+        for mode, count, limit in (("live", 1920, 288), ("session", 1920, 288), ("asset", 192, 288),
+                                   ("index", 192, 288), ("repeat", 192, 288),
                                    ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
@@ -763,7 +837,7 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
-                            ("session", 51200)):
+                            ("session", 51200), ("live", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -779,7 +853,7 @@ class CatalogGateTests(unittest.TestCase):
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
-                            ("session", 3276800)):
+                            ("session", 3276800), ("live", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -788,7 +862,7 @@ class CatalogGateTests(unittest.TestCase):
         def array(size):
             return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
-        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240), ("session", 32768)):
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240), ("session", 32768), ("live", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
