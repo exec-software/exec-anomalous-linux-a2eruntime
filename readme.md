@@ -30,7 +30,8 @@ and restart. The guest server parses `GET /healthz`, generates the full
 HTTP response and closes the client. It stops at its third wait.
 The opt-in v12 repeat probe also serves a second client on that same
 listener before stopping at the fifth wait. The opt-in v13 probe serves
-the signed renderer index on first launch and restart.
+the signed renderer index on first launch and restart. The v14 probe
+checks individual JavaScript and CSS dependencies named by that page.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -49,8 +50,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the first idle wait](docs/adr/0014-movie-idle-turn.md),
 [the signed health exchange](docs/adr/0016-signed-health-exchange.md),
 [the Particle server's local limit](docs/adr/0017-particle-server-locals.md),
-[two sequential HTTP exchanges](docs/adr/0019-repeat-health.md)
-and [the signed renderer index](docs/adr/0020-signed-renderer-index.md).
+[two sequential HTTP exchanges](docs/adr/0019-repeat-health.md),
+[the signed renderer index](docs/adr/0020-signed-renderer-index.md)
+and [its direct dependencies](docs/adr/0022-signed-renderer-assets.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -181,8 +183,40 @@ Look for `matches_linux` in both reports. In the bundle, the standalone
 receipt blocked at the third `net.wait`. The checker requires that exact
 stop on each launch. Only the signed index is available to this read.
 A page over 2,048 bytes or a complete reply over 2,816 bytes fails the
-check. Loading dependent assets and creating the first setup file remain
-separate work.
+check. Use the following comparison to exercise direct dependencies.
+Both tests start with an existing setup file.
+
+## Compare renderer dependencies
+
+Use the SDK that built the reference ELF. The opt-in v14 package
+includes the v13 index and v12 health probes. It also binds an explicit
+list of the JavaScript modules and stylesheets named in the signed HTML.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-assets
+python3 -B tests/check_repeat.py --renderer-assets "$PAIR" > "$PAIR/assets.json"
+python3 -B tests/check_repeat.py --renderer-index "$PAIR" > "$PAIR/index.json"
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+Look for `matches_linux` in each report. The asset checker compares one
+complete response per file on first launch and again after restart. It
+uses up to four independent pairs at once. Check a single dependency
+with the relative name from the `assets` object in the report.
+
+```sh
+MEMBER=$(python3 -c 'import json,sys; print(next(iter(json.load(open(sys.argv[1]))["assets"])))' "$PAIR/assets.json")
+python3 -B tests/check_repeat.py --asset "$MEMBER" "$PAIR"
+```
+
+To inspect only the guest, run `./a2e probe antimatter-next.re server
+asset-reopen "$MEMBER"` from the bundle. A complete receipt stops at
+the third wait with exit 1. The comparison returns zero on success.
+Each process receives one fixed request, a private setup file and a
+single signed member. This test does not load a browser session or
+follow dependencies imported by a module.
 
 ## Execute a function without the Linux VM
 

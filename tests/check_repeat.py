@@ -4,6 +4,7 @@
 """Compare guest health or renderer HTTP replies with Linux before and after restart."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from repeat_linux import check_linux
+from repeat_linux import check_linux, read_renderer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a2e import reliquary
@@ -31,11 +32,11 @@ def network(run, clients=2):
     return rows
 
 
-def compare_sockets(rows, reference, *, index=None):
+def compare_sockets(rows, reference, *, index=None, asset=None):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     port = reference["port"]
     clients = 1 if index is not None else 2
-    path = "/" if index is not None else "/healthz"
+    path = "/" + (asset or "") if index is not None else "/healthz"
     require(len(rows) == 3 + clients * 17 and len(reference["exchanges"]) == clients, "wrong exchange count")
     request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     expected = []
@@ -60,7 +61,8 @@ def compare_sockets(rows, reference, *, index=None):
                 "Linux request or connection close mismatch")
         if index is not None:
             require(linux["body_bytes"] == len(index) and linux["body_sha256"] == sha256(index).hexdigest()
-                    and len(index) < linux["response_bytes"] <= 2816, "wrong Linux renderer response")
+                    and len(index) < linux["response_bytes"] <= ((2 << 20) + 1024 if asset else 2816),
+                    "wrong Linux renderer response")
         step("wait", 1, timeout_ms=100)
         step("next_ready", listener * 8 + 1)
         step("accept", peer, listener)
@@ -99,7 +101,7 @@ def check_settings(run, scenario, settings):
     write, read = "file.write_bytes_durable", "file.read_regular_bytes"
     events = [row for row in run["services"] if row["operation"] == write
               or (row["operation"] == read and row["path"] == path)]
-    if scenario in ("repeat", "index"):
+    if scenario in ("repeat", "index", "asset"):
         verify = dict(initial, operation=read, limit=settings["read_limit"])
         expected = [dict(initial, operation=write, replace=False, value=1), verify, verify,
                     dict(migrated, operation=write, replace=True, value=1)]
@@ -111,7 +113,7 @@ def check_settings(run, scenario, settings):
 def check_launch(run, scenario, receipt, report):
     policy = report["linux_probe"]
     family = scenario.removesuffix("-reopen")
-    require(family in ("repeat", "index") and scenario in policy[family]["fixtures"], "wrong HTTP scenario")
+    require(family in ("repeat", "index", "asset") and scenario in policy[family]["fixtures"], "wrong HTTP scenario")
     require(run["status"] == "blocked" and run["scenario"] == scenario and run["role"] == "server"
             and run["execution"] == "anpg-native-nil" and run["network"] == "private-loopback"
             and run["sha256"] == report["roles"]["server"]["sha256"]
@@ -130,12 +132,16 @@ def check_launch(run, scenario, receipt, report):
     return network(run, policy[family]["clients"])
 
 
-def check_snapshot(run, policy, index, setup):
+def check_snapshot(run, policy, index, setup, *, asset=None):
     """Prove that this response used the signed member and the seeded setup decision."""
     require(run["setup"] == dict(bytes=len(setup), sha256=sha256(setup).hexdigest()), "wrong setup seed")
     snapshot = policy["snapshot"]
     events = run["services"]
-    expected = dict(operation="file.read_rooted_snapshot", path=snapshot["path"], limit=snapshot["read_limit"],
+    if asset is not None:
+        require(asset in policy["members"] and run["asset"] == asset and run["text_limit"] == policy["text_limit"],
+                "wrong asset selection or text limit")
+    path = "/renderer/" + asset if asset is not None else snapshot["path"]
+    expected = dict(operation="file.read_rooted_snapshot", path=path, limit=snapshot["read_limit"],
                     modified_ms=snapshot["modified_ms"], bytes=len(index), sha256=sha256(index).hexdigest(), error="")
     positions = [i for i, row in enumerate(events) if row["operation"] == expected["operation"]]
     require(len(positions) == 1, "expected one renderer snapshot")
@@ -167,26 +173,57 @@ def setup_bytes(bundle, image, report, folder):
     return (reply["value"] + "\n").encode()
 
 
-def check(pair, *, renderer_index=False):
+def check(pair, *, renderer_index=False, renderer_assets=False, asset=None):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
     policy = report["linux_probe"]
-    require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13"), "package with --repeat-health first")
-    family = "index" if renderer_index else "repeat"
-    index = setup = None
-    if renderer_index:
-        require(policy["schema"] == "a2e.linux.probe.v13", "package with --renderer-index first")
-        name = "share/antimatter/renderer/index.html"
-        index = bytes(spans[name])
-        require((linux / name).read_bytes() == index, "Linux renderer differs from the signed index")
+    require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14"),
+            "package with --repeat-health first")
+    require(sum((renderer_index, renderer_assets, asset is not None)) <= 1, "choose one comparison")
+    if renderer_index or renderer_assets or asset is not None:
+        require("index" in policy, "package with --renderer-index first")
+        index = bytes(spans["share/antimatter/renderer/index.html"])
+        require(read_renderer(linux / "share/antimatter/renderer", None) == index,
+                "Linux renderer differs from the signed index")
+    if renderer_assets or asset is not None:
+        require("asset" in policy, "package with --renderer-assets first")
+        members = policy["asset"]["members"]
+        require(asset is None or asset in members, "expected a directly referenced renderer asset")
     for name, digest in (("bin/nilinterpreter", report["runtime"]["bin/nilinterpreter"]),
                          ("share/antimatter/server.nil", report["roles"]["server"]["sha256"])):
         require(sha256((linux / name).read_bytes()).hexdigest() == digest, f"mismatched Linux {name}")
-    with tempfile.TemporaryDirectory(prefix="a2e-repeat-") as folder:
-        if renderer_index:
+    setup = None
+    if renderer_index or renderer_assets or asset is not None:
+        with tempfile.TemporaryDirectory(prefix="a2e-setup-") as folder:
             setup = setup_bytes(bundle, image, report, folder)
-        task = subprocess.run([bundle / "a2e", "probe", image, "server", family + "-reopen"],
+
+    def compare(member):
+        body = None
+        if setup is not None:
+            name = member or "index.html"
+            body = bytes(spans["share/antimatter/renderer/" + name])
+            require(read_renderer(linux / "share/antimatter/renderer", member) == body,
+                    f"Linux renderer differs from signed {name}")
+        return check_resource(linux, bundle, image, receipt, report, setup, body, member)
+
+    if not renderer_assets:
+        return compare(asset)
+    # Each worker has fresh guest processes, private namespaces and independent
+    # Linux controls. Only its two launches share their disposable profile.
+    with ThreadPoolExecutor(max_workers=min(4, len(os.sched_getaffinity(0)))) as pool:
+        results = dict(zip(members, pool.map(compare, members), strict=True))
+    return {"matches_linux": True, "reliquary": receipt, "assets": results}
+
+
+def check_resource(linux, bundle, image, receipt, report, setup, index, asset):
+    policy = report["linux_probe"]
+    family = "asset" if asset else "index" if index is not None else "repeat"
+    command = [bundle / "a2e", "probe", image, "server", family + "-reopen"]
+    if asset:
+        command.append(asset)
+    with tempfile.TemporaryDirectory(prefix="a2e-repeat-") as folder:
+        task = subprocess.run(command,
                               cwd=folder, env={"HOME": folder, "PATH": os.defpath}, capture_output=True,
                               text=True, timeout=90)
     # Exit 1 is meaningful only with the complete receipt for the denied next wait.
@@ -197,15 +234,15 @@ def check(pair, *, renderer_index=False):
     traces = [check_launch(run, scenario, receipt, report)
               for run, scenario in zip(runs, (family, family + "-reopen"), strict=True)]
     require(fresh["settings"] == restart["settings"], "guest store changed on restart")
-    if renderer_index:
-        roots = [check_snapshot(run, policy["index"], index, setup) for run in runs]
+    if index is not None:
+        roots = [check_snapshot(run, policy[family], index, setup, asset=asset) for run in runs]
         require(roots[0] == roots[1], "guest setup root changed on restart")
-    controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces], setup=setup)
+    controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces], setup=setup, asset=asset)
     for run, rows, control in zip(runs, traces, controls, strict=True):
         require(run["settings"]["published_sha256"] == control["settings_sha256"]
                 and run["settings"]["published_bytes"] == control["settings_bytes"],
                 f"{control['phase']} settings differ from Linux")
-        compare_sockets(rows, control, index=index)
+        compare_sockets(rows, control, index=index, asset=asset)
     require(controls[0]["exchanges"][0]["response_sha256"] == controls[1]["exchanges"][0]["response_sha256"],
             "response changed on restart")
     return {"matches_linux": True, "reliquary": receipt, "guest": runs, "linux": controls}
@@ -214,6 +251,10 @@ def check(pair, *, renderer_index=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
-    parser.add_argument("--renderer-index", action="store_true", help="compare the signed index instead of health")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--renderer-index", action="store_true", help="compare the signed index instead of health")
+    mode.add_argument("--renderer-assets", action="store_true", help="compare every direct JS and CSS dependency")
+    mode.add_argument("--asset", metavar="assets/NAME", help="compare one signed direct dependency")
     args = parser.parse_args()
-    print(json.dumps(check(args.pair.resolve(strict=True), renderer_index=args.renderer_index), indent=2))
+    print(json.dumps(check(args.pair.resolve(strict=True), renderer_index=args.renderer_index,
+                           renderer_assets=args.renderer_assets, asset=args.asset), indent=2))

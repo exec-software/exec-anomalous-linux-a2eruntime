@@ -39,6 +39,9 @@ SEARCH = "regex.search"
 INDEX_READ = "file.read_rooted_snapshot"
 # This region holds the clock extension only after the guest exits.
 BULK = 1208
+ASSET_OFFSET = 4096
+ASSET_LIMIT = 2 << 20
+ASSET_CHANNEL = ASSET_OFFSET + ASSET_LIMIT + 4096
 HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                "net.received", "net.send_some", "net.unwatch", "net.close")
 OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
@@ -89,11 +92,11 @@ def private_loopback():
 
 
 @contextmanager
-def memory_file(name, data=None):
+def memory_file(name, data=None, *, asset=False):
     fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         if data is None:
-            os.ftruncate(fd, 4096)
+            os.ftruncate(fd, ASSET_CHANNEL if asset else 4096)
         else:
             require(os.write(fd, data) == len(data), "short provider copy")
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS | (fcntl.F_SEAL_WRITE if data is not None else 0))
@@ -315,9 +318,14 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     op = OPERATIONS[code]
     require(op in allowed, "probe operation denied")
     index = isinstance(listener, HealthListener) and listener.index is not None and INDEX_READ in allowed
+    asset = listener.asset if index else None
+    bulk_start = ASSET_OFFSET if asset else BULK
+    if asset:
+        require(len(channel) == ASSET_CHANNEL, "invalid asset channel size")
     bulk = index and op == "net.send_some"
-    require(size <= (2816 if bulk else 1024), "bad probe request or sequence")
-    offset = BULK if bulk else 32
+    maximum = ASSET_LIMIT + 1024 if asset else 2816
+    require(size <= (maximum if bulk else 1024), "bad probe request or sequence")
+    offset = bulk_start if bulk else 32
     raw = bytes(channel[offset:offset+size])
     text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some") else raw.decode()
     third, = struct.unpack_from("<q", channel, 1192)
@@ -330,7 +338,8 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
             controller.movie_event(op)
             value, error = listener.exchange(op, first, second, raw)
         elif op == INDEX_READ:
-            require(index and listener.watching and not second, "no admitted renderer index")
+            require(index and listener.watching and not second and text == (asset or "index.html"),
+                    "no admitted renderer index or asset")
             controller.index_snapshot(text, first)
             digest = sha256(listener.index).hexdigest()
             value, error = 1700000000000, ""
@@ -456,7 +465,8 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         reply, data = len(path), path + data
     if op == INDEX_READ:
         data = listener.index + digest.encode("ascii")
-    require(len(data) <= (2048 + 64 if op == INDEX_READ else 1024), "excessive service reply")
+    require(len(data) <= ((ASSET_LIMIT if asset else 2048) + 64 if op == INDEX_READ else 1024),
+            "excessive service reply")
     row = {"operation": op, "value": value, "error": error}
     if op == SEARCH:
         row = {"operation": op, "pattern_bytes": first, "input_bytes": size - first,
@@ -474,7 +484,7 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         if not error:
             row.update(bytes=len(data), sha256=sha256(data).hexdigest())
     elif op == INDEX_READ:
-        row = dict(operation=op, path="/renderer/index.html", limit=first,
+        row = dict(operation=op, path="/renderer/" + text, limit=first,
                    modified_ms=value, bytes=len(listener.index), sha256=digest, error="")
     elif op == "net.wait":
         row["timeout_ms"] = first
@@ -504,7 +514,7 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row["field"] = text
     events.append(row)
     WIRE.pack_into(channel, 4, number, code, len(data), reply, 0)
-    offset = BULK if op == INDEX_READ else 32
+    offset = bulk_start if op == INDEX_READ else 32
     channel[offset:offset+len(data)] = data
     channel[0] = 3 if error else 2
 
@@ -545,12 +555,13 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
-          "repeat-reopen", "index-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 14)}
+          "repeat-reopen", "index-reopen", "asset-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 15)}
 
 
 def _check_fixture(policy, family, scenario):
-    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12, "index": 13}[family]
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12,
+               "index": 13, "asset": 14}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
@@ -567,7 +578,15 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
     repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
-    index = role == "server" and scenario in ("index", "index-reopen")
+    asset = None
+    if role == "server" and scenario in ("asset", "asset-reopen"):
+        _check_fixture(policy, "asset", scenario)
+        require(files and len(files) == 1, "expected one renderer asset")
+        asset = next(iter(files))
+        require(asset in policy["asset"]["members"] and 0 < len(files[asset]) <= ASSET_LIMIT,
+                "missing signed renderer asset")
+        output["asset"] = asset
+    index = asset is not None or (role == "server" and scenario in ("index", "index-reopen"))
     if not index:
         allowed = [op for op in allowed if op != INDEX_READ]
     health = index or repeat or (role == "server" and scenario in ("health", "health-reopen"))
@@ -601,9 +620,14 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             limits = policy[scenario.removesuffix("-reopen")]
             require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
             if index:
-                require(INDEX_READ in allowed and limits.get("cell_limit") == 10240
-                        and files and set(files) == {"index.html"}
-                        and 0 < len(files["index.html"]) <= 2048, "missing signed renderer index")
+                require(INDEX_READ in allowed and limits.get("cell_limit") == 10240,
+                        "missing signed renderer index policy")
+                if asset is not None:
+                    require(limits.get("text_limit") == 6 << 20, "wrong asset text limit")
+                    output["text_limit"] = limits["text_limit"]
+                else:
+                    require(files and set(files) == {"index.html"} and 0 < len(files["index.html"]) <= 2048,
+                            "missing signed renderer index")
             if repeat or index:
                 clients = 2 if repeat else 1
                 require(limits.get("clients") == clients and
@@ -644,7 +668,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 reservation.bind(("127.0.0.1", 0))
                 if health:
                     listener = HealthListener(reservation, clients=2 if repeat else 1,
-                                              index=bytes(files["index.html"]) if index else None)
+                                              index=bytes(files[asset or "index.html"]) if index else None,
+                                              asset=asset)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
@@ -653,7 +678,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             if index:
                 default = guest_setup(command, report, root, env, index=True)
                 setup = (default["value"] + "\n").encode()
-                controller.prepare_index(setup)
+                controller.prepare_index(setup, asset=asset)
                 output["setup"] = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
             env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
         else:
@@ -673,12 +698,14 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             process = resources.enter_context(webview(bundle, report, root, snapshot))
             controller = Desktop(process, renderer.address, policy["smoke"]) if renderer else Desktop(process)
             command.extend([PROVIDER, renderer.address if renderer else ADDRESS, "--smoke"])
-        fd = resources.enter_context(memory_file("a2e-probe"))
-        channel = resources.enter_context(mmap.mmap(fd, 4096))
+        fd = resources.enter_context(memory_file("a2e-probe", asset=asset is not None))
+        channel = resources.enter_context(mmap.mmap(fd, ASSET_CHANNEL if asset else 4096))
+        if asset:
+            channel[BULK:BULK+len(asset)] = asset.encode("ascii")
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if index:
-            switch = "--index-probe-fd"
+            switch = "--asset-probe-fd" if asset else "--index-probe-fd"
         elif repeat:
             switch = "--repeat-probe-fd"
         elif movie:

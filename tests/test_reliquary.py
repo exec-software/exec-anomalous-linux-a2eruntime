@@ -15,6 +15,7 @@ from a2e import probe, reliquary as re
 from a2e.package import compress, deployment, descriptor, install_probe, signing_key
 from a2e.inspect_nil import inspect_edition
 from a2e.probe_state import INITIAL_STORE, MIGRATION_STORE
+from check_reliquary import check_assets
 from test_inspect_nil import function, image, instruction, word
 
 
@@ -980,6 +981,144 @@ class SignedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside edition inventory"):
             re.admit(self.signed(), self.public)
 
+    def install_assets(self):
+        self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
+                              pattern=True, wait=True, health=True, renderer_index=True)
+        index = (b'<script type="module" crossorigin src="/assets/main-01xY_z-C.js"></script>'
+                 b'<link href="/assets/base-12345678.css" rel="stylesheet">'
+                 b'<link rel="modulepreload" href="/assets/util-abcdefgh.js">'
+                 b'<!-- <link rel="stylesheet" href="/assets/extra-01234567.css"> -->')
+        files = {"index.html": index, "assets/main-01xY_z-C.js": b"main", "assets/util-abcdefgh.js": b"util",
+                 "assets/base-12345678.css": b"css", "assets/extra-01234567.css": b"not linked"}
+        for name, body in files.items():
+            self.files[re.DATA + "renderer/" + name] = body
+            self.report["renderer"][name] = re.digest(body)
+        members = re.asset_members(index)
+        self.assertEqual(members, ["assets/base-12345678.css", "assets/main-01xY_z-C.js", "assets/util-abcdefgh.js"])
+        server, desktop = [self.files[re.DATA + role + ".anpg"] for role in re.ROLES]
+        base = dict(listener=server, startup=True, catalog=True, settings=True, relay=True, engine=True,
+                    pattern=re.digest(b"matcher"), movie=True, health=True, wide=True, repeat=True)
+        with self.assertRaisesRegex(ValueError, "renderer assets require index"):
+            re.probe_policy("", desktop, **base, asset_members=members)
+        old = re.probe_policy("", desktop, **base, renderer_index=True)
+        policy = self.report["linux_probe"] = re.probe_policy(
+            "", desktop, **base, renderer_index=True, asset_members=members)
+        self.assertEqual(policy, dict(old, schema="a2e.linux.probe.v14", asset=dict(re.ASSET_POLICY, members=members)))
+        return old, policy, files
+
+    def test_v14_binds_exact_assets_and_limits_even_with_a_valid_signature(self):
+        old, policy, files = self.install_assets()
+        re.admit(self.signed(), self.public)
+        renderer = self.path.parent / "renderer"
+        (renderer / "assets").mkdir(parents=True)
+        for name, body in files.items():
+            (renderer / name).write_bytes(body)
+        scope = policy["asset"]
+        check_assets(renderer, scope, policy["index"])
+        members = scope["members"]
+        changes = [{k: v for k, v in scope.items() if k != key} for key in scope]
+        for key, value in (("clients", True), ("text_limit", 6291457), ("fixtures", ["asset"]),
+                           ("members", []), ("members", members[1:]), ("members", members[::-1]),
+                           ("members", members * 2), ("members", [*members, "assets/extra-01234567.css"])):
+            changes.append(dict(scope, **{key: value}))
+        for key, value in (("wait", {"count": 3}), ("snapshot", {"max_bytes": 2097153}),
+                           ("request", {"path": "/"}), ("snapshot", {"path": "/renderer/index.html"}),
+                           ("response", {"max_bytes": 2098177}), ("setup", {"path": "/state/other"})):
+            changes.append(dict(scope, **{key: dict(scope[key], **value)}))
+        for change in changes:
+            self.report["linux_probe"] = dict(policy, asset=change)
+            with self.subTest(scope=change):
+                with self.assertRaisesRegex(ValueError, "unknown Linux probe operations"):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_assets(renderer, change, policy["index"])
+        for changed in (dict(old, asset=scope), dict(old, schema=policy["schema"])):
+            self.report["linux_probe"] = changed
+            with self.assertRaisesRegex(ValueError, "unknown Linux probe operations"):
+                re.admit(self.signed(), self.public)
+
+    def test_v14_refuses_missing_empty_oversize_and_retargeted_signed_assets(self):
+        _, policy, files = self.install_assets()
+        member = policy["asset"]["members"][0]
+        name = re.DATA + "renderer/" + member
+        for size in (1, 2097152, 0, 2097153):
+            body = b"x" * size
+            self.files[name] = body
+            self.report["renderer"][member] = re.digest(body)
+            with self.subTest(size=size):
+                if 0 < size <= 2097152:
+                    re.admit(self.signed(), self.public)
+                else:
+                    with self.assertRaisesRegex(ValueError, "invalid signed renderer asset"):
+                        re.admit(self.signed(), self.public)
+        del self.files[name], self.report["renderer"][member]
+        with self.assertRaisesRegex(ValueError, "invalid signed renderer asset"):
+            re.admit(self.signed(), self.public)
+        index = files["index.html"].replace(member.encode(), b"assets/extra-01234567.css")
+        self.files[re.DATA + "renderer/index.html"] = index
+        self.report["renderer"]["index.html"] = re.digest(index)
+        with self.assertRaisesRegex(ValueError, "unknown Linux probe operations"):
+            re.admit(self.signed(), self.public)
+
+    def test_asset_references_are_local_bounded_module_or_stylesheet_paths(self):
+        link = b'<link rel="modulepreload" href="/assets/main-abcdefgh.js">'
+        self.assertEqual(re.asset_members(link * 2), ["assets/main-abcdefgh.js"])
+        for url in (b"", b"//example.org/assets/x-abcdefgh.js", b"https://example.org/x.js",
+                    b"/assets/../main-abcdefgh.js", b"/assets/m%61in-abcdefgh.js",
+                    b"/assets/x-abcdefgh.js?q=1", b"/assets/x-abcdefgh.js#anchor", b"assets/main-abcdefgh.js",
+                    b"/assets/a/b-abcdefgh.js", b"/assets/-abcdefgh.js", b"/assets/main.js",
+                    b"/assets/abc-abcdefg.js", b"/assets/name-abcdefgh.css", b"/assets/name-abcdefgh.png",
+                    b"/assets/" + b"x" * 50 + b"-abcdefgh.js"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                re.asset_members(link + link.replace(b"/assets/main-abcdefgh.js", url))
+        for invalid in (b"<html></html>", b"\xff", b'<script src="/assets/basic-abcdefgh.js"></script>',
+                        b'<link rel="stylesheet">', link.replace(b"href", b"href=\"/a.js\" href")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                re.asset_members(invalid)
+        tags = [f"<link rel=modulepreload href=/assets/x-{i:08d}.js>".encode() for i in range(33)]
+        self.assertEqual(len(re.asset_members(b"".join(tags[:-1]))), 32)
+        with self.assertRaisesRegex(ValueError, "asset count"):
+            re.asset_members(b"".join(tags))
+
+    def test_v14_cli_projects_just_one_selected_asset_and_no_guest_argument(self):
+        old, policy, files = self.install_assets()
+        root = self.path.parent
+        (root / "libexec").mkdir()
+        (root / "libexec/reliquary.pub").write_bytes(self.public)
+        archive = root / "test.re"
+        archive.write_bytes(self.signed())
+
+        def check_projection(bundle, folder, receipt, report, role, scenario, command, snapshot, renderer):
+            self.assertEqual(command[5:], ["main"])
+            self.assertEqual(command[4].read_bytes(), bytes.fromhex(policy["listener_anpg"]))
+            self.assertEqual((folder / re.DATA / "server.anpg").read_bytes(), self.files[re.DATA + "server.anpg"])
+            self.assertEqual(renderer, {selected: files[selected]})
+            self.assertFalse((folder / re.DATA / "renderer").exists())
+            return {"status": "blocked"}
+
+        with patch.dict(re.sys.modules, {"a2e_probe": probe}), patch.object(re.sys, "path", list(re.sys.path)), \
+                patch.object(re.sys, "dont_write_bytecode", True), patch.object(re, "trace") as trace, \
+                patch.object(re, "ROOT", root), patch.object(probe, "probe", side_effect=check_projection) as start, \
+                patch("builtins.print"):
+            for selected in policy["asset"]["members"]:
+                for scenario in policy["asset"]["fixtures"]:
+                    self.assertEqual(re.main(["probe", archive, "server", scenario, selected]), 1)
+            self.assertEqual(start.call_count, 6)
+            start.reset_mock()
+            trace.reset_mock()
+            for args in (("server", "asset"), ("server", "asset-reopen", ""), ("server", "asset", selected, selected),
+                         ("desktop", "asset", selected), ("server", "index", selected), ("server", "health", selected),
+                         ("server", "asset", "index.html"), ("server", "asset", "assets/extra-01234567.css"),
+                         ("server", "asset", "/" + selected), ("server", "asset", "../" + selected)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    re.main(["probe", archive, *args])
+            self.report["linux_probe"] = old
+            archive.write_bytes(self.signed())
+            with self.assertRaisesRegex(ValueError, "no signed asset"):
+                re.main(["probe", archive, "server", "asset", selected])
+            trace.assert_not_called()
+            start.assert_not_called()
+
     def test_v13_limits_only_the_renderer_index_snapshot(self):
         self.install_editions(re.ROLES, loopback=True, startup=True, catalog=True, settings=True,
                               pattern=True, wait=True, health=True, renderer_index=True)
@@ -1046,6 +1185,8 @@ class SignedTests(unittest.TestCase):
                 install_probe(stage, self.report, repeat_health=True)
             with self.assertRaisesRegex(ValueError, "matching SDK pattern adapter"):
                 install_probe(stage, self.report, renderer_index=True)
+            with self.assertRaisesRegex(ValueError, "matching SDK pattern adapter"):
+                install_probe(stage, self.report, renderer_assets=True)
             install_probe(stage, self.report)
         _, report, spans = re.admit(self.signed(), self.public)
         expected = re.probe_policy("", spans[re.DATA + "desktop.anpg"], listener=spans[re.DATA + "server.anpg"],
@@ -1084,6 +1225,12 @@ class SignedTests(unittest.TestCase):
             repeat = re.admit(self.signed(), self.public)[1]["linux_probe"]
             install_probe(stage, self.report, renderer_index=True)
             index = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            _, assets, files = self.install_assets()
+            (stage / re.DATA / "renderer/assets").mkdir(parents=True)
+            for name, body in files.items():
+                (stage / re.DATA / "renderer" / name).write_bytes(body)
+            install_probe(stage, self.report, renderer_assets=True)
+            self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], assets)
         self.assertEqual(index["schema"], "a2e.linux.probe.v13")
         self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))

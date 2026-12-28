@@ -210,6 +210,8 @@ class StateGrantTests(unittest.TestCase):
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
+        if scenario == "asset":
+            grant.prepare_index(INDEX_SETUP, asset="assets/main-abcdefgh.js")
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
         for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
@@ -217,7 +219,7 @@ class StateGrantTests(unittest.TestCase):
                 grant.request(op, name)
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
-                                                     "relay", "engine", "movie", "health", "repeat", "index"))
+                                                     "relay", "engine", "movie", "health", "repeat", "index", "asset"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1153,8 +1155,8 @@ class StateGrantTests(unittest.TestCase):
         self.http_request(grant)
         self.http_response(grant)
 
-    def index_grant(self):
-        grant = self.profile_grant("index")
+    def index_grant(self, scenario="index"):
+        grant = self.profile_grant(scenario)
         self.http_request(grant)
         root = identity(self.state)
         with self.assertRaises(ValueError):
@@ -1194,6 +1196,23 @@ class StateGrantTests(unittest.TestCase):
             self.assertEqual(setup.read_bytes(), INDEX_SETUP)
             with self.assertRaises(ValueError):
                 second.index_snapshot("index.html", 2097152)
+
+    def test_asset_selected_once_and_pinned_across_profile_restart(self):
+        name = "assets/main-abcdefgh.js"
+        grant = self.index_grant("asset")
+        for wrong in ("index.html", "assets/other-abcdefgh.js", "assets/../" + name, "/" + name):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                grant.index_snapshot(wrong, 2097152)
+        grant.index_snapshot(name, 2097152)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot(name, 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with grant.reopen() as restarted:
+            with self.assertRaises(ValueError):
+                restarted.prepare_index(INDEX_SETUP, asset="assets/other-abcdefgh.js")
+            restarted.prepare_index(INDEX_SETUP, asset=name)
 
     def test_index_rechecks_setup_bytes_and_identity_after_probe(self):
         grant = self.index_grant()

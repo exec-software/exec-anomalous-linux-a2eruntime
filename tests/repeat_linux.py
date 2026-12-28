@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: MIT
 """Observe two health requests or one renderer request per isolated Linux launch."""
 
+from email.utils import formatdate
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +20,7 @@ import time
 HOST = "127.0.0.1"
 BODY = b"antimatter-next"
 INDEX_LIMIT = 2048
+ASSET_LIMIT = 2 * 1024 * 1024
 INDEX_MTIME_NS = 1_700_000_000_000_000_000
 
 
@@ -25,26 +29,63 @@ def _snapshot(path):
     return (st.st_dev, st.st_ino, st.st_mode, st.st_mtime_ns, path.read_bytes())
 
 
-def _seed_renderer(root, linux, setup):
-    if not isinstance(setup, bytes) or not setup:
+def _member(asset):
+    if asset is None:
+        return "index.html"
+    # Leave 60 bytes for GET /, the HTTP version, headers and a five-digit port.
+    if (type(asset) is not str or len(asset) > 68 or
+            not re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset)):
+        raise ValueError("Invalid Linux renderer asset name")
+    return asset
+
+
+def read_renderer(directory, asset):
+    name = _member(asset)
+    limit = INDEX_LIMIT if asset is None else ASSET_LIMIT
+    # Hold each directory while opening its child. Never traverse a symlink
+    # or wait on a special file while staging the reference response.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(directory, flags)
+    try:
+        if asset is not None:
+            child = os.open("assets", flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(Path(name).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Expected a regular Linux renderer member")
+            data = source.read(limit + 1)
+    finally:
+        os.close(parent)
+    if not 0 < len(data) <= limit:
+        raise ValueError("Invalid Linux index size" if asset is None else "Invalid Linux asset size")
+    return data
+
+
+def _seed_renderer(root, linux, setup, *, asset=None):
+    if not isinstance(setup, bytes) or not 0 < len(setup) <= 32768:
         raise ValueError("Expected the guest's setup bytes")
-    with (linux / "share/antimatter/renderer/index.html").open("rb") as source:
-        index = source.read(INDEX_LIMIT + 1)
-    if not 0 < len(index) <= INDEX_LIMIT:
-        raise ValueError("Invalid Linux index size")
+    data = read_renderer(linux / "share/antimatter/renderer", asset)
     # Match the guest's Last-Modified metadata without touching the release.
-    (root / "renderer").mkdir(mode=0o700)
-    page, seed = root / "renderer/index.html", root / "state/setup.json"
-    for path, data in ((page, index), (seed, setup)):
+    directory = root / "renderer"
+    directory.mkdir(mode=0o700)
+    if asset is not None:
+        (directory / "assets").mkdir(mode=0o700)
+    page, seed = directory / _member(asset), root / "state/setup.json"
+    for path, content in ((page, data), (seed, setup)):
         path.touch(mode=0o600, exist_ok=False)
-        path.write_bytes(data)
+        path.write_bytes(content)
     os.utime(page, ns=(INDEX_MTIME_NS, INDEX_MTIME_NS))
     return {path: _snapshot(path) for path in (page, seed)}
 
 
-def _exchange(port, *, index=None):
-    path, expected, limit = ("/healthz", BODY, 1024) if index is None else ("/", index, 2816)
-    if not 0 < len(expected) <= INDEX_LIMIT:
+def _exchange(port, *, index=None, asset=None):
+    if asset is not None:
+        path, expected, limit = "/" + _member(asset), index, ASSET_LIMIT + 1024
+    else:
+        path, expected, limit = ("/healthz", BODY, 1024) if index is None else ("/", index, 2816)
+    if type(expected) is not bytes or not 0 < len(expected) <= (ASSET_LIMIT if asset is not None else INDEX_LIMIT):
         raise ValueError("Invalid expected Linux response size")
     request = (f"GET {path} HTTP/1.1\r\nHost: {HOST}:{port}\r\n"
                "Connection: close\r\n\r\n").encode("ascii")
@@ -58,7 +99,7 @@ def _exchange(port, *, index=None):
             if remaining <= 0:
                 raise TimeoutError(f"Linux did not finish the {path} response")
             client.settimeout(remaining)
-            part = client.recv(limit + 1 - len(response))
+            part = client.recv(min(65536, limit + 1 - len(response)))
             if not part:
                 break
             response.extend(part)
@@ -66,19 +107,30 @@ def _exchange(port, *, index=None):
                 raise ValueError(f"Linux {path} response exceeded {limit} bytes")
     head, separator, body = bytes(response).partition(b"\r\n\r\n")
     status, *headers = head.split(b"\r\n")
-    lengths = [line.partition(b":")[2].strip() for line in headers
-               if line.partition(b":")[0].lower() == b"content-length"]
+    fields = {}
+    for line in headers:
+        name, colon, value = line.partition(b":")
+        if not colon or not name or name != name.strip():
+            raise ValueError("Malformed Linux response header")
+        fields.setdefault(name.lower(), []).append(value.strip())
     if (not separator or status != b"HTTP/1.1 200 OK" or body != expected
-            or lengths != [str(len(expected)).encode("ascii")]
-            or any(line.lower().startswith(b"transfer-encoding:") for line in headers)):
+            or fields.get(b"content-length") != [str(len(expected)).encode("ascii")]
+            or b"transfer-encoding" in fields):
         raise ValueError(f"Unexpected Linux {path} response")
+    if asset is not None:
+        kind = b"text/javascript" if asset.endswith(".js") else b"text/css"
+        modified = formatdate(INDEX_MTIME_NS // 1_000_000_000, usegmt=True).encode("ascii")
+        if (fields.get(b"content-type") != [kind + b"; charset=utf-8"]
+                or fields.get(b"etag") != [b'"' + sha256(expected).hexdigest().encode("ascii") + b'"']
+                or fields.get(b"last-modified") != [modified]):
+            raise ValueError(f"Unexpected Linux {path} metadata")
     return {"client_port": client_port, "status": 200, "client_eof": True,
             "request_bytes": len(request), "request_sha256": sha256(request).hexdigest(),
             "response_bytes": len(response), "response_sha256": sha256(response).hexdigest(),
             "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _run(linux, port, *, renderer=False):
+def _run(linux, port, *, renderer=False, asset=None):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -95,7 +147,7 @@ def _run(linux, port, *, renderer=False):
             port = reservation.getsockname()[1]
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
-    index = (directory / "index.html").read_bytes() if renderer else None
+    index = read_renderer(directory, asset) if renderer else None
     command = [linux / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", data / "server.nil", "--"]
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
     process = subprocess.Popen(command, env=env, stdout=sys.stderr)
@@ -112,7 +164,7 @@ def _run(linux, port, *, renderer=False):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Linux listener unavailable")
             time.sleep(0.1)
-        exchanges = [_exchange(port, index=index) for _ in range(1 if renderer else 2)]
+        exchanges = [_exchange(port, index=index, asset=asset) for _ in range(1 if renderer else 2)]
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if len({e["response_sha256"] for e in exchanges}) != 1:
@@ -123,8 +175,12 @@ def _run(linux, port, *, renderer=False):
         process.wait(timeout=5)
 
 
-def check_linux(linux: Path, *, ports=None, setup=None):
-    """Supply setup bytes for a single GET / per launch, otherwise use two health requests."""
+def check_linux(linux: Path, *, ports=None, setup=None, asset=None):
+    """Serve two health requests, or one seeded index or asset request, on each launch."""
+    if asset is not None:
+        _member(asset)
+        if setup is None:
+            raise ValueError("Renderer assets require a setup fixture")
     linux = linux.resolve(strict=True)
     if ports is None:
         ports = (0, 0)
@@ -139,13 +195,15 @@ def check_linux(linux: Path, *, ports=None, setup=None):
             paths[f"XDG_{kind.upper()}_HOME"] = home / kind
         for path in paths.values():
             path.mkdir(mode=0o700)
-        snapshots = _seed_renderer(root, linux, setup) if setup is not None else {}
+        snapshots = _seed_renderer(root, linux, setup, asset=asset) if setup is not None else {}
         env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "ANTIMATTER_KEYRING": "off", **paths}
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
         for phase, port in zip(("fresh", "restart"), ports):
             mode = "--renderer-worker" if setup is not None else "--worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
+            if asset is not None:
+                command.append(asset)
             worker = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
@@ -163,18 +221,21 @@ def check_linux(linux: Path, *, ports=None, setup=None):
             for path, before in snapshots.items():
                 if _snapshot(path) != before:
                     raise ValueError(f"Linux {phase} changed {path.name}")
-            published = settings.read_bytes()
+            generation = _snapshot(settings)
+            published = generation[-1]
             runs.append({"phase": phase, **json.loads(output),
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
             if phase == "fresh":
-                saved = published
-            elif not saved or published != saved:
+                saved = generation
+            elif not published or generation != saved:
                 raise ValueError("Linux did not retain the fresh settings after restart")
         return runs
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] in ("--worker", "--renderer-worker"):
+    if len(sys.argv) == 5 and sys.argv[1] == "--renderer-worker":
+        print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, asset=sys.argv[4])))
+    elif len(sys.argv) == 4 and sys.argv[1] in ("--worker", "--renderer-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=sys.argv[1] == "--renderer-worker")))
     elif len(sys.argv) == 2:
         print(json.dumps(check_linux(Path(sys.argv[1])), indent=2))

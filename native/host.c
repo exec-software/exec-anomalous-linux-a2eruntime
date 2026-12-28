@@ -222,9 +222,10 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
+    int asset = argc > 2 && !strcmp(argv[1], "--asset-probe-fd");
     int index_probe = argc > 2 && !strcmp(argv[1], "--index-probe-fd");
     int repeat = argc > 2 && !strcmp(argv[1], "--repeat-probe-fd");
-    int wide_health = index_probe || repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
+    int wide_health = asset || index_probe || repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
     int wide_movie = argc > 2 && !strcmp(argv[1], "--wide-movie-probe-fd");
     int health = wide_health || (argc > 2 && !strcmp(argv[1], "--health-probe-fd"));
     int movie = wide_movie || health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
@@ -267,6 +268,7 @@ int main(int argc, char **argv) {
                    VM_RO_BYTES % page == 0 && sizeof program_ro <= VM_RO_BYTES,
                    "interpreter constants outside the arena");
     if (retained + length > VM_RO_BASE - arena) refuse("edition overlaps interpreter constants");
+    if (asset && retained + length > ASSET_BASE - arena) refuse("edition overlaps asset transfer");
 #endif
     read_exact(argv[3], source, retained);
     if (!matches(source, retained, record + 16)) refuse("packed edition identity mismatch");
@@ -307,13 +309,22 @@ int main(int argc, char **argv) {
         int seals = fcntl(probe_fd, F_GET_SEALS);
         int fixed = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
         if (require_true || strcmp(argv[5], "main") || seals < 0 || (seals & fixed) != fixed ||
-            fstat(probe_fd, &info) || info.st_size != page ||
+            fstat(probe_fd, &info) || info.st_size != (off_t)(page + (asset ? ASSET_MAPPING : 0)) ||
             mmap(PROBE_PAGE, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                  probe_fd, 0) != PROBE_PAGE || PROBE_PAGE->state ||
             (timed_probe && PROBE_PAGE->clock_count)) refuse("bad Linux probe channel");
+        if (asset) {
+            /* The controller binds exactly one relative filename before entry. */
+            const char *name = (const char *)PROBE_PAGE->bulk;
+            size_t n = strnlen(name, ASSET_NAME + 1);
+            if (n <= 7 || n > ASSET_NAME || memcmp(name, "assets/", 7) ||
+                memchr(name + 7, '/', n - 7) || memchr(name, '\\', n) || strstr(name, "..") ||
+                mmap(ASSET_DATA, ASSET_MAPPING, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                     probe_fd, page) != ASSET_DATA) refuse("bad asset transfer");
+        }
         close(probe_fd);
         clock_granted = (launch[6] & 4) != 0;
-        PROBE_ACTIVE = index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
+        PROBE_ACTIVE = asset ? PROBE_ASSET : index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
                        engine ? PROBE_ENGINE : pattern ? PROBE_RELAY_PATTERN :
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :
