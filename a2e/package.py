@@ -162,7 +162,9 @@ def signing_key(path, create):
 
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
-                  renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False):
+                  renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
+                  lambda_desktop=False):
+    first_run_profile = first_run_profile or lambda_desktop
     live_renderer = live_renderer or first_run_profile
     renderer_session = renderer_session or live_renderer
     renderer_assets = renderer_assets or renderer_session
@@ -218,7 +220,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
         renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
-        first_run_profile=first_run_profile)
+        first_run_profile=first_run_profile, lambda_desktop=lambda_desktop)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -274,7 +276,7 @@ def seal(stage, report, key_path, create):
     artifact = stage / "antimatter-next.re"
     artifact.write_bytes(image)
     artifact.chmod(0o444)
-    if report.get("linux_probe", {}).get("schema") == "a2e.linux.probe.v17":
+    if "profile_function" in report.get("linux_probe", {}).get("live", {}):
         verify_first_run_profile(stage, report, receipt)
     for name in reliquary.FIXED:
         (stage / name).unlink()
@@ -284,7 +286,8 @@ def seal(stage, report, key_path, create):
 
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
-            renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False):
+            renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
+            lambda_desktop=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -349,7 +352,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                 raise ValueError(f"ANPG delivery mismatch for {role}")
         install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
                       renderer_index=renderer_index, renderer_assets=renderer_assets,
-                      renderer_session=renderer_session, live_renderer=live_renderer, first_run_profile=first_run_profile)
+                      renderer_session=renderer_session, live_renderer=live_renderer,
+                      first_run_profile=first_run_profile, lambda_desktop=lambda_desktop)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -374,8 +378,11 @@ if __name__ == "__main__":
                         help="sign v16 for the desktop WebView and guest renderer server (includes v15)")
     parser.add_argument("--first-run-profile", action="store_true",
                         help="verify the guest's fresh profile before publishing v17 for desktop live (includes v16)")
+    parser.add_argument("--lambda-desktop", action="store_true",
+                        help="sign v18 for the guest's Lambda surface and layout requests (includes v17)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
             renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
-            live_renderer=args.live_renderer, first_run_profile=args.first_run_profile)
+            live_renderer=args.live_renderer, first_run_profile=args.first_run_profile,
+            lambda_desktop=args.lambda_desktop)

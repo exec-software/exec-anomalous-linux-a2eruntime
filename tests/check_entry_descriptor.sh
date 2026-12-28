@@ -51,9 +51,10 @@ def capture(role, descriptor, fd=None, mode="", *, default=None):
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
-             "index": 13, "asset": 14, "session": 15, "live": 15}
-    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session", "live")
-    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32) | (int(mode == "live") << 64)
+             "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15}
+    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session", "live", "lambda")
+    live = {"live": 1, "lambda": 2}.get(mode, 0)
+    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
@@ -79,13 +80,13 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 18)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 19)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
-    if revision == 17 and role == "server":
+    if revision >= 17 and role == "server":
         for default in ("setup", "profile"):
             capture(role, base, default=default)
     if revision < 2 or not policy["operations"][role]:
@@ -154,11 +155,17 @@ for role in ("server", "desktop"):
                             capture(role, base, session_fd, "session")
                     if revision >= 16:
                         live = policy.get("live", {}).get("members")
+                        posts = policy["live"].get("guest_bridge", {}).get("channels", [])
+                        if posts != (["surface:get", "surface:open-layout"] if revision >= 18 else []):
+                            raise ValueError("wrong live guest bridge operations")
                         if (not live or live != sorted(set(live)) or not set(members).issubset(live)
-                                or policy["live"].get("clients") != len(live) + 1):
+                                or policy["live"].get("clients") != len(live) + 1 + len(posts)):
                             raise ValueError("wrong live renderer members")
                         with channel(session=live) as live_fd:
                             capture(role, base, live_fd, "live")
+                        if posts:
+                            with channel(session=live) as lambda_fd:
+                                capture(role, base, lambda_fd, "lambda")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -170,7 +177,7 @@ fn main() {
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
                   "repeat-server", "index-server", "asset-server", "session-server", "live-server",
-                  "setup-server", "profile-server"] {
+                  "setup-server", "profile-server", "lambda-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -189,7 +196,7 @@ fn main() {
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
                                   "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
-                                  "asset-server" | "session-server" | "live-server") {
+                                  "asset-server" | "session-server" | "live-server" | "lambda-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

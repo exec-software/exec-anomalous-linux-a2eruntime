@@ -10,6 +10,7 @@ programs feed two launch paths.
 | Prepare programs | Already uncompressed | Expand the LZ4 blocks in the guest arena, check the NIL directory and verify SHA-256 |
 | Check the desktop address | In the Linux application | Execute the signed desktop predicate in ANPG before hosted startup |
 | Load the renderer in the v16 test | Linux server provides the comparison responses | Both guest entry points run in A2E with a Linux WebView and a setup-only bridge |
+| Select Lambda in the v18 test | A fresh server handles both desktop reads | The guest server dispatches both POSTs and the controller provides setup and profile defaults |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -39,6 +40,8 @@ probe connects the guest desktop's WebView to the guest server. It
 includes CSS-linked TrueType fonts and uses the browser's request order.
 With a compatible application build, v17 also loads the first page of
 the setup wizard using the server edition's own empty profile.
+The v18 probe selects Lambda and opens its fresh layout through the
+running guest server. The first automatic layout save is refused.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -60,9 +63,10 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [two sequential HTTP exchanges](docs/adr/0019-repeat-health.md),
 [the signed renderer index](docs/adr/0020-signed-renderer-index.md),
 [its direct dependencies](docs/adr/0022-signed-renderer-assets.md),
-[one persistent renderer session](docs/adr/0023-renderer-session.md)
-[live WebView requests](docs/adr/0024-live-renderer.md)
-and [the first-run profile](docs/adr/0025-first-run-profile.md).
+[one persistent renderer session](docs/adr/0023-renderer-session.md),
+[live WebView requests](docs/adr/0024-live-renderer.md),
+[the first-run profile](docs/adr/0025-first-run-profile.md)
+and [the Lambda desktop](docs/adr/0026-lambda-desktop.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -315,6 +319,30 @@ setup and answers these reads from the guest defaults. Both tests check
 that no user file appears. The first wizard page can now display the
 empty fields. Saving, existing profiles and the surrounding workspace
 are outside this check.
+
+## Compare the Lambda desktop
+
+Use the same compatible application as the first-run comparison and a
+fresh output directory. This opts into v18.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --lambda-desktop
+python3 -B tests/check_live.py --lambda-desktop "$PAIR" > "$PAIR/lambda.json"
+```
+
+The desktop and server both run in A2E without the Linux NIL interpreter.
+WebView asks the server for the signed static files, selects the desktop
+with `surface:get` and opens it with `surface:open-layout`.
+The two reads may interleave with the static files. The checker replays
+that order on a separate Linux server and compares the complete HTTP
+responses. It also checks the original lock and missing files, both
+first-run defaults and the settings store. On the reference build this
+covers 19 files and two JSON responses.
+
+The setup wizard now opens over Lambda. Expect a save notice when Lambda
+tries to persist its initial layout. The probe still refuses writes to
+the layout, event streams and other bridge channels. Use the separate
+hosted workflow to test saving and reopening a workspace.
 
 ## Execute a function without the Linux VM
 

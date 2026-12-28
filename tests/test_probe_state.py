@@ -58,6 +58,7 @@ class StateGrantTests(unittest.TestCase):
         self.first_launch = self.enterContext(ExitStack())
         self.state = self.parent / "state"
         self.lock = self.state / ".server.lock"
+        self.lambda_desktop = False
 
     def test_fresh_state_and_task_lock_lifetime(self):
         grant = StateGrant(self.parent, "fresh")
@@ -217,7 +218,8 @@ class StateGrantTests(unittest.TestCase):
             members = list(SESSION)
             if scenario == "live":
                 members.append("assets/font-abcdefgh.ttf")
-            grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live")
+            grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live",
+                                lambda_desktop=self.lambda_desktop)
             members.clear()
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
@@ -1148,12 +1150,15 @@ class StateGrantTests(unittest.TestCase):
                 grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
             grant.movie_event(op)
 
-    def http_request(self, grant):
+    def http_request(self, grant, surface=None):
         now = "std_time.now"
         self.http_events(grant, ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
                                  "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
                                  "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
-                                 "net.received", now, "net.next_ready", now))
+                                 "net.received"))
+        if surface:
+            grant.surface_request(surface)
+        self.http_events(grant, (now, "net.next_ready", now))
 
     def http_response(self, grant):
         now = "std_time.now"
@@ -1247,6 +1252,66 @@ class StateGrantTests(unittest.TestCase):
         user.write_text("{}")
         with self.assertRaisesRegex(ValueError, "unexpected user profile"):
             grant.settings_evidence()
+
+    def test_live_surface_reads_require_order_lock_and_absence(self):
+        self.lambda_desktop = True
+        grant = self.index_grant("live")
+        with self.assertRaises(ValueError):
+            grant.surface_request("surface:get")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        for channel, name, asset in (("surface:get", "desktop-surface.json", SESSION[1]),
+                                     ("surface:open-layout", "lambda-layout.json", SESSION[0])):
+            path = "/state/" + name
+            with self.assertRaises(ValueError):
+                grant.surface_request(channel)
+            self.http_request(grant, channel)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(asset, 2097152)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token + 1)
+            self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, "/state/user.json")
+            (self.state / name).symlink_to("missing")
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            (self.state / name).unlink()
+            self.assertEqual(grant.request(EXISTS, path), (0, ""))
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            self.http_response(grant)
+            self.http_request(grant)
+            grant.index_snapshot(asset, 2097152)
+            self.http_response(grant)
+        self.http_request(grant)
+        grant.index_snapshot("assets/font-abcdefgh.ttf", 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        for name in ("desktop-surface.json", "lambda-layout.json"):
+            entry = self.state / name
+            entry.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, name):
+                grant.settings_evidence()
+            entry.unlink()
+
+    def test_lambda_requires_fresh_profile_and_get_before_layout(self):
+        with TemporaryDirectory() as tmp, StateGrant(Path(tmp), "live") as grant, self.assertRaises(ValueError):
+            grant.prepare_index(INDEX_SETUP, session=SESSION, lambda_desktop=True)
+        self.lambda_desktop = True
+        grant = self.index_grant("live")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        with self.assertRaisesRegex(ValueError, "unexpected live surface request"):
+            self.http_request(grant, "surface:open-layout")
+        grant.surface_request("surface:get")
+        for name in ("surface:get", "surface:open-layout", "surface:commit-layout"):
+            with self.assertRaises(ValueError):
+                grant.surface_request(name)
 
     def test_profile_precondition_cannot_be_added_to_a_server_session(self):
         with StateGrant(self.parent, "session") as grant, self.assertRaises(ValueError):

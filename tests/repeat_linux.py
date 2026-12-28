@@ -22,6 +22,11 @@ BODY = b"antimatter-next"
 INDEX_LIMIT = 2048
 ASSET_LIMIT = 2 * 1024 * 1024
 INDEX_MTIME_NS = 1_700_000_000_000_000_000
+SURFACE_BODIES = {
+    "surface:get": b'{"ok":true,"result":"lambda"}',
+    "surface:open-layout": b'{"ok":true,"result":{"version":0,"values":{}}}',
+}
+SURFACE_FILES = ["/state/desktop-surface.json", "/state/lambda-layout.json"]
 
 
 def _snapshot(path):
@@ -74,6 +79,14 @@ def _targets(asset, members, *, live=False):
             or len(set(members)) != len(members) or (not live and members != sorted(members))):
         raise ValueError("Expected ordered distinct Linux renderer assets")
     return (None, *(_member(name, live=live) for name in members))
+
+
+def _static_members(order):
+    """Exclude the two guest POSTs when staging files, keeping their live order on the wire."""
+    if (type(order) is not list or not 3 <= len(order) <= 21 or any(type(n) is not str for n in order)
+            or [name for name in order if name in SURFACE_BODIES] != list(SURFACE_BODIES)):
+        raise ValueError("Expected surface:get followed by surface:open-layout")
+    return [name for name in order if name not in SURFACE_BODIES]
 
 
 def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False, first_run_profile=False):
@@ -137,14 +150,18 @@ def _request(port, path, request, limit):
     return client_port, fields, body, response
 
 
+def _post(port, channel):
+    payload = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode()
+    host = f"{HOST}:{port}"
+    return (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+            "Connection: close\r\n\r\n").encode("ascii") + payload
+
+
 def _bridge(port, channel):
     if channel not in ("setup:get", "user:get"):
         raise ValueError("Expected a first-run read")
-    payload = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode()
-    host = f"{HOST}:{port}"
-    request = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
-               f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
-               "Connection: close\r\n\r\n").encode("ascii") + payload
+    request = _post(port, channel)
     _, fields, body, _ = _request(port, "/api/bridge", request, 4096 + 1024)
     if (len(body) > 4096 or fields.get(b"content-type") not in
             ([b"application/json"], [b"application/json; charset=utf-8"])):
@@ -156,10 +173,28 @@ def _bridge(port, channel):
     return {"status": 200, "value": reply["result"], "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _require_no_profile(root):
+def _require_no_profile(root, lambda_desktop=False):
     # Include symlinks with missing targets. No entry may be published by a read.
-    if os.path.lexists(root / "state/user.json"):
-        raise ValueError("Linux unexpectedly published user.json")
+    for path in ["/state/user.json", *(SURFACE_FILES if lambda_desktop else ())]:
+        if os.path.lexists(root / path.lstrip("/")):
+            raise ValueError(f"Linux unexpectedly published {path}")
+
+
+def _wire_receipt(client_port, request, response, body):
+    return {"client_port": client_port, "status": 200, "client_eof": True,
+            "request_bytes": len(request), "request_sha256": sha256(request).hexdigest(),
+            "response_bytes": len(response), "response_sha256": sha256(response).hexdigest(),
+            "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
+
+
+def _surface_exchange(port, name):
+    if name not in SURFACE_BODIES:
+        raise ValueError("Unknown Lambda desktop read")
+    request = _post(port, name)
+    client_port, fields, body, response = _request(port, "/api/bridge", request, 1024)
+    if body != SURFACE_BODIES[name] or fields.get(b"content-type") != [b"application/json"]:
+        raise ValueError(f"Unexpected Linux {name} response")
+    return dict(_wire_receipt(client_port, request, response, body), channel=name, value=json.loads(body)["result"])
 
 
 def _exchange(port, *, index=None, asset=None, live=False):
@@ -182,13 +217,11 @@ def _exchange(port, *, index=None, asset=None, live=False):
                 or fields.get(b"etag") != [b'"' + sha256(expected).hexdigest().encode("ascii") + b'"']
                 or fields.get(b"last-modified") != [modified]):
             raise ValueError(f"Unexpected Linux {path} metadata")
-    return {"client_port": client_port, "status": 200, "client_eof": True,
-            "request_bytes": len(request), "request_sha256": sha256(request).hexdigest(),
-            "response_bytes": len(response), "response_sha256": sha256(response).hexdigest(),
-            "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
+    return _wire_receipt(client_port, request, response, body)
 
 
-def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False):
+def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
+         lambda_desktop=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -207,12 +240,15 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
     if renderer:
-        requests = [(name, read_renderer(directory, name, live=live))
-                    for name in _targets(asset, members, live=live)]
+        static = _static_members(members) if lambda_desktop else members
+        targets = _targets(asset, static, live=live)
+        bodies = {name: read_renderer(directory, name, live=live) for name in targets}
+        order = (None, *members) if lambda_desktop else targets
+        requests = [(name, bodies.get(name)) for name in order]
     command = [linux / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", data / "server.nil", "--"]
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
     if first_run_profile:
-        _require_no_profile(root)
+        _require_no_profile(root, lambda_desktop)
         if os.path.lexists(root / "state/setup.json"):
             raise ValueError("Expected an unseeded first-run Linux profile")
     process = subprocess.Popen(command, env=env, stdout=sys.stderr)
@@ -230,14 +266,20 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                 raise TimeoutError("Linux listener unavailable")
             time.sleep(0.1)
         options = {"live": True} if live else {}
-        exchanges = [_exchange(port, index=body, asset=name, **options) for name, body in requests]
+        exchanges = []
+        for name, body in requests:
+            if lambda_desktop and name in SURFACE_BODIES:
+                exchanges.append(_surface_exchange(port, name))
+                _require_no_profile(root, lambda_desktop)
+            else:
+                exchanges.append(_exchange(port, index=body, asset=name, **options))
         result = {"pid": process.pid, "port": port, "exchanges": exchanges}
         if first_run_profile:
-            _require_no_profile(root)
+            _require_no_profile(root, lambda_desktop)
             result["bridge"] = {}
             for channel in ("setup:get", "user:get"):
                 result["bridge"][channel] = _bridge(port, channel)
-                _require_no_profile(root)
+                _require_no_profile(root, lambda_desktop)
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if not renderer and len({e["response_sha256"] for e in exchanges}) != 1:
@@ -248,13 +290,17 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
         process.wait(timeout=5)
 
 
-def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False):
+def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
+                lambda_desktop=False):
     """Repeat on a shared profile, or replay a single live WebView launch in browser order."""
+    if lambda_desktop and not first_run_profile:
+        raise ValueError("Lambda desktop requires first-run profile reads")
+    static = _static_members(members) if lambda_desktop else members
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live else ("fresh", "restart")
     if asset is not None or members is not None or live:
-        _targets(asset, members, live=live)
+        _targets(asset, static, live=live)
         if setup is None:
             raise ValueError("Renderer assets require a setup fixture")
     linux = linux.resolve(strict=True)
@@ -273,7 +319,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             path.mkdir(mode=0o700)
         snapshots = {}
         if setup is not None:
-            snapshots = _seed_renderer(root, linux, setup, asset=asset, members=members, live=live,
+            snapshots = _seed_renderer(root, linux, setup, asset=asset, members=static, live=live,
                                        first_run_profile=first_run_profile)
         env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "ANTIMATTER_KEYRING": "off", **paths}
         runs = []
@@ -281,7 +327,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         for phase, port in zip(phases, ports, strict=True):
             mode = "--renderer-worker" if setup is not None else "--worker"
             if first_run_profile:
-                mode = "--profile-worker"
+                mode = "--lambda-worker" if lambda_desktop else "--profile-worker"
             elif members is not None:
                 mode = "--live-worker" if live else "--session-worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
@@ -310,11 +356,13 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             published = generation[-1]
             result = json.loads(output)
             if first_run_profile:
-                _require_no_profile(root)
+                _require_no_profile(root, lambda_desktop)
                 seed = root / "state/setup.json"
                 if not stat.S_ISREG(seed.lstat().st_mode) or seed.read_bytes() != setup:
                     raise ValueError("Linux first-run setup differs from the guest default")
                 result["user_json_absent"] = True
+                if lambda_desktop:
+                    result["surface_files_absent"] = SURFACE_FILES.copy()
             runs.append({"phase": phase, **result,
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
             if phase == "fresh":
@@ -325,9 +373,11 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker"):
+    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker", "--lambda-worker"):
+        mode = sys.argv[1]
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
-                              live=sys.argv[1] != "--session-worker", first_run_profile=sys.argv[1] == "--profile-worker")))
+                              live=mode != "--session-worker", first_run_profile=mode in ("--profile-worker", "--lambda-worker"),
+                              lambda_desktop=mode == "--lambda-worker")))
     elif len(sys.argv) == 5 and sys.argv[1] == "--renderer-worker":
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, asset=sys.argv[4])))
     elif len(sys.argv) == 4 and sys.argv[1] in ("--worker", "--renderer-worker"):

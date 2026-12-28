@@ -43,7 +43,7 @@ def _unique(pairs):
     return obj
 
 
-def _read(client, host, setup, profile=None):
+def _read(client, host, setup, profile=None, guest_reads=()):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
 
@@ -101,6 +101,9 @@ def _read(client, host, setup, profile=None):
         return None
     if profile is not None and query == {"channel": "user:get", "args": []}:
         return _PROFILE
+    for channel in guest_reads:
+        if query == {"channel": channel, "args": []}:
+            return channel
     raise ValueError("unavailable bridge request")
 
 
@@ -125,6 +128,7 @@ class Renderer:
         if "index.html" not in self._files or not self._files["index.html"][1]:
             raise ValueError("missing renderer entry")
         self._setup = self._profile = None
+        self._guest_reads = ()
         self._profile_requests = 0
         self._bridge_sha256 = {}
         if setup is not None:
@@ -197,20 +201,20 @@ class Renderer:
             self._pool.submit(self._serve, client)
         self._listener.close()
 
-    def _static(self, client, name):
+    def _dispatch(self, client, name):
         return self._files[name]
 
     def _serve(self, client):
         status = None
         try:
             try:
-                name = _read(client, self._host, self._setup, self._profile)
+                name = _read(client, self._host, self._setup, self._profile, self._guest_reads)
                 if name is None:
                     mime, data = "application/json", self._setup
                 elif name is _PROFILE:
                     mime, data = "application/json", self._profile
                 else:
-                    resource = self._static(client, name)
+                    resource = self._dispatch(client, name)
                     if resource is None:  # The live guest owned this response.
                         return
                     mime, data, digest = resource

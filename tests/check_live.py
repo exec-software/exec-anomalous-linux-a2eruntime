@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Compare a live guest WebView with Linux, including v17 first-run bridge reads."""
+"""Compare live guest WebView traffic, first-run defaults and Lambda desktop reads with Linux."""
 
 import argparse
 from hashlib import sha256
@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from check_repeat import check_launch, check_snapshot, compare_sockets, default_bytes, reliquary, require, setup_bytes
-from repeat_linux import check_linux, read_renderer
+from repeat_linux import SURFACE_BODIES, SURFACE_FILES, check_linux, read_renderer
 
 
 GUEST_FILES = (
@@ -193,7 +193,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
     renderer = guest["renderer"]
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
-    if policy.get("schema") == "a2e.linux.probe.v17":
+    surface = policy.get("schema") == "a2e.linux.probe.v18"
+    if surface or policy.get("schema") == "a2e.linux.probe.v17":
         require(signed["bridge"] == ["setup:get", "user:get"]
                 and signed.get("profile_function") == "antimatter__preferences__default_profile"
                 and profile is not None and "profile" in guest and guest["live_server"].get("user_json_absent") is True,
@@ -212,14 +213,28 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
                 and "profile" not in guest and "profile_requests" not in renderer and "bridge_sha256" not in renderer,
                 "unexpected profile read in v16")
     order = renderer["order"]
-    require(type(order) is list and order[:1] == ["index.html"] and sorted(order[1:]) == policy["live"]["members"]
-            and len(order) == policy["live"]["clients"] and set(order) == set(files)
+    require(type(order) is list and all(type(name) is str for name in order)
+            and order[:1] == ["index.html"] and len(order) == signed["clients"], "wrong live renderer order")
+    responses = dict(files)
+    if surface:
+        expected = dict(channels=list(SURFACE_BODIES), method="POST", path="/api/bridge",
+                        max_bytes=256, response_limit=1024, missing=SURFACE_FILES)
+        require(reliquary.canonical(signed.get("guest_bridge")) == reliquary.canonical(expected)
+                and guest["live_server"].get("surface_files_absent") == SURFACE_FILES
+                and [name for name in order if name in SURFACE_BODIES] == list(SURFACE_BODIES),
+                "wrong Lambda desktop reads or state")
+        responses.update(SURFACE_BODIES)
+    else:
+        require("guest_bridge" not in signed and "surface_files_absent" not in guest["live_server"],
+                "unexpected Lambda desktop reads")
+    require(sorted(name for name in files if name != "index.html") == signed["members"]
+            and sorted(order) == sorted(responses)
             and renderer["files"] == {name: sha256(body).hexdigest() for name, body in files.items()},
             "wrong live renderer order or body digests")
     require(all(type(renderer[k]) is int for k in ("bytes", "requests", "setup_requests", "rejected"))
             and renderer["setup_requests"] > 0 and renderer["rejected"] >= 0, "invalid renderer counters")
     replies = renderer["setup_requests"] + profile_requests
-    delivered = sum(map(len, files.values())) + len(setup_body) * renderer["setup_requests"] + profile_bytes
+    delivered = sum(map(len, responses.values())) + len(setup_body) * renderer["setup_requests"] + profile_bytes
     require(renderer["requests"] == len(order) + replies + renderer["rejected"] <= 512
             and renderer["bytes"] == delivered, "wrong live renderer transfer counts")
     address = f"http://127.0.0.1:{port}/"
@@ -231,18 +246,20 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
     server_times = guest["live_server"]["anpg"]["monotonic_ms"]
     require(server_times[0] <= guest["anpg"]["monotonic_ms"][0] <= server_times[-1],
             "server and WebView clocks do not overlap")
-    return {name: files[name] for name in order[1:]}
+    return {name: responses[name] for name in order[1:]}
 
 
-def check(pair, *, first_run_profile=False):
+def check(pair, *, first_run_profile=False, lambda_desktop=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
-    v17 = policy.get("schema") == "a2e.linux.probe.v17"
-    require(v17 or policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
-    require(v17 or not first_run_profile, "package with --first-run-profile first")
+    surface = policy.get("schema") == "a2e.linux.probe.v18"
+    fresh = surface or policy.get("schema") == "a2e.linux.probe.v17"
+    require(fresh or policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
+    require(fresh or not first_run_profile, "package with --first-run-profile first")
+    require(surface or not lambda_desktop, "package with --lambda-desktop first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -261,7 +278,7 @@ def check(pair, *, first_run_profile=False):
         stage_guest(bundle, minimal)
         setup = setup_bytes(minimal, minimal / image.name, report, folder)
         profile = None
-        if v17:
+        if fresh:
             profile = default_bytes(minimal, minimal / image.name, report, folder, policy["live"]["profile_function"])
         guest = run_webview(minimal, minimal / image.name)
     server = guest["live_server"]
@@ -271,14 +288,18 @@ def check(pair, *, first_run_profile=False):
     assets = check_desktop(guest, receipt, report, files, setup, port, profile=profile)
     index = files["index.html"]
     check_snapshot(server, policy["live"], index, setup, assets=assets)
-    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True, first_run_profile=v17)
+    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True,
+                           first_run_profile=fresh, lambda_desktop=surface)
     require(control["phase"] == "fresh" and server["settings"]["published_sha256"] == control["settings_sha256"]
             and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
     compare_sockets(rows, control, index=index, assets=assets)
     scope = "live renderer static HTTP responses"
-    if v17:
+    if fresh:
         compare_bridge(control, setup, profile)
         scope += " and first-run setup:get and user:get replies"
+    if surface:
+        require(control.get("surface_files_absent") == SURFACE_FILES, "Linux published Lambda desktop state")
+        scope += " plus guest surface:get and surface:open-layout HTTP responses"
     return {"matches_linux": True, "scope": scope,
             "guest_bundle_files": list(GUEST_FILES), "reliquary": receipt, "guest": guest, "linux": control}
 
@@ -286,6 +307,8 @@ def check(pair, *, first_run_profile=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
-    parser.add_argument("--first-run-profile", action="store_true", help="require signed v17 first-run reads")
+    parser.add_argument("--first-run-profile", action="store_true", help="require signed v17 or later first-run reads")
+    parser.add_argument("--lambda-desktop", action="store_true", help="require signed v18 Lambda desktop reads")
     args = parser.parse_args()
-    print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile), indent=2))
+    print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
+                           lambda_desktop=args.lambda_desktop), indent=2))

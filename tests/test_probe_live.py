@@ -23,6 +23,16 @@ PROFILE = '{"name":"","pronouns":"","about":"","updatedAt":0}'
 USER_GET = b'{"channel":"user:get","args":[]}'
 
 
+SURFACE = {
+    "surface:get": b'{"ok":true,"result":"lambda"}',
+    "surface:open-layout": b'{"ok":true,"result":{"version":0,"values":{}}}',
+}
+
+
+def query(name):
+    return json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+
+
 def start(listener):
     handle, _ = listener.listen("127.0.0.1", listener.port, 512)
     listener.set_blocking(handle, False)
@@ -51,12 +61,20 @@ def exchange(listener, name, *, bad=None):
     length = net("receive", peer, 65536)
     wire = net("received")
     path = "/" if name == "index.html" else "/" + name
-    if (wire != f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{listener.port}\r\nConnection: close\r\n\r\n"
-            or len(wire) != length or listener.names[listener.slot] != name):
+    host = f"127.0.0.1:{listener.port}"
+    if name in SURFACE:
+        data = query(name)
+        expected = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+                    f"Connection: close\r\n\r\n{data.decode()}")
+        body, mime = SURFACE[name], "application/json"
+    else:
+        expected = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        body = FILES[name]
+        mime = {SCRIPT: "text/javascript; charset=utf-8", FONT: "font/ttf"}.get(name, "text/html; charset=utf-8")
+    if wire != expected or len(wire) != length or listener.names[listener.slot] != name:
         raise AssertionError("wrong browser request")
     net("next_ready")
-    body = FILES[name]
-    mime = {SCRIPT: "text/javascript; charset=utf-8", FONT: "font/ttf"}.get(name, "text/html; charset=utf-8")
     payload = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nContent-Type: {mime}\r\n"
                "X-From-Guest: yes\r\nConnection: close\r\n\r\n").encode() + body
     net("send_some", peer, payload=bad or payload)
@@ -140,6 +158,8 @@ class LiveTests(unittest.TestCase):
                     self.assertEqual(request(server, path)[0], 200)
                 reply = setup_request(server)
                 self.assertEqual(reply[0], 200)
+                for name in SURFACE:
+                    self.assertEqual(setup_request(server, query(name))[0], 403)
                 for rejected in (b'{"channel":"user:set","args":[]}', b'{"channel":"user:get","args":[1]}',
                                  b'{"channel":"user:get","args":[],"extra":true}',
                                  b'{"channel":"user:get","args":[],"channel":"setup:get"}'):
@@ -153,13 +173,68 @@ class LiveTests(unittest.TestCase):
             if enabled:
                 record = server.receipt()
                 self.assertEqual((record["profile_requests"], record["setup_requests"], record["rejected"]),
-                                 (2, 1, 5))
+                                 (2, 1, 7))
                 self.assertEqual(record["bytes"], sum(map(len, FILES.values())) + len(reply[2]) + 2 * len(body))
                 self.assertEqual(record["bridge_sha256"], {"setup:get": sha256(reply[2]).hexdigest(),
                                                            "user:get": sha256(body).hexdigest()})
                 server.server["user_json_absent"] = False
             with self.assertRaisesRegex(ValueError, "missing fresh profile evidence"):
                 server.receipt()
+
+    def test_guest_handles_both_reads_in_browser_order(self):
+        order = ["index.html", "surface:get", SCRIPT, "surface:open-layout", FONT]
+
+        def launch(listener):
+            start(listener)
+            for name in order:
+                exchange(listener, name)
+            self.assertTrue(listener.complete)
+            return {"user_json_absent": True, "surface_files_absent":
+                    ["/state/desktop-surface.json", "/state/lambda-layout.json"]}
+
+        with self.assertRaises(ValueError):
+            LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, lambda_desktop=True)
+        with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_desktop=True) as server:
+            self.assertEqual(setup_request(server, query("surface:get"))[0], 403)
+            self.assertEqual(request(server)[0], 200)
+            for data in (query("surface:open-layout"), query("surface:set"), query("surface:save-layout"),
+                         b'{"channel":"surface:get","args":[1]}', b'{"channel":"surface:get","args":[],"k":0}'):
+                self.assertEqual(setup_request(server, data)[0], 403)
+            self.assertEqual(setup_request(server, query("surface:get"), Origin="http://other")[0], 403)
+            for name, asset in zip(SURFACE, (SCRIPT, FONT)):
+                status, headers, body = setup_request(server, query(name), Cookie="not-forwarded")
+                self.assertEqual((status, headers["X-From-Guest"], body), (200, "yes", SURFACE[name]))
+                self.assertEqual(setup_request(server, query(name))[0], 403)
+                self.assertEqual(request(server, "/" + asset)[0], 200)
+            bridge = [setup_request(server)[2], setup_request(server, USER_GET)[2]]
+        record = server.receipt()
+        self.assertEqual(record["order"], order)
+        self.assertEqual(record["rejected"], 9)
+        self.assertEqual(set(record["files"]), set(FILES))
+        self.assertEqual(record["bytes"], sum(map(len, (*FILES.values(), *SURFACE.values(), *bridge))))
+        server.server.pop("surface_files_absent")
+        with self.assertRaisesRegex(ValueError, "missing surface evidence"):
+            server.receipt()
+
+    def test_wrong_surface_reply_never_reaches_browser(self):
+        name = "surface:get"
+        good = (b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nContent-Type: application/json\r\n\r\n" + SURFACE[name])
+
+        def launch(listener):
+            start(listener)
+            exchange(listener, "index.html")
+            exchange(listener, name, bad=bad)
+
+        for bad in (good.replace(b"lambda", b"legacy"), good.replace(b"200", b"401"),
+                    good.replace(b"application/json", b"text/plain"), good.replace(b"29", b"30"),
+                    good.replace(b"200 OK", b"200 OK\r\nContent-Type: application/json"),
+                    good.replace(b"200 OK", b"200 OK\r\nX-Data: " + b"x" * 1024)):
+            server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_desktop=True)
+            with self.subTest(header=bad[:72]), self.assertRaises(ValueError), server:
+                self.assertEqual(request(server)[0], 200)
+                with self.assertRaises(RemoteDisconnected):
+                    setup_request(server, query(name))
+            self.assertEqual(server._order, ["index.html"])
 
     def test_bad_guest_response_is_never_replaced_or_forwarded(self):
         def launch(listener):

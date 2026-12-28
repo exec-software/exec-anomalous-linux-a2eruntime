@@ -40,6 +40,7 @@ INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
 FONT_NAME = b"assets/z-12345678.ttf"
+MAX_ASSETS = {f"name{i}": f"assets/file-{i:08d}.js".encode() for i in range(19)}
 ASSET = bytes(range(256)) * 8192
 
 
@@ -101,6 +102,24 @@ def health_turn(peer=PEER):
         (net_call("unwatch", peer), Exchange("net.unwatch", first=peer, value=1)),
         (net_call("close", peer), Exchange("net.close", first=peer, value=1)),
     ]
+
+
+def browser_turn(turn, request, snapshot=None):
+    """One guest peer, optionally reading a single signed static file."""
+    events = health_turn(PEER - turn)
+    events[14] = events[14][0], replace(events[14][1], value=len(request))
+    events[15] = events[15][0], replace(events[15][1], data=request)
+    if snapshot:
+        key, name = snapshot
+        events.insert(17, (index_read(name=key), replace(index_reply(), payload=name)))
+    return events[3:] if turn else events
+
+
+def bridge_post(name="surface:get", size=256):
+    body = json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+    header = b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nX-Test: "
+    tail = f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    return header.ljust(size-len(tail), b"x") + tail
 
 
 def health_program(turn):
@@ -176,7 +195,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
-              "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+              **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
     if types is not None:
@@ -211,7 +230,7 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        session = mode in ("session", "live")
+        session = mode in ("session", "live", "lambda")
         asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
@@ -479,9 +498,76 @@ class CatalogGateTests(unittest.TestCase):
                 self.invoke(body, *replies, mode="live", session_names=names,
                             corrupt=choose_slots(*slots), failure=15)
 
+    def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
+        padding = op("LABEL", "pad")
+        for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240)):
+            with self.subTest(mode=mode):
+                # The return instruction is appended by edition().
+                body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
+                self.assertEqual(self.invoke(body, mode=mode), 1)
+                self.invoke([padding, *body], mode=mode, failure=12)
+        main = [padding] * 10237 + [op("CALL", "helper", "0"), op("PUSH_CONST", "1")]
+        for total in (16384, 16385):
+            helper = function("helper", *([padding] * (total - 10240 - 1)), op("RET"))
+            with self.subTest(total=total):
+                if total == 16384:
+                    self.assertEqual(self.invoke(main, helpers=(helper,), mode="lambda"), 1)
+                else:
+                    self.invoke(main, helpers=(helper,), mode="lambda", failure=12)
+
+    def test_lambda_surface_reads_interleave_with_static_files_at_full_capacity(self):
+        # The table contains 20 static slots. The two POSTs have no filename
+        # and use the last two bits without weakening the live GET order.
+        names = (b"index.html", *MAX_ASSETS.values())
+        turns = browser_turn(0, b"GET /".ljust(128), ("index", names[0]))
+        turns += browser_turn(1, bridge_post())
+        slots = [0, 20]
+        for slot in range(19, 0, -1):
+            turns += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+            slots.append(slot)
+        turns += browser_turn(len(slots), bridge_post("surface:open-layout"))
+        slots.append(21)
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="lambda",
+                                     session_names=names, corrupt=choose_slots(*slots)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="lambda",
+                    session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_lambda_post_slots_are_ordered_one_use_and_method_bound(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        # End at the invalid net.received reply. Oversized POSTs must
+        # already have failed one step earlier at net.receive.
+        for events, slots in ((browser_turn(0, bridge_post())[:16], (2,)),
+                              (first + second[:13], (0, 3)),
+                              (first + second[:13], (0, 4)),
+                              (first + second + browser_turn(2, bridge_post())[:13], (0, 2, 2)),
+                              (first + browser_turn(1, bridge_post(size=257))[:12], (0,)),
+                              (first + browser_turn(1, b"GET /".ljust(129))[:13], (0, 1)),
+                              (first + browser_turn(1, b"POST /api/bridge HTTP/1.1")[:13], (0, 1)),
+                              (first + browser_turn(1, b"GET /")[:13], (0, 2)),
+                              (first + browser_turn(1, b"POST /wrong HTTP/1.1")[:13], (0, 2))):
+            with self.subTest(slots=slots, reply=events[-1][1].data[:24]):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="lambda", corrupt=choose_slots(*slots), failure=15)
+        for mode in ("live", "session"):
+            body, replies = health_program(first + second[:12])
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0), failure=15)
+
+    def test_lambda_only_a_post_can_send_without_reading_the_matching_snapshot(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        body, replies = health_program(first + second[:14])
+        for wrong in (index_read(), index_read(name="asset"), net_call("send_some", PEER - 1, "oversize", 0)):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2), failure=15)
+        third = browser_turn(2, b"GET /" + ASSET_NAME)
+        body, replies = health_program(first + second + third[:14])
+        for wrong in (index_read(), third[14][0]):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2, 1), failure=15)
+
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
-        for mode in ("session", "live"):
+        for mode in ("session", "live", "lambda"):
             self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
             self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
             for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
@@ -495,7 +581,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_session_service_count_includes_non_network_operations(self):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
-        for mode in ("session", "live"):
+        for mode in ("session", "live", "lambda"):
             self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
             self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
@@ -606,7 +692,8 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("live", 1920, 288), ("session", 1920, 288), ("asset", 192, 288),
+        for mode, count, limit in (("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
+                                   ("asset", 192, 288),
                                    ("index", 192, 288), ("repeat", 192, 288),
                                    ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
@@ -837,7 +924,7 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
-                            ("session", 51200), ("live", 51200)):
+                            ("session", 51200), ("live", 51200), ("lambda", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -853,7 +940,7 @@ class CatalogGateTests(unittest.TestCase):
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
-                            ("session", 3276800), ("live", 3276800)):
+                            ("session", 3276800), ("live", 3276800), ("lambda", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -862,7 +949,8 @@ class CatalogGateTests(unittest.TestCase):
         def array(size):
             return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
-        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240), ("session", 32768), ("live", 32768)):
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
+                            ("session", 32768), ("live", 32768), ("lambda", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

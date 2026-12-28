@@ -103,6 +103,7 @@ _HTTP_RESPONSE = tuple((op, "") for op in (
     "std_time.now", "net.send_some", "std_time.now",
     "net.unwatch", "net.close", *(("std_time.now",) * 5),
 ))
+_SURFACE_FILES = {"surface:get": "desktop-surface.json", "surface:open-layout": "lambda-layout.json"}
 _HEALTH_EXCHANGE = _HTTP_REQUEST + _HTTP_RESPONSE
 _HEALTH_STEPS = _PROFILE_STEPS + _HEALTH_EXCHANGE
 _REPEAT_STEPS = _HEALTH_STEPS + _HEALTH_EXCHANGE
@@ -287,6 +288,7 @@ class StateGrant:
         self._members = None
         self._pending_reads = set()
         self._fresh_profile = False
+        self._surface = None
         self._renderer_steps = None
 
     @property
@@ -366,14 +368,17 @@ class StateGrant:
         child._members = self._members
         return child
 
-    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False):
+    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False, lambda_desktop=False):
         """Seed the signed default once. The guest can only test its existence."""
         if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
         if fresh_profile and self._scenario != "live":
             raise ValueError("fresh profile requires a live session")
+        if lambda_desktop and not fresh_profile:
+            raise ValueError("Lambda requires a fresh profile")
         self._fresh_profile = fresh_profile
+        self._surface = list(_SURFACE_FILES) if lambda_desktop else None
         if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
             raise ValueError("unexpected renderer asset")
         if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
@@ -402,7 +407,9 @@ class StateGrant:
         if self._scenario == "live":
             self._pending_reads = set(members)
         steps = list(_PROFILE_STEPS)
-        for i, name in enumerate(members):
+        # The two POSTs can arrive between static files. Bind their
+        # settings reads to the actual turns at net.received.
+        for i, name in enumerate((*members, *(self._surface or ()))):
             steps.extend(_HTTP_REQUEST)
             if i == 0:
                 steps.extend(_RENDERER_SETUP)
@@ -419,12 +426,13 @@ class StateGrant:
         if self._fresh_profile:
             # A link, a directory or an inaccessible entry cannot stand in
             # for the missing regular file required by the fresh fallback.
-            try:
-                os.stat("user.json", dir_fd=self._state, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                raise ValueError("unexpected user profile in fresh state")
+            names = ("user.json",) if self._surface is None else ("user.json", *_SURFACE_FILES.values())
+            for name in names:
+                try:
+                    os.stat(name, dir_fd=self._state, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError(f"unexpected user profile in fresh state at {name}")
         witness, expected = self._setup
         fd = os.open("setup.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
         try:
@@ -736,6 +744,11 @@ class StateGrant:
             raise ValueError("outside locked settings grant")
 
     def settings_lock_held(self, token: int) -> tuple[int, str]:
+        if self._surface is not None and self.engine_active:
+            if type(token) is not int or token != self._settings_token:
+                raise ValueError("wrong surface settings lock")
+            self._relay_request("file.file_lock_is_held", "")
+            return 1, ""
         if (self._relay_step is not None or type(token) is not int or token != self._settings_token
                 or self._catalog_phase not in ("encode-migration", "migrated", "reopened")):
             raise ValueError("unexpected settings lock query")
@@ -830,6 +843,23 @@ class StateGrant:
             value = "file" if path == "/state/setup.json" else "missing"
         self._relay_step += 1
         return value, ""
+
+    def surface_request(self, channel):
+        """Bind this turn to a single ordered guest read instead of a file snapshot."""
+        if (not self._surface or channel != self._surface[0] or not self.engine_active
+                or "index.html" in self._pending_reads):
+            raise ValueError("unexpected live surface request")
+        self._require_relay()
+        self._verify_setup()
+        steps = self._renderer_steps
+        cursor = self._relay_step - _AFTER_SEARCH
+        target = cursor + len(_HTTP_REQUEST) - _HTTP_REQUEST.index(("net.received", "")) - 1
+        if (steps[cursor - 1:cursor] != (("net.received", ""),)
+                or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
+            raise ValueError("surface read outside guest request")
+        reads = (("file.file_lock_is_held", ""), ("file.exists", "/state/" + _SURFACE_FILES[channel]))
+        self._renderer_steps = steps[:target] + reads + steps[target+1:]
+        self._surface.pop(0)
 
     def index_snapshot(self, child, limit):
         if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
@@ -929,7 +959,7 @@ class StateGrant:
             raise ValueError("settings checksum mismatch")
         if self._scenario in _INDEX_SCENARIOS:
             self._verify_setup()
-            if self._scenario == "live" and self._pending_reads:
+            if self._scenario == "live" and (self._pending_reads or self._surface):
                 raise ValueError("incomplete live renderer session")
         if self._scenario in _RELAY_SCENARIOS:
             self._require_relay()

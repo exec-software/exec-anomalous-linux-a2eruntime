@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from repeat_linux import check_linux, read_renderer
+from repeat_linux import SURFACE_BODIES, SURFACE_FILES, check_linux, read_renderer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a2e import reliquary
@@ -59,15 +59,27 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None):
     step("watch", 1, listener, 1)
     endpoints = set()
     for peer, linux, (name, body) in zip(handles[1:], reference["exchanges"], requests, strict=True):
-        path = "/" + (name or "") if body is not None else "/healthz"
-        request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        if name in SURFACE_BODIES:
+            payload = '{"channel":"' + name + '","args":[]}'
+            request = (f"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+                       f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+                       f"Connection: close\r\n\r\n{payload}")
+            require(len(request) <= 256 and linux.get("channel") == name and body == SURFACE_BODIES[name]
+                    and reliquary.canonical(linux.get("value")) == reliquary.canonical(json.loads(body)["result"]),
+                    "wrong Linux desktop bridge exchange")
+            limit = 1024
+        else:
+            require("channel" not in linux and "value" not in linux, "unexpected Linux bridge response")
+            path = "/" + (name or "") if body is not None else "/healthz"
+            request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            limit = (2 << 20) + 1024 if name else 2816
         require(linux["client_eof"] is True and linux["status"] == 200
                 and linux["request_bytes"] == len(request)
                 and linux["request_sha256"] == sha256(request.encode("ascii")).hexdigest(),
                 "Linux request or connection close mismatch")
         if body is not None:
             require(linux["body_bytes"] == len(body) and linux["body_sha256"] == sha256(body).hexdigest()
-                    and len(body) < linux["response_bytes"] <= ((2 << 20) + 1024 if name else 2816),
+                    and len(body) < linux["response_bytes"] <= limit,
                     "wrong Linux renderer response")
         step("wait", 1, timeout_ms=100)
         step("next_ready", listener * 8 + 1)
@@ -144,6 +156,44 @@ def check_launch(run, scenario, receipt, report):
     return network(run, signed["clients"])
 
 
+def check_lambda_services(events, order):
+    """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
+    begin = next((i for i, row in enumerate(events) if row["operation"] == "net.wait"), None)
+    require(begin is not None, "missing guest HTTP phase")
+    locks = [row["value"] for row in events[:begin] if row["operation"] == "file.acquire_file_lock"
+             and row.get("path") == "/state/dimension-settings/settings.lock" and row["error"] == ""]
+    require(len(locks) == 1 and type(locks[0]) is int and locks[0] > 0, "missing guest settings lock")
+    held = dict(operation="file.file_lock_is_held", handle=locks[0], value=1, error="")
+    missing = [dict(operation="file.exists", path=path, value=0, error="") for path in SURFACE_FILES]
+    probes = [row for row in events if row.get("path") in SURFACE_FILES]
+    require(reliquary.canonical(probes) == reliquary.canonical(missing), "unexpected Lambda file access")
+    clock = "std_time.now"
+    request = ["net.wait", "net.next_ready", "net.accept", "net.set_blocking", "net.set_no_delay", clock,
+               "net.peer_address", "net.watch", "net.accept", "net.next_ready", *([clock] * 6),
+               "net.wait", "net.next_ready", "net.receive", "net.received", clock, "net.next_ready", clock]
+    response = [clock, "net.send_some", clock, "net.unwatch", "net.close", *([clock] * 5)]
+    cursor = begin
+    for name in order:
+        reads = ["file.read_rooted_snapshot"]
+        if name == "index.html":
+            reads[:0] = ["file.inspect_rooted_directory", "file.probe_verified_rooted_path"]
+        elif name in SURFACE_BODIES:
+            reads = ["file.file_lock_is_held", "file.exists"]
+            offset = cursor + len(request)
+            expected = [held, missing[list(SURFACE_BODIES).index(name)]]
+            require(reliquary.canonical(events[offset:offset+2]) == reliquary.canonical(expected),
+                    f"wrong lock or state read for {name}")
+        operations = request + reads + response
+        rows = events[cursor:cursor+len(operations)]
+        require([row["operation"] for row in rows] == operations, f"incorrect HTTP service order for {name}")
+        cursor += len(operations)
+    require(cursor == len(events), "extra services after the final HTTP exchange")
+    for row in events[begin:]:
+        if row["operation"] == clock:
+            require(set(row) == {"operation", "value", "error"} and row["error"] == ""
+                    and type(row["value"]) is int and row["value"] > 0, "invalid HTTP wall clock")
+
+
 def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
     """Bind each read to its response and the one seeded setup decision."""
     require(run["setup"] == dict(bytes=len(setup), sha256=sha256(setup).hexdigest()), "wrong setup seed")
@@ -153,13 +203,21 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
         require(asset in policy["members"] and run["asset"] == asset and run["text_limit"] == policy["text_limit"],
                 "wrong asset selection or text limit")
     requests = [(asset or "index.html", index)]
-    if assets is not None:
-        order = sorted(assets) if policy.get("order") == "index-then-browser" else list(assets)
-        require(asset is None and order == policy["members"] and len(assets) + 1 == policy["clients"],
-                "wrong session sequence")
-        requests.extend(assets.items())
-    positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"]
     sends = [i for i, row in enumerate(events) if row["operation"] == "net.send_some"]
+    if assets is not None:
+        static = assets
+        if "guest_bridge" in policy:
+            order = ["index.html", *assets]
+            require([name for name in order if name in SURFACE_BODIES] == list(SURFACE_BODIES)
+                    and len(sends) == len(order), "incomplete Lambda desktop sequence")
+            check_lambda_services(events, order)
+            static = {name: data for name, data in assets.items() if name not in SURFACE_BODIES}
+            sends = [i for i, name in zip(sends, order, strict=True) if name not in SURFACE_BODIES]
+        names = sorted(static) if policy.get("order") == "index-then-browser" else list(static)
+        require(asset is None and names == policy["members"] and len(assets) + 1 == policy["clients"],
+                "wrong session sequence")
+        requests.extend(static.items())
+    positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"]
     require(len(positions) == len(requests) and sends == [i + 2 for i in positions],
             "expected one renderer snapshot per response")
     for i, (name, body) in zip(positions, requests, strict=True):
@@ -208,7 +266,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     policy = report["linux_probe"]
     require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13",
                                  "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16",
-                                 "a2e.linux.probe.v17"),
+                                 "a2e.linux.probe.v17", "a2e.linux.probe.v18"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None
