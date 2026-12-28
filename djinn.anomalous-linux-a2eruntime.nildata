@@ -9,6 +9,14 @@ object
     licenseFile is "LICENSE"
     packageFiles is an array
       item is "readme.md"
+      item is "seed.md"
+      item is "CONTRIBUTING.md"
+      item is "CONTRIBUTORS.md"
+      item is "a2e"
+      item is "native"
+      item is "scripts"
+      item is "tests"
+      item is "docs"
     end array
   end object
 end object
