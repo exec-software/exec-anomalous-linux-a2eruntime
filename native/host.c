@@ -224,7 +224,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--live-probe-fd");
+    int live = argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
+               argc > 2 && !strcmp(argv[1], "--live-probe-fd");
     int session = live || (argc > 2 && !strcmp(argv[1], "--session-probe-fd"));
     int asset = session || (argc > 2 && !strcmp(argv[1], "--asset-probe-fd"));
     int index_probe = argc > 2 && !strcmp(argv[1], "--index-probe-fd");
@@ -346,6 +347,9 @@ int main(int argc, char **argv) {
                        loopback ? PROBE_LOOPBACK : timed_probe ? PROBE_TIMED : PROBE_BASIC;
         PROBE_WIDE_LOCALS = wide_health || wide_movie;
         PROBE_LIVE = live;
+        unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
+        unsigned posts = live == PROBE_LAMBDA ? SURFACE_POSTS : 0;
+        *PROBE_NETWORK = (ProbeNetwork){gets + posts, ((1u << posts) - 1u) << gets, posts ? 256 : 128};
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }

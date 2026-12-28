@@ -4,6 +4,7 @@
 
 from copy import deepcopy
 from hashlib import sha256
+from itertools import combinations
 import json
 from pathlib import Path
 import tempfile
@@ -171,6 +172,60 @@ class LiveWebViewTests(unittest.TestCase):
             for channel, body in (("setup:get", SETUP), ("user:get", PROFILE))
         }
         return guest
+
+    def lambda_guest(self):
+        guest = self.first_run()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v18"
+        self.policy.update(clients=6, guest_bridge={
+            "channels": ["surface:get", "surface:open-layout"], "method": "POST", "path": "/api/bridge",
+            "max_bytes": 256, "response_limit": 1024,
+            "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+        })
+        guest["live_server"]["surface_files_absent"] = self.policy["guest_bridge"]["missing"].copy()
+        renderer = guest["renderer"]
+        renderer["order"] = ["index.html", CSS, "surface:get", SCRIPT, "surface:open-layout", FONT]
+        renderer["requests"] += 2
+        renderer["bytes"] += 29 + 46
+        return guest
+
+    def test_surface_posts_can_be_interleaved_but_never_substitute_for_files(self):
+        guest = self.lambda_guest()
+        renderer = guest["renderer"]
+        for a, b in combinations(range(1, 6), 2):
+            order = self.order.copy()
+            order.insert(a, "surface:get")
+            order.insert(b, "surface:open-layout")
+            renderer["order"] = order
+            with self.subTest(order=order):
+                result = self.verify(guest, profile=PROFILE)
+                self.assertEqual(list(result), order[1:])
+                self.assertEqual(result["surface:get"], b'{"ok":true,"result":"lambda"}')
+                self.assertEqual(result["surface:open-layout"], b'{"ok":true,"result":{"version":0,"values":{}}}')
+        for tail in (["surface:open-layout", "surface:get"], ["surface:get", "surface:get"],
+                     ["surface:get", "surface:set"], ["surface:get", FONT], ["surface:get"]):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                self.verify(dict(guest, renderer=dict(renderer, order=self.order + tail)), profile=PROFILE)
+        for changed in (dict(bytes=renderer["bytes"] - 75), dict(requests=renderer["requests"] - 2),
+                        dict(files=renderer["files"] | {"surface:get": "extra"}),
+                        dict(bridge_sha256=renderer["bridge_sha256"] | {"surface:get": "extra"})):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.verify(dict(guest, renderer=renderer | changed), profile=PROFILE)
+        guest["live_server"]["surface_files_absent"].reverse()
+        with self.assertRaises(ValueError):
+            self.verify(guest, profile=PROFILE)
+
+    def test_only_v18_accepts_the_exact_signed_surface_contract(self):
+        guest = self.lambda_guest()
+        signed = self.policy["guest_bridge"]
+        for change in (dict(max_bytes=257), dict(response_limit=2048), dict(method="GET"), dict(path="/bridge"),
+                       dict(missing=[]), dict(channels=["surface:get"]), dict(extra=True)):
+            self.policy["guest_bridge"] = signed | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.verify(guest, profile=PROFILE)
+        self.policy["guest_bridge"] = signed
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v17"
+        with self.assertRaises(ValueError):
+            self.verify(guest, profile=PROFILE)
 
     def test_profile_receipt_requires_v17_both_defaults_and_exact_transfer_counts(self):
         with self.assertRaises(ValueError):

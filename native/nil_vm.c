@@ -42,7 +42,7 @@ typedef struct {
     uint32_t depth, sp, used;
     uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received, slot;
     int64_t listener;
-    uint32_t global_count, cells_used, cell_limit, index_read, turn, clients;
+    uint32_t global_count, cells_used, cell_limit, send_state, turn, clients;
     Span current;
     Instruction *last;
     Value stack[STACK];
@@ -55,7 +55,7 @@ typedef struct {
     uint8_t *strings;
     uint32_t text_limit, served;
     Span reply[REPLY];
-    int64_t peers[SESSION_CLIENTS];
+    int64_t peers[SESSION_CLIENTS + SURFACE_POSTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
     /* Append the bounded text pool after the variable-size aggregate pool. */
     struct { Span name; Value value; uint32_t first, capacity; } cells[];
@@ -110,8 +110,9 @@ static int enter(Machine *m, Span name, uint32_t argc) {
         !nil_function(&m->db, name, &fn) || fn.params != argc || !fn.count || fn.count > CODE) return 0;
     Frame *f = &m->frames[m->depth];
     f->code = m->depth ? f[-1].code + f[-1].count : m->code;
+    uint32_t limit = PROBE_LIVE == PROBE_LAMBDA ? NIL_LAMBDA_FRAME_OPS : NIL_MAX_FRAME_OPS;
     if (fn.count > (uint32_t)(m->code + CODE - f->code) ||
-        !nil_decode(fn, f->code, NIL_MAX_FRAME_OPS)) return 0;
+        !nil_decode(fn, f->code, limit)) return 0;
     f->name = fn.name;
     f->returns_void = IS(fn.result,"void");
     ++m->depth;
@@ -432,6 +433,7 @@ static int directory_entries(Machine *m, Span data, int64_t count, Value *out) {
  * Only a successful reply advances the cursor. The host also checks the
  * interleaved profile operations, socket endpoints and exact HTTP bytes. */
 enum { NO_TOKEN, LISTENER, PEER };
+enum { NEED_SNAPSHOT, SNAPSHOT_READY, POST_READY };
 enum { NEW_TOKEN = 3, LISTENER_READY, PEER_READY, ADDRESS, RECEIVE_COUNT, RECEIVED_TEXT, SEND_COUNT };
 typedef struct { uint8_t op, token, reply; } SocketStep;
 static const SocketStep health_steps[] = {
@@ -470,18 +472,28 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
                decimal((Span){page->text+10,n-10},&port) && port > 0 && port <= 65535;
     }
     case RECEIVE_COUNT:
-        if (n || value <= 0 || value > 128) return 0;
+        if (n || value <= 0 || value > PROBE_NETWORK->receive_limit) return 0;
         m->received = (uint32_t)value;
         return 1;
-    case RECEIVED_TEXT:
+    case RECEIVED_TEXT: {
         if (value || n != m->received) return 0;
         /* Only a live browser may reorder the assets. Pin the selection
          * here so later controller messages cannot switch the snapshot. */
         m->slot = PROBE_LIVE ? page->session.slot : m->turn;
-        if (m->slot >= m->clients || (!m->turn && m->slot) ||
-            (m->served & (1u << m->slot))) return 0;
-        m->served |= 1u << m->slot;
+        if (m->slot >= m->clients || (!m->turn && m->slot)) return 0;
+        uint32_t bit = 1u << m->slot;
+        if (m->served & bit) return 0;
+        /* Both POST slots follow the static inventory. The second needs
+         * the first. The controller checks the exact channel and JSON. */
+        if (bit & PROBE_NETWORK->post_mask) {
+            if ((m->slot == m->clients - 1 && !(m->served & PROBE_NETWORK->post_mask)) ||
+                n < 17 || !IS(((Span){page->text,17}),"POST /api/bridge ")) return 0;
+            m->send_state = POST_READY;
+        } else if (n > 128 || (PROBE_LIVE == PROBE_LAMBDA &&
+                   (n < 5 || !IS(((Span){page->text,5}),"GET /")))) return 0;
+        m->served |= bit;
         return 1;
+    }
     case SEND_COUNT: expected = sent; break;
     }
     return !n && value == expected;
@@ -597,10 +609,10 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
     int asset = PROBE_ACTIVE >= PROBE_ASSET;
     if (op == PROBE_INDEX_SNAPSHOT) {
+        if (m->send_state || m->network_step >= TOTAL_STEPS ||
+            health_steps[m->network_step].op != PROBE_SEND) return 0;
         const uint8_t *name = PROBE_BINDINGS->names[m->slot];
-        if (m->index_read || m->network_step >= TOTAL_STEPS ||
-            health_steps[m->network_step].op != PROBE_SEND ||
-            args[0].kind != NIL_TEXT || !IS(span(args[0]),"/renderer") ||
+        if (args[0].kind != NIL_TEXT || !IS(span(args[0]),"/renderer") ||
             args[1].kind != NIL_TEXT ||
             (asset ? (args[1].length > ASSET_NAME || name[args[1].length] ||
                       !same(span(args[1]), (Span){name,args[1].length})) :
@@ -628,7 +640,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             if (args[0].kind != NIL_INT || args[0].num != 100) return 0;
             first = 100;
         } else if (op == PROBE_SEND) {
-            if (PROBE_ACTIVE >= PROBE_INDEX && !m->index_read) return 0;
+            if (PROBE_ACTIVE >= PROBE_INDEX && !m->send_state) return 0;
             if (args[1].kind != NIL_TEXT || !args[1].length ||
                 args[2].kind != NIL_INT || args[2].num) return 0;
             text = span(args[1]);
@@ -711,7 +723,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     uint8_t *bulk = asset ? ASSET_DATA : page->bulk;
     uint8_t *payload = bulk_send ? bulk : page->text;
     int large = PROBE_ACTIVE == PROBE_ASSET || (asset && m->turn);
-    uint32_t max_send = large ? ASSET_RESPONSE : sizeof page->bulk;
+    uint32_t max_send = m->send_state == POST_READY ? sizeof page->text :
+                        large ? ASSET_RESPONSE : sizeof page->bulk;
     if (text.n > (bulk_send ? max_send : sizeof page->text) ||
         __atomic_load_n(&page->state,__ATOMIC_ACQUIRE)) return 0;
     page->sequence = ++m->requests;
@@ -764,11 +777,11 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     if (step || op == PROBE_WAIT || op == PROBE_NEXT) {
         if (state != 2 || (step ? !health_reply(m,step,page,text.n) : page->first || page->length)) return 0;
         /* Only a confirmed close rearms the next exchange. Setup is
-         * never replayed and each renderer request needs its own read. */
+         * never replayed and each static request needs its own read. */
         if (++m->network_step == TOTAL_STEPS && m->turn + 1 < m->clients) {
             ++m->turn;
             m->network_step = SETUP_STEPS;
-            m->index_read = 0;
+            m->send_state = NEED_SNAPSHOT;
         }
     }
     if (op == PROBE_LISTEN && state != 3 && (!loopback || page->first <= 0)) return 0;
@@ -791,7 +804,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         uint32_t n = page->length - 64;
         if (state != 2 || page->first != 1700000000000LL || page->length <= 64 ||
             m->text_limit - m->used < (asset ? page->length : 64)) return 0;
-        m->index_read = 1;
+        m->send_state = SNAPSHOT_READY;
         Value content;
         if (asset) {
             content = named(SNAPSHOT_BYTES,0,((Span){m->strings + m->used,n}));
@@ -1306,8 +1319,8 @@ int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
                    "machine exceeds writable arena");
     if (size > UINT32_MAX || base > (asset ? ASSET_BASE : VM_RO_BASE) -
         sizeof(Machine) - cells * sizeof *m->cells - limit) return 9;
-    m->clients = session ? PROBE_BINDINGS->clients : PROBE_ACTIVE == PROBE_REPEAT ? 2 : 1;
-    if (m->clients > SESSION_CLIENTS) return 9;
+    m->clients = PROBE_NETWORK->clients;
+    if (m->clients > SESSION_CLIENTS + SURFACE_POSTS) return 9;
     m->cell_limit = cells;
     m->text_limit = limit;
     m->strings = (uint8_t *)(m->cells + cells);

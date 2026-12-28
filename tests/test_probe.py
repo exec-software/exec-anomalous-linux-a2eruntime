@@ -544,14 +544,16 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
-    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None):
+    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
+                      lambda_desktop=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
                                         pattern=sha256(b"pattern").hexdigest(), engine=True,
                                         movie=True, health=True, wide=True, repeat=True,
                                         renderer_index=renderer_index, asset_members=asset_members,
-                                        renderer_session=renderer_session, live_fonts=live_fonts)
+                                        renderer_session=renderer_session, live_fonts=live_fonts,
+                                        first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -688,6 +690,27 @@ class ProbeTests(unittest.TestCase):
             with self.subTest(version=version, bridge=bridge, function=function), \
                     patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaises(ValueError):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
+                isolate.assert_not_called()
+
+    def test_guest_posts_require_the_exact_lambda_profile_before_launch(self):
+        script = "assets/main-12345678.js"
+        page = {"index.html": b"HTML", script: b"JS"}
+        for change in ({"method": "GET"}, {"path": "/"}, {"channels": ["surface:set"]},
+                       {"max_bytes": 257}, {"response_limit": 1025}, {"missing": []}, None, "v17"):
+            report = self.repeat_report(renderer_index=True, asset_members=[script],
+                                        renderer_session=True, live_fonts=[], lambda_desktop=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if change == "v17":
+                policy["schema"] = "a2e.linux.probe.v17"
+            elif change is None:
+                del policy["live"]["guest_bridge"]
+            else:
+                policy["live"]["guest_bridge"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid live guest bridge"):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
                                 "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
                 isolate.assert_not_called()

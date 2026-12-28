@@ -18,19 +18,39 @@ else:
     from probe_renderer import Renderer, _unique
 
 
+# These bytes are acceptance criteria only. The guest must generate and
+# send each HTTP response on the same connection that requested it.
+_SURFACE = {
+    "surface:get": b'{"ok":true,"result":"lambda"}',
+    "surface:open-layout": b'{"ok":true,"result":{"version":0,"values":{}}}',
+}
+
+
+def _bridge_request(channel, port):
+    if channel not in _SURFACE:
+        raise ValueError("unsupported live guest read")
+    body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
+    host = f"127.0.0.1:{port}"
+    return (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n").encode("ascii") + body
+
+
 class LiveListener(HealthListener):
-    """Serialize admitted browser GETs. The guest writes to the original peer."""
+    """Serialize admitted browser requests. The guest writes to the original peer."""
 
     live = True
 
     def __init__(self, reservation, browser, members):
         self.browser = browser
-        self.names = ("index.html", *members)
+        self.names = ("index.html", *members, *browser._guest_reads)
+        self.bridge_call = None
         self.slot = 0
         self.ready = Event()
         self._done = None
         super().__init__(reservation, index=browser.body("index.html"),
                          session={name: browser.body(name) for name in members})
+        self._remaining += len(browser._guest_reads)
 
     @property
     def port(self):
@@ -50,7 +70,13 @@ class LiveListener(HealthListener):
         else:
             raise ValueError("live browser did not supply the next signed request")
         self.slot = self.names.index(name)
-        self._select(name if self.slot else None, self.browser.body(name))
+        self.bridge_call = name if name in self.browser._guest_reads else None
+        if self.bridge_call:
+            self.asset = None
+            self.index = _SURFACE[name]
+            self._request = _bridge_request(name, self.port)
+        else:
+            self._select(name if self.slot else None, self.browser.body(name))
         self._received = self.response = None
         return 1
 
@@ -71,14 +97,19 @@ class LiveListener(HealthListener):
 
     def _receive(self):
         # Keep the browser-selected path and listener port. The application
-        # gets a canonical GET without cookies, credentials or extra headers.
+        # gets a canonical request without cookies or extra browser headers.
         self._received = self._request.decode("ascii")
         return len(self._request)
 
     def _send_response(self, payload):
-        limit = (2 << 20) + 1024 if self.asset else 2816
+        limit = 1024 if self.bridge_call else (2 << 20) + 1024 if self.asset else 2816
         if not 0 < len(payload) <= limit:
             raise ValueError("invalid live response length")
+        if self.bridge_call:
+            headers = payload.partition(b"\r\n\r\n")[0].split(b"\r\n")[1:]
+            types = [h.partition(b":")[2].strip() for h in headers if h.partition(b":")[0].lower() == b"content-type"]
+            if types != [b"application/json"]:
+                raise ValueError("wrong guest bridge content type")
         self._validate_response(payload, self.index)
         # Validate before releasing bytes to WebView. Never replace a guest
         # response with bytes from the package or a generated HTTP header.
@@ -110,7 +141,7 @@ class LiveListener(HealthListener):
 class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
-    def __init__(self, files, setup, members, launch, *, profile=None):
+    def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -120,11 +151,15 @@ class LiveRenderer(Renderer):
                     type(value["updatedAt"]) is not int):
                 raise ValueError("unexpected first-run profile")
             self._profile = json.dumps({"ok": True, "result": value}, separators=(",", ":")).encode()
+        if lambda_desktop:
+            if not self._profile:
+                raise ValueError("Lambda requires a fresh profile")
+            self._guest_reads = tuple(_SURFACE)
         self._members = tuple(members)
         self._launch = launch
-        self.pending = Queue(maxsize=len(members) + 1)
+        self._unused = {"index.html", *members, *self._guest_reads}
+        self.pending = Queue(maxsize=len(self._unused))
         self.cancelled = Event()
-        self._unused = {"index.html", *members}
         self._order = []
         self.server = None
 
@@ -170,9 +205,10 @@ class LiveRenderer(Renderer):
         finally:
             super().__exit__(*exc)
 
-    def _static(self, client, name):
+    def _dispatch(self, client, name):
         with self._lock:
             if (name not in self._unused or (name != "index.html" and "index.html" in self._unused)
+                    or (name == "surface:open-layout" and "surface:get" in self._unused)
                     or self.cancelled.is_set()):
                 raise ValueError("live request outside renderer session")
             self._unused.remove(name)
@@ -185,11 +221,13 @@ class LiveRenderer(Renderer):
 
     def delivered(self, name, response):
         with self._lock:
-            if (name in self._served or name in self._unused or
-                    response["body_sha256"] != self._files[name][2] or response["body_bytes"] > self._budget):
+            if (name in self._order or name in self._unused or response["body_bytes"] > self._budget):
                 raise ValueError("unexpected live browser delivery")
+            if name not in self._guest_reads:
+                if name not in self._files or response["body_sha256"] != self._files[name][2]:
+                    raise ValueError("wrong live renderer digest")
+                self._served[name] = response["body_sha256"]
             self._order.append(name)
-            self._served[name] = response["body_sha256"]
             self._bytes += response["body_bytes"]
             self._budget -= response["body_bytes"]
 
@@ -199,6 +237,9 @@ class LiveRenderer(Renderer):
             if not self._profile_requests or not self.server or self.server.get("user_json_absent") is not True:
                 raise ValueError("missing fresh profile evidence")
             record.update(profile_requests=self._profile_requests, bridge_sha256=dict(self._bridge_sha256))
+        if (self._guest_reads and self.server.get("surface_files_absent") !=
+                ["/state/desktop-surface.json", "/state/lambda-layout.json"]):
+            raise ValueError("missing surface evidence")
         replies = len(self._order) + record["setup_requests"] + self._profile_requests
         if (not self.server or self._unused or set(record["files"]) != set(self._files)
                 or not self._order or self._order[0] != "index.html" or not record["setup_requests"]

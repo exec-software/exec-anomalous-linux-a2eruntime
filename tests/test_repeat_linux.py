@@ -50,6 +50,32 @@ class LinuxRendererTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 linux._bridge(45678, "user:get")
 
+    def test_surface_posts_have_canonical_http_and_complete_response_digests(self):
+        for channel, body in (("surface:get", b'{"ok":true,"result":"lambda"}'),
+                              ("surface:open-layout", b'{"ok":true,"result":{"version":0,"values":{}}}')):
+            request = ('{"channel":"' + channel + '","args":[]}').encode()
+            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n")
+            self.client.recv.side_effect = [head, body[:12], body[12:], b""]
+            result = linux._surface_exchange(45678, channel)
+            self.assertEqual(result["channel"], channel)
+            self.assertEqual(result["response_sha256"], sha256(head + body).hexdigest())
+            self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+            self.assertEqual(self.client.sendall.call_args.args[0],
+                             b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+                             b"Content-Type: application/json\r\nContent-Length: " + str(len(request)).encode()
+                             + b"\r\nConnection: close\r\n\r\n" + request)
+            for invalid in (head + body.replace(b"true", b"null"), head.replace(b"200", b"403") + body,
+                            head.replace(b"application/json", b"text/plain") + body, head + body + b" ",
+                            head + body[:-1], b"x" * 1025):
+                self.client.recv.side_effect = [invalid, b""]
+                with self.subTest(channel=channel, invalid=invalid[:80]), self.assertRaises(ValueError):
+                    linux._surface_exchange(45678, channel)
+        with self.assertRaises(ValueError):
+            linux._surface_exchange(45678, "surface:set")
+        with self.assertRaises(ValueError):
+            linux._bridge(45678, "surface:get")
+
     def test_renderer_reads_exact_body_and_eof(self):
         self.client.recv.side_effect = [self.head, self.index[:1024], self.index[1024:], b""]
         result = linux._exchange(45678, index=self.index)
@@ -263,6 +289,89 @@ class RendererSessionTests(unittest.TestCase):
             for setup, profile in ((b"changed", None), (self.setup, "file"), (self.setup, "link")):
                 with self.subTest(setup=setup, profile=profile), self.assertRaises(ValueError):
                     linux.check_linux(self.root, live=True, **options)
+
+    def test_lambda_worker_stages_only_files_and_rejects_changed_state(self):
+        order = [self.members[0], "surface:get", self.members[1], "surface:open-layout"]
+        options = dict(setup=self.setup, members=order, live=True, first_run_profile=True, lambda_desktop=True)
+        with patch.object(linux.subprocess, "Popen") as launch:
+            for change in (dict(lambda_desktop=False), dict(first_run_profile=False), dict(members=order[::-1]),
+                           dict(members=order + ["surface:get"]), dict(members=order[:-1]), dict(members=["surface:get"]),
+                           dict(members=order + ["surface:set"]), dict(members=order + [None])):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, **(options | change))
+            launch.assert_not_called()
+
+            def worker(command, *, cwd, **kwargs):
+                self.assertIn("--lambda-worker", command)
+                self.assertEqual(command[-len(order):], order)
+                self.assertEqual({str(p.relative_to(cwd / "renderer")) for p in (cwd / "renderer").rglob("*")
+                                  if p.is_file()}, {"index.html", *self.members})
+                state = cwd / "state"
+                settings = state / "dimension-settings/settings.bin"
+                settings.parent.mkdir()
+                settings.write_bytes(b"initial")
+                (state / "setup.json").write_bytes(self.setup)
+                if created:
+                    (state / created).symlink_to(state / "missing")
+                return launch.return_value
+
+            launch.side_effect = worker
+            launch.return_value.returncode = 0
+            launch.return_value.communicate.return_value = (b'{"pid":1}', b"")
+            created = None
+            result, = linux.check_linux(self.root, **options)
+            self.assertEqual(result["surface_files_absent"], ["/state/desktop-surface.json", "/state/lambda-layout.json"])
+            for created in ("desktop-surface.json", "lambda-layout.json"):
+                with self.subTest(created=created), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, **options)
+
+    def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
+        paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
+        order = ["index.html", "surface:get", *self.members, "surface:open-layout"]
+        acquire = dict(operation="file.acquire_file_lock", path="/state/dimension-settings/settings.lock",
+                       error="", value=12)
+        held = dict(operation="file.file_lock_is_held", handle=12, error="", value=1)
+        clock = dict(operation="std_time.now", error="", value=1234)
+        events = [acquire]
+
+        def net(names):
+            events.extend(dict(operation="net." + name) for name in names.split())
+
+        for name in order:
+            net("wait next_ready accept set_blocking set_no_delay")
+            events.append(clock)
+            net("peer_address watch accept next_ready")
+            events.extend([clock] * 6)
+            net("wait next_ready receive received")
+            events.append(clock)
+            net("next_ready")
+            events.append(clock)
+            if name == "index.html":
+                events.extend([dict(operation="file.inspect_rooted_directory"),
+                               dict(operation="file.probe_verified_rooted_path")])
+            if name in paths:
+                events.extend([held, dict(operation="file.exists", path=paths[name], error="", value=0)])
+            else:
+                events.append(dict(operation="file.read_rooted_snapshot"))
+            events.append(clock)
+            net("send_some")
+            events.append(clock)
+            net("unwatch close")
+            events.extend([clock] * 5)
+
+        check_repeat.check_lambda_services(events, order)
+        i = events.index(held)
+        for at, changed in ((0, dict(acquire, value=13)), (i, dict(held, handle=13)), (i, dict(held, value=True)),
+                            (i+1, dict(events[i+1], value=1)), (i+1, dict(events[i+1], path=paths[order[-1]])),
+                            (i+1, dict(operation="file.read_rooted_snapshot")), (i-1, dict(clock, value=False)),
+                            (i+2, dict(clock, error="unavailable")), (i+2, dict(clock, error=False))):
+            with self.subTest(at=at, changed=changed), self.assertRaises(ValueError):
+                check_repeat.check_lambda_services([*events[:at], changed, *events[at+1:]], order)
+        for invalid in (events[:-1], [*events, clock], [*events[:i], *events[i+1:]], [events[i+1], *events]):
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services(invalid, order)
+        with self.assertRaises(ValueError):
+            check_repeat.check_lambda_services(events, ["index.html", *self.members, *paths])
 
     def test_linux_session_stages_only_these_members_and_serves_them_on_one_process(self):
         (self.source / "assets/other-abcdefgh.js").write_bytes(b"extra")

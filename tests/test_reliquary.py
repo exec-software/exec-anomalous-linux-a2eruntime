@@ -1353,7 +1353,7 @@ class SignedTests(unittest.TestCase):
         self.report["linux_probe"] = old
         re.admit(self.signed(), self.public)
 
-    def test_v16_counts_distinct_fonts_against_the_same_client_bound(self):
+    def test_v16_and_v18_keep_the_same_static_file_bound(self):
         old, policy, files, renderer, font = self.install_live()
         css = "assets/base-12345678.css"
         for count in (16, 17):
@@ -1367,23 +1367,28 @@ class SignedTests(unittest.TestCase):
             clients = old["session"]["clients"] + count
             scope = dict(policy["live"], members=sorted([*old["session"]["members"], *fonts]),
                          clients=clients, wait=dict(policy["live"]["wait"], count=2 * clients))
-            self.report["linux_probe"] = dict(policy, live=scope)
-            if clients == 20:
-                re.admit(self.signed(), self.public)
-                check_live(renderer, scope, old["session"])
-            else:
-                with self.assertRaisesRegex(ValueError, "too many live renderer clients"):
+            static = dict(policy, live=scope)
+            for candidate in (static, self.lambda_policy(static)):
+                self.report["linux_probe"] = candidate
+                live = candidate["live"]
+                surface = "guest_bridge" in live
+                if clients == 20:
                     re.admit(self.signed(), self.public)
-                with self.assertRaisesRegex(AssertionError, "client count"):
-                    check_live(renderer, scope, old["session"])
+                    check_live(renderer, live, old["session"], lambda_desktop=surface)
+                    self.assertEqual(live["clients"], 22 if surface else 20)
+                    self.assertEqual(live["wait"]["count"], 44 if surface else 40)
+                else:
+                    with self.assertRaisesRegex(ValueError, "too many live renderer clients"):
+                        re.admit(self.signed(), self.public)
+                    with self.assertRaisesRegex(AssertionError, "client count"):
+                        check_live(renderer, live, old["session"], lambda_desktop=surface)
 
-    def test_v16_cli_projects_only_live_members_and_both_guest_descriptors(self):
+    def test_v16_and_v18_cli_project_only_live_members_and_both_guest_descriptors(self):
         old, policy, files, _, font = self.install_live()
         root = self.path.parent
         (root / "libexec").mkdir()
         (root / "libexec/reliquary.pub").write_bytes(self.public)
         archive = root / "live.re"
-        archive.write_bytes(self.signed())
 
         def check_projection(bundle, folder, receipt, report, role, scenario, command, snapshot, renderer):
             self.assertEqual((role, scenario), ("desktop", "live"))
@@ -1402,13 +1407,19 @@ class SignedTests(unittest.TestCase):
                 patch.object(re.sys, "dont_write_bytecode", True), patch.object(re, "trace") as trace, \
                 patch.object(re, "ROOT", root), patch.object(probe, "probe", side_effect=check_projection) as start, \
                 patch("builtins.print"):
-            self.assertEqual(re.main(["probe", archive, "desktop", "live"]), 0)
-            start.assert_called_once()
-            start.reset_mock()
-            trace.reset_mock()
-            for args in (("server", "live"), ("desktop", "live", font), ("server", "asset", font)):
-                with self.assertRaises(ValueError):
-                    re.main(["probe", archive, *args])
+            for candidate in (policy, self.lambda_policy(policy)):
+                self.report["linux_probe"] = candidate
+                archive.write_bytes(self.signed())
+                self.assertEqual(re.main(["probe", archive, "desktop", "live"]), 0)
+                start.assert_called_once()
+                start.reset_mock()
+                trace.reset_mock()
+                for args in (("server", "live"), ("desktop", "live", font), ("server", "asset", font),
+                             ("desktop", "live", "surface:get")):
+                    with self.assertRaises(ValueError):
+                        re.main(["probe", archive, *args])
+                trace.assert_not_called()
+                start.assert_not_called()
             self.report["linux_probe"] = old
             archive.write_bytes(self.signed())
             with self.assertRaisesRegex(ValueError, "no signed live"):
@@ -1422,6 +1433,51 @@ class SignedTests(unittest.TestCase):
                     profile_function="antimatter__preferences__default_profile")
         policy = self.report["linux_probe"] = dict(old, schema="a2e.linux.probe.v17", live=live)
         return old, policy, renderer
+
+    @staticmethod
+    def lambda_policy(base):
+        clients = base["live"]["clients"] + 2
+        bridge = {"channels": ["surface:get", "surface:open-layout"], "method": "POST", "path": "/api/bridge",
+                  "max_bytes": 256, "response_limit": 1024,
+                  "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"]}
+        live = dict(base["live"], clients=clients, wait=dict(base["live"]["wait"], count=2 * clients),
+                    bridge=["setup:get", "user:get"], profile_function="antimatter__preferences__default_profile",
+                    guest_bridge=bridge)
+        return dict(base, schema="a2e.linux.probe.v18", live=live)
+
+    def test_v18_only_authorizes_two_ordered_guest_surface_posts_for_desktop_live(self):
+        _, previous, renderer = self.install_profile()
+        policy = self.report["linux_probe"] = self.lambda_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, previous["session"], lambda_desktop=True)
+        with self.assertRaisesRegex(ValueError, "Lambda desktop requires first-run profile"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], lambda_desktop=True)
+        guest = live["guest_bridge"]
+        changes = [{k: v for k, v in guest.items() if k != key} for key in guest]
+        changes.extend(dict(guest, **{key: value}) for key, value in (
+            ("channels", guest["channels"][::-1]), ("channels", ["surface:get"] * 2),
+            ("channels", [*guest["channels"], "surface:set"]), ("path", "/api/bridge/"), ("method", "GET"),
+            ("max_bytes", 256.0), ("max_bytes", 257), ("response_limit", 1025),
+            ("missing", guest["missing"][::-1]), ("missing", [*guest["missing"], "/state/profile.json"]),
+            ("extra", True)))
+        scopes = [dict(live, guest_bridge=change) for change in changes]
+        scopes.extend((previous["live"], dict(live, clients=live["clients"] - 2),
+                       dict(live, wait=previous["live"]["wait"]), dict(live, request=dict(live["request"], method="POST")),
+                       dict(live, bridge=[*live["bridge"], *guest["channels"]]), dict(live, order="any"),
+                       dict(live, members=[*live["members"], "api/bridge"]), dict(live, fixtures=["lambda"])))
+        for changed in scopes:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, previous["session"], lambda_desktop=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, previous["session"], first_run_profile=True)
 
     def test_v17_only_extends_the_live_read_bridge(self):
         old, policy, renderer = self.install_profile()
@@ -1479,16 +1535,18 @@ class SignedTests(unittest.TestCase):
                 with self.assertRaises((ValueError, AssertionError)):
                     check_profile(changed, receipt)
 
-    def test_v17_seal_requires_a_successful_edition_only_guest_call(self):
+    def test_v17_and_v18_seal_require_a_successful_edition_only_guest_call(self):
         old, policy, _ = self.install_profile()
-        for label, profile in (("legacy", old), ("missing", policy), ("fresh", policy)):
+        surface = self.lambda_policy(policy)
+        for label, profile in (("legacy", old), ("missing", policy), ("fresh", policy),
+                               ("lambda-missing", surface), ("lambda-fresh", surface)):
             stage = self.path.parent / label
             for name, body in self.files.items():
                 (stage / name).parent.mkdir(parents=True, exist_ok=True)
                 (stage / name).write_bytes(body)
             (stage / "antimatter").touch()
             self.report["linux_probe"] = profile
-            if label == "fresh":
+            if label.endswith("fresh"):
                 # Keep the real signed CLI and inspect what it hands to the guest.
                 binary = stage / "bin/a2e-nil"
                 binary.parent.mkdir()
@@ -1504,7 +1562,7 @@ class SignedTests(unittest.TestCase):
                     f"print({json.dumps(reply)!r})\n")
                 binary.chmod(0o700)
             with self.subTest(label=label), patch("builtins.print"):
-                if label == "missing":
+                if label.endswith("missing"):
                     with self.assertRaisesRegex(ValueError, "edition-only server call"):
                         seal(stage, self.report, self.path, False)
                 else:
@@ -1648,6 +1706,10 @@ class SignedTests(unittest.TestCase):
                                           live=dict(live["live"], bridge=["setup:get", "user:get"],
                                                     profile_function=re.PROFILE_FUNCTION)))
             check_live(stage / re.DATA / "renderer", profile["live"], session["session"], first_run_profile=True)
+            install_probe(stage, self.report, lambda_desktop=True)
+            surface = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(surface, self.lambda_policy(profile))
+            check_live(stage / re.DATA / "renderer", surface["live"], session["session"], lambda_desktop=True)
         self.assertEqual(index["schema"], "a2e.linux.probe.v13")
         self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))

@@ -9,7 +9,14 @@
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
 /* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
+enum { PROBE_LAMBDA = 2, SURFACE_POSTS = 2 };
 #define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
+/* Private socket limits set at launch, separate from the shared table. */
+typedef struct {
+    uint32_t clients, post_mask, receive_limit;
+} ProbeNetwork;
+#define PROBE_NETWORK ((ProbeNetwork *)(uintptr_t)0x8000ac)
+_Static_assert(0x8000ac + sizeof(ProbeNetwork) <= 0x800100, "network limits overlap NIL result");
 #define PROBE_PAGE ((ProbePage *)(uintptr_t)0x802000)
 enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_CONFIGURE, PROBE_WINDOW, PROBE_SHOW, PROBE_CLOSE,
@@ -69,7 +76,7 @@ _Static_assert(__builtin_offsetof(ProbePage,more_clocks) == 1208 && sizeof(Probe
                "probe wire geometry");
 _Static_assert(__builtin_offsetof(ProbePage,session.bindings.clients) == 2588 &&
                __builtin_offsetof(ProbePage,session.cells_used) == 2592 &&
-               __builtin_offsetof(ProbePage,session.slot) == 2600 && SESSION_CLIENTS <= 32,
+               __builtin_offsetof(ProbePage,session.slot) == 2600 && SESSION_CLIENTS + SURFACE_POSTS <= 32,
                "session wire geometry");
 _Static_assert((SESSION_SAMPLES - CLOCK_SAMPLES) * sizeof(int64_t) <= ASSET_MAPPING,
                "session clock storage");
