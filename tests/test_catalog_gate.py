@@ -187,7 +187,8 @@ class CatalogGateTests(unittest.TestCase):
         build_loader(root, root, bytes(160), vm=True)
 
     def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
-               denied=None, corrupt=None, types=None, helpers=(), clocks=None, asset_name=ASSET_NAME):
+               denied=None, corrupt=None, types=None, helpers=(), clocks=None, asset_name=ASSET_NAME,
+               session_names=(b"index.html", ASSET_NAME)):
         root = self.root
         raw = edition(body, kind, types=types, helpers=helpers)
         packed = compress(raw)
@@ -198,11 +199,16 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        asset = mode == "asset" and asset_name is not None
+        asset = mode in ("asset", "session") and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
         with probe.memory_file("catalog-test", asset=asset) as fd, mmap.mmap(fd, length) as page:
-            if asset:
+            if asset and mode == "session":
+                for i, name in enumerate(session_names[:20]):
+                    start = 1208 + i * 69
+                    page[start:start+len(name)] = name
+                page[2588] = len(session_names)
+            elif asset:
                 page[probe.BULK:probe.BULK + len(asset_name) + 1] = asset_name + b"\0"
             cmd = [root / "bin/a2e-nil"]
             if mode:
@@ -210,7 +216,7 @@ class CatalogGateTests(unittest.TestCase):
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health", "repeat", "index", "asset"):
+            if mode in ("health", "wide-health", "repeat", "index", "asset", "session"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -229,7 +235,7 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        start = bulk if mode in ("index", "asset") and exchange.target == "net.send_some" else 32
+                        start = bulk if mode in ("index", "asset", "session") and exchange.target == "net.send_some" else 32
                         self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
@@ -248,7 +254,7 @@ class CatalogGateTests(unittest.TestCase):
                 if clocks is not None:
                     self.assertEqual(struct.unpack_from("<II", page, 1056), (clocks, 0))
                     samples = struct.unpack_from("<16q", page, 1064)
-                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 1208)
+                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 4096 if mode == "session" else 1208)
                     self.assertGreater(samples[0], 0)
                     self.assertEqual(samples, tuple(sorted(samples)))
                 if denied:
@@ -374,6 +380,52 @@ class CatalogGateTests(unittest.TestCase):
         self.invoke([*read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "oversize"), *send],
                     *replies, asset_reply(), mode="asset", failure=15)
 
+    def test_session_each_turn_requires_its_bound_snapshot_and_another_peer(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        before, replies = health_program(first[:17])
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="session", failure=15)
+        self.invoke([*before, *index_read()], *replies, replace(index_reply(), data=b"x" + index_reply().data),
+                    mode="session", failure=15)
+        turn = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, responses = health_program(turn)
+        for wrong in (index_read(), second[17][0], net_call("close", PEER)):
+            self.invoke([*body, *wrong], *responses, mode="session", failure=15)
+        turn += [(index_read(name="asset"), asset_reply())] + second[17:]
+        body, responses = health_program(turn)
+        # The VM refuses the first wait after the signed client count.
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *responses,
+                                     mode="session", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *responses, mode="session", failure=15)
+
+    def test_session_rejects_a_peer_from_two_turns_ago(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, b"assets/z-12345678.js")
+        turns = (first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17] +
+                 [(index_read(name="asset"), asset_reply())] + second[17:] + third[3:6])
+        body, replies = health_program(turns)
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="session",
+                    session_names=names, failure=15)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="session",
+                                     session_names=names), 1)
+
+    def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
+        body = [op("PUSH_CONST", "1")]
+        self.invoke(body, mode="session", role="desktop", denied="startup requires server role")
+        self.invoke(body, mode="session", asset_name=None, denied="bad Linux probe channel")
+        for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
+            self.invoke(body, mode="session", session_names=names, denied="bad renderer session")
+        for tail in ((ASSET_NAME, ASSET_NAME), (ASSET_NAME, b"assets/a-12345678.js"),
+                     (b"assets/../a.js",), (b"assets/" + b"x" * 62,), (b"index.html",)):
+            self.invoke(body, mode="session", session_names=(b"index.html", *tail), denied="bad asset transfer")
+        names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(19)))
+        self.assertEqual(self.invoke(body, mode="session", session_names=names), 1)
+
+    def test_session_service_count_includes_non_network_operations(self):
+        call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
+        replies = [Exchange("std_time.now", value=1)] * 1024
+        self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode="session"), 1)
+        self.invoke(call * 1025, *replies, mode="session", failure=15)
+
     def test_asset_requires_a_bound_name_and_an_exact_transfer_channel(self):
         self.invoke(index_read(name="asset"), mode="asset", role="desktop", denied="startup requires server role")
         self.invoke(index_read(name="asset"), mode="asset", asset_name=None, denied="bad Linux probe channel")
@@ -481,7 +533,7 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("asset", 192, 288), ("index", 192, 288), ("repeat", 192, 288),
+        for mode, count, limit in (("session", 1920, 288), ("asset", 192, 288), ("index", 192, 288), ("repeat", 192, 288),
                                    ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
@@ -710,7 +762,8 @@ class CatalogGateTests(unittest.TestCase):
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
-                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240)):
+                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
+                            ("session", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -725,7 +778,8 @@ class CatalogGateTests(unittest.TestCase):
                     op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680)):
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
+                            ("session", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -734,7 +788,7 @@ class CatalogGateTests(unittest.TestCase):
         def array(size):
             return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
-        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240)):
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240), ("session", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

@@ -19,11 +19,11 @@ import tempfile
 import time
 
 if __package__:
-    from .probe_listener import HealthListener, Listener
+    from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
     from .probe_state import StateGrant
 else:
-    from probe_listener import HealthListener, Listener
+    from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
     from probe_state import StateGrant
 
@@ -42,6 +42,8 @@ BULK = 1208
 ASSET_OFFSET = 4096
 ASSET_LIMIT = 2 << 20
 ASSET_CHANNEL = ASSET_OFFSET + ASSET_LIMIT + 4096
+SESSION_NAME_BYTES = 69
+SESSION_CLIENTS = 20
 HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                "net.received", "net.send_some", "net.unwatch", "net.close")
 OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
@@ -313,14 +315,17 @@ def pattern_search(fd, raw, split, start, full):
 def serve(channel, controller, allowed, events, reservation=None, listener=None, pattern_fd=None):
     number, code, size, first, second = WIRE.unpack_from(channel, 4)
     limit = 256 if "TIME_SLEEP" in allowed or "random.hex" in allowed else 32 if "webview.v1.poll" in allowed else 16
+    session = isinstance(listener, HealthListener) and listener.session
+    if session:
+        limit = 1024
     require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS),
             "bad probe request or sequence")
     op = OPERATIONS[code]
     require(op in allowed, "probe operation denied")
     index = isinstance(listener, HealthListener) and listener.index is not None and INDEX_READ in allowed
     asset = listener.asset if index else None
-    bulk_start = ASSET_OFFSET if asset else BULK
-    if asset:
+    bulk_start = ASSET_OFFSET if asset or session else BULK
+    if asset or session:
         require(len(channel) == ASSET_CHANNEL, "invalid asset channel size")
     bulk = index and op == "net.send_some"
     maximum = ASSET_LIMIT + 1024 if asset else 2816
@@ -555,13 +560,13 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
-          "repeat-reopen", "index-reopen", "asset-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 15)}
+          "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 16)}
 
 
 def _check_fixture(policy, family, scenario):
     minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12,
-               "index": 13, "asset": 14}[family]
+               "index": 13, "asset": 14, "session": 15}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
@@ -578,6 +583,19 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
     repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
+    session = role == "server" and scenario in ("session", "session-reopen")
+    if session:
+        _check_fixture(policy, "session", scenario)
+        limits = policy["session"]
+        members = limits.get("members")
+        session_members(members)
+        require(members == policy.get("asset", {}).get("members") and files and
+                set(files) == {"index.html", *members} and 0 < len(files["index.html"]) <= 2048 and
+                all(0 < len(files[name]) <= ASSET_LIMIT for name in members) and
+                sum(map(len, files.values())) <= 4 << 20, "invalid renderer session projection")
+        require(limits.get("total_bytes") == 4 << 20 and limits.get("service_limit") == 1024,
+                "wrong session size or service limit")
+        output.update(members=members, service_limit=limits["service_limit"])
     asset = None
     if role == "server" and scenario in ("asset", "asset-reopen"):
         _check_fixture(policy, "asset", scenario)
@@ -586,7 +604,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         require(asset in policy["asset"]["members"] and 0 < len(files[asset]) <= ASSET_LIMIT,
                 "missing signed renderer asset")
         output["asset"] = asset
-    index = asset is not None or (role == "server" and scenario in ("index", "index-reopen"))
+    index = session or asset is not None or (role == "server" and scenario in ("index", "index-reopen"))
     if not index:
         allowed = [op for op in allowed if op != INDEX_READ]
     health = index or repeat or (role == "server" and scenario in ("health", "health-reopen"))
@@ -620,20 +638,23 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             limits = policy[scenario.removesuffix("-reopen")]
             require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
             if index:
-                require(INDEX_READ in allowed and limits.get("cell_limit") == 10240,
+                require(INDEX_READ in allowed and limits.get("cell_limit") == (32768 if session else 10240),
                         "missing signed renderer index policy")
-                if asset is not None:
-                    require(limits.get("text_limit") == 6 << 20, "wrong asset text limit")
+                if session:
+                    output["cell_limit"] = limits["cell_limit"]
+                if session or asset is not None:
+                    require(limits.get("text_limit") == (9 << 20 if session else 6 << 20), "wrong asset text limit")
                     output["text_limit"] = limits["text_limit"]
                 else:
                     require(files and set(files) == {"index.html"} and 0 < len(files["index.html"]) <= 2048,
                             "missing signed renderer index")
             if repeat or index:
-                clients = 2 if repeat else 1
+                clients = 1 + len(members) if session else 2 if repeat else 1
+                budgets = (3276800, 51200, 1920) if session else (327680, 10240, 192)
+                actual = tuple(limits.get(k) for k in ("step_limit", "call_limit", "clock_limit"))
                 require(limits.get("clients") == clients and
                         limits.get("wait") == {"timeout_ms": 100, "count": 2 * clients, "ready": 1}
-                        and limits.get("clock_limit") == 192 and limits.get("call_limit") == 10240
-                        and limits.get("step_limit") == 327680, f"unexpected {scenario} limits")
+                        and actual == budgets, f"unexpected {scenario} limits")
                 output["step_limit"] = limits["step_limit"]
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
@@ -669,7 +690,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 if health:
                     listener = HealthListener(reservation, clients=2 if repeat else 1,
                                               index=bytes(files[asset or "index.html"]) if index else None,
-                                              asset=asset)
+                                              asset=asset, session={name: bytes(files[name]) for name in members}
+                                              if session else None)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
@@ -678,7 +700,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             if index:
                 default = guest_setup(command, report, root, env, index=True)
                 setup = (default["value"] + "\n").encode()
-                controller.prepare_index(setup, asset=asset)
+                if session:
+                    controller.prepare_index(setup, session=members)
+                else:
+                    controller.prepare_index(setup, asset=asset)
                 output["setup"] = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
             env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
         else:
@@ -698,13 +723,21 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             process = resources.enter_context(webview(bundle, report, root, snapshot))
             controller = Desktop(process, renderer.address, policy["smoke"]) if renderer else Desktop(process)
             command.extend([PROVIDER, renderer.address if renderer else ADDRESS, "--smoke"])
-        fd = resources.enter_context(memory_file("a2e-probe", asset=asset is not None))
-        channel = resources.enter_context(mmap.mmap(fd, ASSET_CHANNEL if asset else 4096))
-        if asset:
+        transfer = session or asset is not None
+        fd = resources.enter_context(memory_file("a2e-probe", asset=transfer))
+        channel = resources.enter_context(mmap.mmap(fd, ASSET_CHANNEL if transfer else 4096))
+        if session:
+            for i, name in enumerate(("index.html", *members)):
+                start = BULK + i * SESSION_NAME_BYTES
+                channel[start:start+len(name)] = name.encode("ascii")
+            channel[BULK + SESSION_CLIENTS * SESSION_NAME_BYTES] = clients
+        elif asset:
             channel[BULK:BULK+len(asset)] = asset.encode("ascii")
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if index:
+        if session:
+            switch = "--session-probe-fd"
+        elif index:
             switch = "--asset-probe-fd" if asset else "--index-probe-fd"
         elif repeat:
             switch = "--repeat-probe-fd"
@@ -737,8 +770,6 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     task.kill()
         if role == "server":
             output["locked"] = controller.locked
-        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
-            output["settings"] = controller.settings_evidence()
         if catalog and any(row["operation"] == "random.bytes" for row in events):
             steps, calls = struct.unpack_from("<II", channel, 1200)
             require(steps and calls, "missing pre-journal counters")
@@ -746,11 +777,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if timed:
             count, reserved = struct.unpack_from("<II", channel, 1056)
             clock = role == "desktop" or loopback
-            limit = 192 if repeat or index else 128 if health else 96 if movie else 16
+            limit = 1920 if session else 192 if repeat or index else 128 if health else 96 if movie else 16
             require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
             samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
             if count > 16:
-                samples.extend(struct.unpack_from(f"<{count-16}q", channel, BULK))
+                samples.extend(struct.unpack_from(f"<{count-16}q", channel, ASSET_OFFSET if session else BULK))
             require(all(t >= 0 for t in samples) and samples == sorted(samples), "bad monotonic time")
             output["anpg"] = {"grants": ["edition_read"] + (["clock_read"] if clock else []),
                               "monotonic_ms": samples}
@@ -768,12 +799,21 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "probe returned a different edition")
             output.update(status="returned", **{k: reply[k] for k in
                           ("steps", "calls", "globals", "patterns", "value", "stdout")})
+        # Diagnose a VM failure before asking an interrupted migration or
+        # event loop for its completion witness.
+        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
+            output["settings"] = controller.settings_evidence()
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
                     "incomplete HTTP exchange or unexpected stop")
         if repeat or index:
             require(0 < output["steps"] <= output["step_limit"] and 0 < output["calls"] <= output["call_limit"],
                     "HTTP probe exceeded execution limits")
+        if session:
+            cells, used = struct.unpack_from("<II", channel, 2592)
+            require(0 < cells <= output["cell_limit"] and 0 < used <= output["text_limit"],
+                    "invalid session memory accounting")
+            output.update(cells_used=cells, text_bytes=used)
         if repeat:
             replies = [event for event in events if event["operation"] == "net.send_some"]
             require(len(replies) == 2 and replies[0] == replies[1], "missing or differing health responses")

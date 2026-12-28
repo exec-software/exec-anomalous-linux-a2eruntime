@@ -544,12 +544,13 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
-    def repeat_report(self, *, renderer_index=False, asset_members=None):
+    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False):
         policy = reliquary.probe_policy("", b"", listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
                                         pattern=sha256(b"pattern").hexdigest(), engine=True,
                                         movie=True, health=True, wide=True, repeat=True,
-                                        renderer_index=renderer_index, asset_members=asset_members)
+                                        renderer_index=renderer_index, asset_members=asset_members,
+                                        renderer_session=renderer_session)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -626,6 +627,52 @@ class ProbeTests(unittest.TestCase):
                         probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
                                     "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
                     isolate.assert_not_called()
+
+    def test_session_requires_the_signed_order_projection_and_limits_before_namespace(self):
+        names = ["assets/a-12345678.js", "assets/b-12345678.css"]
+        page = {"index.html": b"HTML", names[0]: b"JS", names[1]: b"CSS"}
+        cases = [(None, {}), ({"index.html": b"HTML"}, {}), ({**page, "other": b"x"}, {}),
+                 ({**page, names[0]: b""}, {}), ({**page, "index.html": b"x" * 2049}, {}),
+                 ({**page, names[0]: b"x" * (2 << 20), names[1]: b"x" * (2 << 20)}, {})]
+        cases.extend((page, change) for change in (
+            {"members": names[::-1]}, {"members": [names[0]] * 2}, {"members": []}, {"clients": 2},
+            {"fixtures": []}, {"wait": reliquary.REPEAT_POLICY["wait"]}, {"clock_limit": 1921},
+            {"service_limit": 1025}, {"text_limit": 9437185}, {"step_limit": 3276801},
+            {"cell_limit": 32769}, {"call_limit": 51201}, {"total_bytes": 4194305}))
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True, asset_members=names, renderer_session=True)
+            report["linux_probe"]["session"].update(change)
+            for scenario in ("session", "session-reopen"):
+                with self.subTest(change=change, scenario=scenario), patch.object(probe, "private_loopback") as isolate:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+
+    def test_session_projects_fixed_slots_without_adding_server_arguments(self):
+        names = ["assets/a-12345678.js", "assets/b-12345678.css"]
+        files = {names[1]: b"CSS", names[0]: b"JS", "index.html": b"HTML"}
+        report = self.repeat_report(renderer_index=True, asset_members=names, renderer_session=True)
+
+        def check(command, *, pass_fds, **kwargs):
+            fd, = pass_fds
+            self.assertEqual(command, ["a2e-nil", "--session-probe-fd", str(fd)])
+            self.assertEqual(os.fstat(fd).st_size, probe.ASSET_CHANNEL)
+            self.assertEqual(os.pread(fd, 1, 2588), bytes([3]))
+            for i, name in enumerate(["index.html", *names]):
+                self.assertEqual(os.pread(fd, 69, 1208 + i * 69), name.encode().ljust(69, bytes(1)))
+            raise RuntimeError("intercepted")
+
+        for scenario in ("session", "session-reopen"):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe, "guest_setup", return_value={"value": "{}"}), \
+                    patch.object(probe.subprocess, "Popen", side_effect=check):
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, report, "server", scenario,
+                                  ["a2e-nil"], Mock(return_value=b"pattern"), files, state=probe.StateGrant())
+                controller = probe.StateGrant.return_value.__enter__.return_value
+                controller.prepare_index.assert_called_once_with(b"{}\n", session=names)
 
     def test_v13_only_invokes_setup_and_selects_index_switch_for_index(self):
         for scenario, switch in (("health", "--wide-health-probe-fd"), ("repeat", "--repeat-probe-fd"),

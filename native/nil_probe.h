@@ -19,16 +19,18 @@ enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_WRITE, PROBE_REGULAR, PROBE_READ, PROBE_HELD, PROBE_SEARCH, PROBE_WAIT, PROBE_NEXT,
        PROBE_ACCEPT, PROBE_DELAY, PROBE_PEER, PROBE_RECV, PROBE_GOT, PROBE_SEND, PROBE_UNWATCH, PROBE_NET_CLOSE,
        PROBE_INDEX_SNAPSHOT };
-enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128, REPEAT_SAMPLES = 192 };
+enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128, REPEAT_SAMPLES = 192, SESSION_SAMPLES = 1920 };
 enum { PROBE_BASIC = 1, PROBE_TIMED, PROBE_LOOPBACK, PROBE_STARTUP, PROBE_CATALOG, PROBE_SETTINGS,
-       PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX, PROBE_ASSET };
-/* Only asset probes map a fixed-size transfer area immediately below the
+       PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX, PROBE_ASSET,
+       PROBE_SESSION };
+/* Asset and session probes map a fixed-size transfer area immediately below the
  * interpreter constants. No change to the ordinary task or control page. */
 enum { ASSET_BYTES = 2u << 20, ASSET_RESPONSE = ASSET_BYTES + 1024,
-       ASSET_MAPPING = ASSET_BYTES + 4096, ASSET_NAME = 68 };
+       ASSET_MAPPING = ASSET_BYTES + 4096, ASSET_NAME = 68, SESSION_CLIENTS = 20 };
 #define ASSET_BASE (VM_RO_BASE - ASSET_MAPPING)
 #define ASSET_DATA ((uint8_t *)(uintptr_t)ASSET_BASE)
 static inline uint32_t probe_clock_limit(uint32_t mode) {
+    if (mode == PROBE_SESSION) return SESSION_SAMPLES;
     if (mode == PROBE_REPEAT || mode == PROBE_INDEX || mode == PROBE_ASSET) return REPEAT_SAMPLES;
     return mode == PROBE_HEALTH ? HEALTH_SAMPLES : mode == PROBE_MOVIE ? MOVIE_SAMPLES : CLOCK_SAMPLES;
 }
@@ -46,9 +48,19 @@ typedef struct {
     union {
         int64_t more_clocks[REPEAT_SAMPLES - CLOCK_SAMPLES];
         uint8_t bulk[2816];
+        /* Session clock overflow goes in the retired transfer mapping. */
+        struct {
+            uint8_t names[SESSION_CLIENTS][ASSET_NAME + 1];
+            uint8_t clients;
+            uint32_t cells_used, text_bytes;
+        } session;
     };
 } ProbePage;
 _Static_assert(__builtin_offsetof(ProbePage,more_clocks) == 1208 && sizeof(ProbePage) <= 4096,
                "probe wire geometry");
+_Static_assert(__builtin_offsetof(ProbePage,session.clients) == 2588 &&
+               __builtin_offsetof(ProbePage,session.cells_used) == 2592, "session wire geometry");
+_Static_assert((SESSION_SAMPLES - CLOCK_SAMPLES) * sizeof(int64_t) <= ASSET_MAPPING,
+               "session clock storage");
 int64_t monotonic_read(uint64_t sequence);
 #endif

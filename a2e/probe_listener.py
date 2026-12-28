@@ -98,26 +98,52 @@ class Listener:
         return 0, ""
 
 
-class HealthListener(Listener):
-    """Serve one or two sequential fixed requests on the same private listener."""
+def _asset_name(name):
+    return (type(name) is str and len(name) <= 68 and
+            re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", name))
 
-    def __init__(self, reservation, *, clients=1, index=None, asset=None):
+
+def session_members(names):
+    """Freeze the signed order before the listener or state grant can be used."""
+    if (type(names) not in (list, tuple) or not 1 <= len(names) <= 19 or
+            not all(_asset_name(name) for name in names) or list(names) != sorted(set(names))):
+        raise ValueError("invalid renderer session members")
+    return tuple(names)
+
+
+class HealthListener(Listener):
+    """Serve a bounded sequence of fixed requests on the same private listener."""
+
+    def __init__(self, reservation, *, clients=1, index=None, asset=None, session=None):
         super().__init__(reservation)
         if type(clients) is not int or clients not in (1, 2):
             raise ValueError("invalid health client count")
-        if asset is not None and (index is None or type(asset) is not str or len(asset) > 68 or
-                                  not re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset)):
+        if asset is not None and (index is None or not _asset_name(asset)):
             raise ValueError("invalid renderer asset")
         maximum = 2 << 20 if asset else 2048
         if index is not None and (clients != 1 or type(index) is not bytes or not 0 < len(index) <= maximum):
             raise ValueError("invalid renderer index or asset")
-        self.index, self.asset = index, asset
-        path = "/" + (asset or "") if index is not None else "/healthz"
+        self.session = session is not None
+        if self.session:
+            if index is None or asset is not None or not isinstance(session, dict):
+                raise ValueError("invalid renderer session")
+            names = session_members(list(session))
+            pending = tuple((name, session[name]) for name in names)
+            if (any(type(body) is not bytes or not 0 < len(body) <= 2 << 20 for _, body in pending) or
+                    len(index) + sum(len(body) for _, body in pending) > 4 << 20):
+                raise ValueError("invalid renderer session data")
+            self._pending = iter(pending)
+            clients += len(pending)
         self._remaining = clients
         self._client = self._peer = self._token = self._received = None
         self._step = 0
         self.response = None
         self.complete = False
+        self._select(asset, index)
+
+    def _select(self, asset, index):
+        self.index, self.asset = index, asset
+        path = "/" + (asset or "") if index is not None else "/healthz"
         self._request = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self._endpoint[1]}\r\n"
                          "Connection: close\r\n\r\n").encode("ascii")
 
@@ -260,6 +286,9 @@ class HealthListener(Listener):
         self._client.close()
         self._remaining -= 1
         self.complete = self._remaining == 0
+        # A failed close must not expose the next snapshot to the guest.
+        if self.session and not self.complete:
+            self._select(*next(self._pending))
         return 1
 
     def exchange(self, op, first, second, payload):

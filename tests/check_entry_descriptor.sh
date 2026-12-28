@@ -47,19 +47,24 @@ def capture(role, descriptor, fd=None, mode=""):
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
-             "index": 13, "asset": 14}
-    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset")
+             "index": 13, "asset": 14, "session": 15}
+    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session")
     expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
 
 @contextmanager
-def channel(asset=None):
+def channel(asset=None, *, session=None):
     fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
     try:
-        os.ftruncate(fd, 4096 + (2097152 + 4096 if asset else 0))
-        if asset:
+        os.ftruncate(fd, 4096 + (2097152 + 4096 if asset or session else 0))
+        if session:
+            table = b"".join(name.encode("ascii").ljust(69, b"\0") for name in ("index.html", *session))
+            table = table.ljust(20 * 69, b"\0") + bytes([1 + len(session)])
+            if os.pwrite(fd, table, 1208) != len(table):
+                raise ValueError("incomplete renderer session names")
+        elif asset:
             name = asset.encode("ascii") + b"\0"
             if os.pwrite(fd, name, 1208) != len(name):
                 raise ValueError("incomplete renderer asset name")
@@ -70,7 +75,7 @@ def channel(asset=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 15)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 16)}.get(policy.get("schema"), 0)
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
@@ -133,6 +138,11 @@ for role in ("server", "desktop"):
                             raise ValueError("missing renderer asset policy")
                         with channel(members[0]) as asset_fd:
                             capture(role, base, asset_fd, "asset")
+                    if revision >= 15:
+                        if policy.get("session", {}).get("members") != members:
+                            raise ValueError("wrong renderer session members")
+                        with channel(session=members) as session_fd:
+                            capture(role, base, session_fd, "session")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -143,7 +153,7 @@ fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
-                  "repeat-server", "index-server", "asset-server"] {
+                  "repeat-server", "index-server", "asset-server", "session-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -158,7 +168,7 @@ fn main() {
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
                                   "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
-                                  "asset-server") {
+                                  "asset-server" | "session-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

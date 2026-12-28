@@ -32,6 +32,8 @@ The opt-in v12 repeat probe also serves a second client on that same
 listener before stopping at the fifth wait. The opt-in v13 probe serves
 the signed renderer index on first launch and restart. The v14 probe
 checks individual JavaScript and CSS dependencies named by that page.
+The v15 session serves the page and those dependencies from a single
+guest server, then repeats the sequence after restart.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -51,8 +53,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the signed health exchange](docs/adr/0016-signed-health-exchange.md),
 [the Particle server's local limit](docs/adr/0017-particle-server-locals.md),
 [two sequential HTTP exchanges](docs/adr/0019-repeat-health.md),
-[the signed renderer index](docs/adr/0020-signed-renderer-index.md)
-and [its direct dependencies](docs/adr/0022-signed-renderer-assets.md).
+[the signed renderer index](docs/adr/0020-signed-renderer-index.md),
+[its direct dependencies](docs/adr/0022-signed-renderer-assets.md)
+and [one persistent renderer session](docs/adr/0023-renderer-session.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -217,6 +220,43 @@ the third wait with exit 1. The comparison returns zero on success.
 Each process receives one fixed request, a private setup file and a
 single signed member. This test does not load a browser session or
 follow dependencies imported by a module.
+
+## Compare a renderer session
+
+With the SDK that built the Linux reference, opt in to v15 to exercise
+one server per launch. Each session serves the index followed by its
+directly linked modules and stylesheets in sorted order. Up to 19 assets
+and 4 MiB of total body content are allowed. The v14, index and health
+comparisons remain available on this image.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-session
+python3 -B tests/check_repeat.py --renderer-session "$PAIR" > "$PAIR/session.json"
+```
+
+A successful comparison exits zero with `matches_linux` set to true.
+Check the complete response digests, EOF, settings migration, clock
+samples, `cells_used` and `text_bytes` on both launches. The guest-only
+command `./a2e probe antimatter-next.re server session-reopen` exits 1
+at the first `net.wait` after the final close. The comparison requires
+this stop along with every expected exchange.
+
+To test page loading, replay the guest's response bodies in a new
+guest desktop on a private display. Run this from the runtime checkout.
+
+```sh
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a \
+  python3 -B tests/check_session_desktop.py "$PAIR/anomalous"
+```
+
+The WebView check requires every captured file, a successful setup read,
+page readiness and exit 0. It reports requested signed files outside the
+capture in `requested_uncaptured_members`. The server has already exited
+when the desktop starts. The setup-only controller supplies headers and
+the setup response. This test does not exercise live browser connections
+to the guest server or the full application bridge.
 
 ## Execute a function without the Linux VM
 

@@ -16,6 +16,11 @@ import os
 from pathlib import Path
 import stat
 
+if __package__:
+    from .probe_listener import session_members
+else:
+    from probe_listener import session_members
+
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _LOCK = ".server.lock"
@@ -32,7 +37,8 @@ _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
 _ASSET_SCENARIOS = ("asset", "asset-reopen")
-_INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS)
+_SESSION_SCENARIOS = ("session", "session-reopen")
+_INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS, *_SESSION_SCENARIOS)
 _REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
 _HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS, *_INDEX_SCENARIOS)
 _MOVIE_SCENARIOS = ("movie", "movie-reopen", *_HEALTH_SCENARIOS)
@@ -100,12 +106,12 @@ _HTTP_RESPONSE = tuple((op, "") for op in (
 _HEALTH_EXCHANGE = _HTTP_REQUEST + _HTTP_RESPONSE
 _HEALTH_STEPS = _PROFILE_STEPS + _HEALTH_EXCHANGE
 _REPEAT_STEPS = _HEALTH_STEPS + _HEALTH_EXCHANGE
-# A non-health request first checks the setup decision under the existing lock.
-_INDEX_STEPS = _PROFILE_STEPS + _HTTP_REQUEST + (
+# The first renderer request checks setup under the existing lock. Subsequent
+# requests on that server reuse the cached decision.
+_RENDERER_SETUP = (
     ("file.inspect_rooted_directory", "/state"),
     ("file.probe_verified_rooted_path", "/state/setup.json"),
-    ("file.read_rooted_snapshot", "/renderer/index.html"),
-) + _HTTP_RESPONSE
+)
 _AFTER_SEARCH = len(_RELAY_STEPS) + 3
 _CATALOG_SCENARIOS = ("catalog", "catalog-seeded", *_SETTINGS_SCENARIOS)
 _STARTUP_SCENARIOS = ("startup", *_CATALOG_SCENARIOS)
@@ -278,8 +284,8 @@ class StateGrant:
         self._relay_step = None
         self._final_queries = 0
         self._setup = None
-        self._member = "index.html"
-        self._renderer_steps = _INDEX_STEPS
+        self._members = None
+        self._renderer_steps = None
 
     @property
     def locked(self):
@@ -355,22 +361,25 @@ class StateGrant:
         child = StateGrant(self._parent, self._scenario + "-reopen")
         child._restart, self._handoff = self._handoff, None
         child._setup = self._setup
-        child._member = self._member
+        child._members = self._members
         return child
 
-    def prepare_index(self, setup, *, asset=None):
+    def prepare_index(self, setup, *, asset=None, session=None):
         """Seed the signed default once. The guest can only test its existence."""
-        if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or
+        if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
-        if self._scenario in _ASSET_SCENARIOS:
-            if not asset or (self._restart is not None and self._member != asset):
-                raise ValueError("missing or changed renderer asset")
-            self._member = asset
-            self._renderer_steps = tuple((op, "/renderer/" + asset if op == "file.read_rooted_snapshot" else path)
-                                         for op, path in _INDEX_STEPS)
-        elif asset is not None:
+        if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
             raise ValueError("unexpected renderer asset")
+        if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
+            raise ValueError("unexpected renderer session")
+        members = ("index.html",)
+        if asset is not None:
+            members = session_members([asset])
+        elif session is not None:
+            members += session_members(session)
+        if self._restart is not None and self._members != members:
+            raise ValueError("changed renderer selection")
         if self._restart is None:
             self._mkdir(self._resources)
             fd = os.open("setup.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
@@ -384,6 +393,15 @@ class StateGrant:
         if self._setup is None or self._setup[1] != setup:
             raise ValueError("wrong setup fixture")
         self._verify_setup()
+        self._members = members
+        steps = list(_PROFILE_STEPS)
+        for i, name in enumerate(members):
+            steps.extend(_HTTP_REQUEST)
+            if i == 0:
+                steps.extend(_RENDERER_SETUP)
+            steps.append(("file.read_rooted_snapshot", "/renderer/" + name))
+            steps.extend(_HTTP_RESPONSE)
+        self._renderer_steps = tuple(steps)
 
     def _verify_setup(self):
         if not self._setup:
@@ -730,6 +748,8 @@ class StateGrant:
 
     def _engine_steps(self):
         if self._scenario in _INDEX_SCENARIOS:
+            if self._renderer_steps is None:
+                raise ValueError("missing renderer setup")
             return self._renderer_steps
         if self._scenario in _REPEAT_SCENARIOS:
             return _REPEAT_STEPS
@@ -793,7 +813,7 @@ class StateGrant:
         return value, ""
 
     def index_snapshot(self, child, limit):
-        if (self._scenario not in _INDEX_SCENARIOS or child != self._member or
+        if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
                 type(limit) is not int or limit != 2097152):
             raise ValueError("unexpected renderer snapshot")
         self._relay_request("file.read_rooted_snapshot", "/renderer/" + child)

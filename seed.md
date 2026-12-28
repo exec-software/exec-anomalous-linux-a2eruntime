@@ -86,10 +86,13 @@ the complete HTTP responses matched the paired Linux interpreter.
 the signed server, the complete response to `GET /` matched Linux on
 both launches. [ADR 0022](docs/adr/0022-signed-renderer-assets.md) adds
 the v14 `asset` and `asset-reopen` probes. Each direct script and
-stylesheet gets its own comparison with Linux. Next exercise the
-index and dependencies on one persistent listener, including the
-cached setup decision, before connecting the guest desktop. First-run
-setup creation is still separate.
+stylesheet gets its own comparison with Linux.
+[ADR 0023](docs/adr/0023-renderer-session.md) covers the v15
+`session` and `session-reopen` probes. One guest listener serves the
+index and all its direct dependencies with one setup decision per
+launch. The desktop also reaches ready when the setup controller replays
+those captured bodies. Next handle the CSS font request and connect the
+WebView to the live guest server. First-run setup creation remains separate.
 Keep the standalone smoke test, mixed run and hosted workflow separate.
 
 ## What remains

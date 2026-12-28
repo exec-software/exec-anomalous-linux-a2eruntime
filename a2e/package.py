@@ -161,7 +161,8 @@ def signing_key(path, create):
 
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
-                  renderer_assets=False):
+                  renderer_assets=False, renderer_session=False):
+    renderer_assets = renderer_assets or renderer_session
     # The WebView and pattern adapters need the matching SDK source tree. A Linux
     # package alone can still be repackaged for direct calls and state probes.
     libexec = stage / "libexec"
@@ -205,7 +206,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         listener=(stage / "share/antimatter/server.anpg").read_bytes(), startup=True, catalog=True,
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
-        renderer_index=renderer_index, asset_members=members)
+        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session)
 
 
 def seal(stage, report, key_path, create):
@@ -240,7 +241,7 @@ def seal(stage, report, key_path, create):
 
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
-            renderer_assets=False):
+            renderer_assets=False, renderer_session=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -304,7 +305,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             if sha256(dest.read_bytes()).hexdigest() != report["roles"][role]["sha256"]:
                 raise ValueError(f"ANPG delivery mismatch for {role}")
         install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
-                      renderer_index=renderer_index, renderer_assets=renderer_assets)
+                      renderer_index=renderer_index, renderer_assets=renderer_assets,
+                      renderer_session=renderer_session)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -323,7 +325,9 @@ if __name__ == "__main__":
                         help="sign v13 with one private renderer index request (includes repeat health)")
     parser.add_argument("--renderer-assets", action="store_true",
                         help="sign v14 for individual module and stylesheet requests (includes renderer index)")
+    parser.add_argument("--renderer-session", action="store_true",
+                        help="sign v15 for one server serving the index and all direct assets (includes v14)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
-            renderer_assets=args.renderer_assets)
+            renderer_assets=args.renderer_assets, renderer_session=args.renderer_session)
