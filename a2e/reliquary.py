@@ -183,6 +183,30 @@ def asset_members(index):
     return sorted(links.members)
 
 
+# The generated sheets use literal url() values. Skip comments and quoted
+# strings, and never resolve aliases, escapes, imports or relative paths.
+_CSS_TOKENS = re.compile(
+    r'''/\*.*?(?:\*/|\Z)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\\.|(?<![\w-])url\(([^)]*)(?:\)|\Z)''',
+    re.IGNORECASE | re.DOTALL)
+
+
+def linked_fonts(sheets):
+    names = set()
+    for sheet in sheets:
+        for token in _CSS_TOKENS.finditer(bytes(sheet).decode("utf-8")):
+            if token[1] is None or ".ttf" not in token[1].lower():
+                continue
+            target = token[1].strip()
+            if target.startswith(("'", '"')) and target.endswith(target[0]):
+                target = target[1:-1]
+            require(token[0].endswith(")") and len(target) <= 69 and
+                    re.fullmatch(r"/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.ttf", target),
+                    "invalid renderer font URL")
+            names.add(target[1:])
+            require(len(names) < 20, "too many live renderer fonts")
+    return sorted(names)
+
+
 def clock_descriptor(base):
     clock = bytearray(base)
     struct.pack_into("<Q", clock, 48, 2 | 4)
@@ -191,7 +215,7 @@ def clock_descriptor(base):
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
-                 renderer_index=False, asset_members=None, renderer_session=False):
+                 renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -208,7 +232,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not renderer_index or repeat, "renderer index requires repeat")
     require(asset_members is None or renderer_index, "renderer assets require index")
     require(not renderer_session or asset_members, "renderer session requires assets")
-    version = (15 if renderer_session else 14 if asset_members is not None else
+    require(live_fonts is None or (renderer_session and is_digest(adapter)),
+            "live renderer requires a session and the matching WebView adapter")
+    version = (16 if live_fonts is not None else 15 if renderer_session else 14 if asset_members is not None else
                13 if renderer_index else 12 if repeat else
                11 if wide else 10 if health else
                9 if movie else 8 if engine else 7 if relay else 6 if settings else
@@ -259,6 +285,13 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         require(clients <= 20, "too many renderer session clients")
         policy["session"] = dict(SESSION_POLICY, members=asset_members, clients=clients,
                                  wait=dict(SESSION_POLICY["wait"], count=2 * clients))
+    if live_fonts is not None:
+        members = sorted([*asset_members, *live_fonts])
+        clients = 1 + len(members)
+        require(clients <= 20, "too many live renderer clients")
+        policy["live"] = dict(policy["session"], fixtures=["live"], members=members, clients=clients,
+                              wait=dict(SESSION_POLICY["wait"], count=2 * clients),
+                              order="index-then-browser", bridge=["setup:get"], ready="ready")
     return policy
 
 
@@ -340,13 +373,15 @@ def check_roles(report, spans):
                 ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
-                 "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15"),
+                 "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
+                 "a2e.linux.probe.v16"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            renderer_session = probe["schema"] == "a2e.linux.probe.v15"
+            live = probe["schema"] == "a2e.linux.probe.v16"
+            renderer_session = live or probe["schema"] == "a2e.linux.probe.v15"
             renderer_assets = renderer_session or probe["schema"] == "a2e.linux.probe.v14"
             renderer_index = renderer_assets or probe["schema"] == "a2e.linux.probe.v13"
             repeat = renderer_index or probe["schema"] == "a2e.linux.probe.v12"
@@ -360,6 +395,7 @@ def check_roles(report, spans):
             startup = catalog or probe["schema"] == "a2e.linux.probe.v4"
             listener = spans[DATA + "server.anpg"] if startup or probe["schema"] == "a2e.linux.probe.v3" else None
             members = None
+            fonts = None
             if renderer_assets:
                 # Reconstruct from the admitted bytes. A signed inventory entry
                 # alone never makes a file available to this probe.
@@ -372,11 +408,19 @@ def check_roles(report, spans):
                 if renderer_session:
                     total = sum(len(spans[prefix + name]) for name in ("index.html", *members))
                     require(total <= SESSION_POLICY["total_bytes"], "renderer session exceeds total byte limit")
+                    if live:
+                        fonts = linked_fonts(spans[prefix + name] for name in members if name.endswith(".css"))
+                        for name in fonts:
+                            require(prefix + name in spans and
+                                    0 < len(spans[prefix + name]) <= ASSET_POLICY["snapshot"]["max_bytes"],
+                                    "missing or invalid signed renderer font")
+                            total += len(spans[prefix + name])
+                        require(total <= SESSION_POLICY["total_bytes"], "live renderer exceeds total byte limit")
             policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
-                                  asset_members=members, renderer_session=renderer_session)
+                                  asset_members=members, renderer_session=renderer_session, live_fonts=fonts)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")
@@ -493,7 +537,11 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None, asset=None
     require(len(args) >= 2 and args[0] in ROLES, "call requires ROLE FUNCTION [TEXT ...]")
     role, function, *arguments = args
     session = scenario in SESSION_POLICY["fixtures"]
-    if session:
+    live = scenario == "live"
+    if live:
+        require(role == "desktop" and "live" in report.get("linux_probe", {}), "no signed live scenario")
+        require(function == "main" and not arguments and asset is None, "live renderer takes no arguments")
+    elif session:
         require(role == "server" and "session" in report.get("linux_probe", {}), "no signed session scenario")
         require(not arguments and asset is None, "renderer session takes no arguments")
     elif scenario in ASSET_POLICY["fixtures"]:
@@ -546,9 +594,14 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None, asset=None
                     command[4] = data / "server-listener.anpg"
                 command[4].write_bytes(bytes.fromhex(policy["listener_anpg"]))
             renderer = None
-            if session:
+            if session or live:
+                scope = "live" if live else "session"
                 renderer = {name: spans[DATA + "renderer/" + name]
-                            for name in ("index.html", *policy["session"]["members"])}
+                            for name in ("index.html", *policy[scope]["members"])}
+                if live:
+                    for name in ("server.nil.lz4", "server.anpg"):
+                        (data / name).write_bytes(spans[DATA + name])
+                    (data / "server-listener.anpg").write_bytes(bytes.fromhex(policy["listener_anpg"]))
             elif asset is not None:
                 renderer = {asset: spans[DATA + "renderer/" + asset]}
             elif index:

@@ -107,7 +107,7 @@ def check_settings(run, scenario, settings):
     write, read = "file.write_bytes_durable", "file.read_regular_bytes"
     events = [row for row in run["services"] if row["operation"] == write
               or (row["operation"] == read and row["path"] == path)]
-    if scenario in ("repeat", "index", "asset", "session"):
+    if scenario in ("repeat", "index", "asset", "session", "live"):
         verify = dict(initial, operation=read, limit=settings["read_limit"])
         expected = [dict(initial, operation=write, replace=False, value=1), verify, verify,
                     dict(migrated, operation=write, replace=True, value=1)]
@@ -119,7 +119,7 @@ def check_settings(run, scenario, settings):
 def check_launch(run, scenario, receipt, report):
     policy = report["linux_probe"]
     family = scenario.removesuffix("-reopen")
-    require(family in ("repeat", "index", "asset", "session") and scenario in policy[family]["fixtures"],
+    require(family in ("repeat", "index", "asset", "session", "live") and scenario in policy[family]["fixtures"],
             "wrong HTTP scenario")
     require(run["status"] == "blocked" and run["scenario"] == scenario and run["role"] == "server"
             and run["execution"] == "anpg-native-nil" and run["network"] == "private-loopback"
@@ -134,7 +134,7 @@ def check_launch(run, scenario, receipt, report):
             "incorrect clock service receipt")
     signed = policy[family]
     usage = dict(step_limit=run["steps"], call_limit=run["calls"], clock_limit=len(samples))
-    if family == "session":
+    if family in ("session", "live"):
         require(run["members"] == signed["members"] and "asset" not in run, "wrong renderer session selection")
         usage.update(service_limit=len(run["services"]), text_limit=run["text_bytes"], cell_limit=run["cells_used"])
     for key, value in usage.items():
@@ -154,7 +154,8 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
                 "wrong asset selection or text limit")
     requests = [(asset or "index.html", index)]
     if assets is not None:
-        require(asset is None and list(assets) == policy["members"] and len(assets) + 1 == policy["clients"],
+        order = sorted(assets) if policy.get("order") == "index-then-browser" else list(assets)
+        require(asset is None and order == policy["members"] and len(assets) + 1 == policy["clients"],
                 "wrong session sequence")
         requests.extend(assets.items())
     positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"]
@@ -201,7 +202,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     receipt, report, spans = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
     policy = report["linux_probe"]
     require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13",
-                                 "a2e.linux.probe.v14", "a2e.linux.probe.v15"),
+                                 "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

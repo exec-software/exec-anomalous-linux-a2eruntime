@@ -161,7 +161,8 @@ def signing_key(path, create):
 
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
-                  renderer_assets=False, renderer_session=False):
+                  renderer_assets=False, renderer_session=False, live_renderer=False):
+    renderer_session = renderer_session or live_renderer
     renderer_assets = renderer_assets or renderer_session
     # The WebView and pattern adapters need the matching SDK source tree. A Linux
     # package alone can still be repackaged for direct calls and state probes.
@@ -198,15 +199,23 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
     if (wide_locals or repeat_health) and not pattern_hash:
         raise ValueError("wide locals require the matching SDK pattern adapter")
     members = None
+    fonts = None
     if renderer_assets:
         index = stage / "share/antimatter/renderer/index.html"
         members = reliquary.asset_members(reliquary.snapshot(index, reliquary.INDEX_POLICY["snapshot"]["max_bytes"]))
+        if live_renderer:
+            if not adapter_hash:
+                raise ValueError("live renderer requires the matching SDK WebView adapter")
+            fonts = reliquary.linked_fonts(
+                reliquary.snapshot(index.parent / name, reliquary.ASSET_POLICY["snapshot"]["max_bytes"])
+                for name in members if name.endswith(".css"))
+            shutil.copyfile(ROOT / "a2e/probe_live.py", libexec / "probe_live.py")
     report["linux_probe"] = reliquary.probe_policy(
         adapter_hash, (stage / "share/antimatter/desktop.anpg").read_bytes(),
         listener=(stage / "share/antimatter/server.anpg").read_bytes(), startup=True, catalog=True,
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
-        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session)
+        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts)
 
 
 def seal(stage, report, key_path, create):
@@ -241,7 +250,7 @@ def seal(stage, report, key_path, create):
 
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
-            renderer_assets=False, renderer_session=False):
+            renderer_assets=False, renderer_session=False, live_renderer=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -306,7 +315,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                 raise ValueError(f"ANPG delivery mismatch for {role}")
         install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
                       renderer_index=renderer_index, renderer_assets=renderer_assets,
-                      renderer_session=renderer_session)
+                      renderer_session=renderer_session, live_renderer=live_renderer)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -327,7 +336,10 @@ if __name__ == "__main__":
                         help="sign v14 for individual module and stylesheet requests (includes renderer index)")
     parser.add_argument("--renderer-session", action="store_true",
                         help="sign v15 for one server serving the index and all direct assets (includes v14)")
+    parser.add_argument("--live-renderer", action="store_true",
+                        help="sign v16 for the desktop WebView and guest renderer server (includes v15)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
-            renderer_assets=args.renderer_assets, renderer_session=args.renderer_session)
+            renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
+            live_renderer=args.live_renderer)

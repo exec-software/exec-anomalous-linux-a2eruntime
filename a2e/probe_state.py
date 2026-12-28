@@ -37,7 +37,7 @@ _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
 _ASSET_SCENARIOS = ("asset", "asset-reopen")
-_SESSION_SCENARIOS = ("session", "session-reopen")
+_SESSION_SCENARIOS = ("session", "session-reopen", "live")
 _INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS, *_SESSION_SCENARIOS)
 _REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
 _HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS, *_INDEX_SCENARIOS)
@@ -285,6 +285,7 @@ class StateGrant:
         self._final_queries = 0
         self._setup = None
         self._members = None
+        self._pending_reads = set()
         self._renderer_steps = None
 
     @property
@@ -356,7 +357,7 @@ class StateGrant:
     def reopen(self):
         """Transfer only a completed migration witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
-                or self._scenario.endswith("-reopen")):
+                or self._scenario == "live" or self._scenario.endswith("-reopen")):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario + "-reopen")
         child._restart, self._handoff = self._handoff, None
@@ -377,7 +378,7 @@ class StateGrant:
         if asset is not None:
             members = session_members([asset])
         elif session is not None:
-            members += session_members(session)
+            members += session_members(session, live=self._scenario == "live")
         if self._restart is not None and self._members != members:
             raise ValueError("changed renderer selection")
         if self._restart is None:
@@ -394,12 +395,17 @@ class StateGrant:
             raise ValueError("wrong setup fixture")
         self._verify_setup()
         self._members = members
+        if self._scenario == "live":
+            self._pending_reads = set(members)
         steps = list(_PROFILE_STEPS)
         for i, name in enumerate(members):
             steps.extend(_HTTP_REQUEST)
             if i == 0:
                 steps.extend(_RENDERER_SETUP)
-            steps.append(("file.read_rooted_snapshot", "/renderer/" + name))
+            # In live mode WebView chooses the order after the index. The
+            # grant still requires one unused signed member at each step.
+            target = "/renderer/" if i and self._scenario == "live" else "/renderer/" + name
+            steps.append(("file.read_rooted_snapshot", target))
             steps.extend(_HTTP_RESPONSE)
         self._renderer_steps = tuple(steps)
 
@@ -816,7 +822,13 @@ class StateGrant:
         if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
                 type(limit) is not int or limit != 2097152):
             raise ValueError("unexpected renderer snapshot")
-        self._relay_request("file.read_rooted_snapshot", "/renderer/" + child)
+        if self._scenario == "live":
+            if child not in self._pending_reads or ("index.html" in self._pending_reads) != (child == "index.html"):
+                raise ValueError("unexpected live renderer snapshot")
+            self._relay_request("file.read_rooted_snapshot", "/renderer/" + (child if child == "index.html" else ""))
+            self._pending_reads.remove(child)
+        else:
+            self._relay_request("file.read_rooted_snapshot", "/renderer/" + child)
 
     def movie_event(self, op):
         if self._scenario not in _MOVIE_SCENARIOS or (op != "std_time.now" and not op.startswith("net.")):
@@ -904,6 +916,8 @@ class StateGrant:
             raise ValueError("settings checksum mismatch")
         if self._scenario in _INDEX_SCENARIOS:
             self._verify_setup()
+            if self._scenario == "live" and self._pending_reads:
+                raise ValueError("incomplete live renderer session")
         if self._scenario in _RELAY_SCENARIOS:
             self._require_relay()
             if self._scenario in _ENGINE_SCENARIOS:

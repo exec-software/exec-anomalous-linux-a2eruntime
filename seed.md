@@ -90,9 +90,15 @@ stylesheet gets its own comparison with Linux.
 `session` and `session-reopen` probes. One guest listener serves the
 index and all its direct dependencies with one setup decision per
 launch. The desktop also reaches ready when the setup controller replays
-those captured bodies. Next handle the CSS font request and connect the
-WebView to the live guest server. First-run setup creation remains separate.
-Keep the standalone smoke test, mixed run and hosted workflow separate.
+those captured bodies.
+[ADR 0024](docs/adr/0024-live-renderer.md) covers v16 `desktop live`.
+The WebView requests all 19 signed static files, including the CSS font,
+from one running guest server. Both roles run without the Linux NIL
+interpreter. All complete HTTP responses matched the Linux reference.
+The setup-only controller still refuses `user:get`. The About you page
+needs both reads. Next compare that fresh profile with Linux and verify
+the first-run form itself. Setup creation, saving and event streaming
+remain separate. Keep the smoke test, mixed run and hosted workflow.
 
 ## What remains
 

@@ -40,7 +40,7 @@ typedef struct {
 } Frame;
 typedef struct {
     uint32_t depth, sp, used;
-    uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received;
+    uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received, slot;
     int64_t listener;
     uint32_t global_count, cells_used, cell_limit, index_read, turn, clients;
     Span current;
@@ -53,7 +53,7 @@ typedef struct {
     Instruction code[CODE];
     struct { Span name; Value value; } globals[GLOBALS];
     uint8_t *strings;
-    uint32_t text_limit;
+    uint32_t text_limit, served;
     Span reply[REPLY];
     int64_t peers[SESSION_CLIENTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
@@ -473,7 +473,15 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
         if (n || value <= 0 || value > 128) return 0;
         m->received = (uint32_t)value;
         return 1;
-    case RECEIVED_TEXT: return !value && n == m->received;
+    case RECEIVED_TEXT:
+        if (value || n != m->received) return 0;
+        /* Only a live browser may reorder the assets. Pin the selection
+         * here so later controller messages cannot switch the snapshot. */
+        m->slot = PROBE_LIVE ? page->session.slot : m->turn;
+        if (m->slot >= m->clients || (!m->turn && m->slot) ||
+            (m->served & (1u << m->slot))) return 0;
+        m->served |= 1u << m->slot;
+        return 1;
     case SEND_COUNT: expected = sent; break;
     }
     return !n && value == expected;
@@ -589,7 +597,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
     int asset = PROBE_ACTIVE >= PROBE_ASSET;
     if (op == PROBE_INDEX_SNAPSHOT) {
-        const uint8_t *name = PROBE_PAGE->session.names[m->turn];
+        const uint8_t *name = PROBE_BINDINGS->names[m->slot];
         if (m->index_read || m->network_step >= TOTAL_STEPS ||
             health_steps[m->network_step].op != PROBE_SEND ||
             args[0].kind != NIL_TEXT || !IS(span(args[0]),"/renderer") ||
@@ -1298,7 +1306,7 @@ int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
                    "machine exceeds writable arena");
     if (size > UINT32_MAX || base > (asset ? ASSET_BASE : VM_RO_BASE) -
         sizeof(Machine) - cells * sizeof *m->cells - limit) return 9;
-    m->clients = session ? PROBE_PAGE->session.clients : PROBE_ACTIVE == PROBE_REPEAT ? 2 : 1;
+    m->clients = session ? PROBE_BINDINGS->clients : PROBE_ACTIVE == PROBE_REPEAT ? 2 : 1;
     if (m->clients > SESSION_CLIENTS) return 9;
     m->cell_limit = cells;
     m->text_limit = limit;

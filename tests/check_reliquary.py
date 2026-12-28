@@ -79,6 +79,38 @@ def check_session(renderer, policy, asset):
             "wrong renderer session policy")
 
 
+def check_live(renderer, policy, session):
+    """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
+    members = set(session["members"])
+    for name in session["members"]:
+        if not name.endswith(".css"):
+            continue
+        css = (renderer / name).read_text(encoding="utf-8")
+        # Skip quoted content and comments, keeping the url(...) tokens intact.
+        tokens = re.finditer(r'''(?<![\w-])url\([^)]*(?:\)|\Z)|/\*.*?(?:\*/|\Z)|\\.|'''
+                             r'''"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*' ''', css,
+                             re.IGNORECASE | re.DOTALL | re.VERBOSE)
+        for token in tokens:
+            text = token[0]
+            if text[:4].lower() != "url(" or ".ttf" not in text.lower():
+                continue
+            match = re.fullmatch(r'''(?i:url)\(\s*(["']?)/(assets/[a-zA-Z0-9_-]+-[a-zA-Z0-9_-]{8}\.ttf)\1\s*\)''',
+                                 text)
+            require(match and len(match[2]) <= 68, "invalid renderer font URL")
+            path = renderer / match[2]
+            require(path.is_file() and 0 < path.stat().st_size <= 2097152, "invalid renderer font")
+            members.add(match[2])
+    clients = len(members) + 1
+    require(2 <= clients <= 20, "invalid live renderer client count")
+    require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
+            "live renderer exceeds total byte limit")
+    expected = dict(session, fixtures=["live"], members=sorted(members), clients=clients,
+                    wait={"timeout_ms": 100, "count": 2 * clients, "ready": 1},
+                    order="index-then-browser", bridge=["setup:get"], ready="ready")
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong live renderer policy")
+
+
 def check_resources(root):
     """Check the entire published tree, independently of the CLI's inventory."""
     data = root / "share/antimatter"
@@ -147,7 +179,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 16)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 17)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -158,6 +190,10 @@ def check(bundle, scratch):
         require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
         require(("asset" in policy) == (revision >= 14), "wrong renderer asset scope")
         require(("session" in policy) == (revision >= 15), "wrong renderer session scope")
+        require(("live" in policy) == (revision >= 16), "wrong live renderer scope")
+        if revision >= 16:
+            require(adapter, "live renderer requires a WebView adapter")
+            support_files.add("probe_live.py")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -346,6 +382,10 @@ def check(bundle, scratch):
         for scenario in ("session", "session-reopen"):
             invoke(cli, "probe", renamed, "desktop", scenario, reject=True)
             invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
+    if policy and revision >= 16:
+        check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"])
+        invoke(cli, "probe", renamed, "server", "live", reject=True)
+        invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -454,7 +494,7 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "asset", member),
                      ("probe", candidate, "server", "asset-reopen", member),
                      ("probe", candidate, "server", "session"), ("probe", candidate, "server", "session-reopen"),
-                     ("probe", candidate, "desktop", "paired")):
+                     ("probe", candidate, "desktop", "paired"), ("probe", candidate, "desktop", "live")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")
         print(f"Rejected {case} before publication, trace or launch")

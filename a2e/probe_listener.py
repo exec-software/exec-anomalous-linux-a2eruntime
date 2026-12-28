@@ -98,21 +98,24 @@ class Listener:
         return 0, ""
 
 
-def _asset_name(name):
+def _asset_name(name, *, live=False):
     return (type(name) is str and len(name) <= 68 and
-            re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", name))
+            re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css|ttf)", name) and
+            (live or not name.endswith(".ttf")))
 
 
-def session_members(names):
+def session_members(names, *, live=False):
     """Freeze the signed order before the listener or state grant can be used."""
     if (type(names) not in (list, tuple) or not 1 <= len(names) <= 19 or
-            not all(_asset_name(name) for name in names) or list(names) != sorted(set(names))):
+            not all(_asset_name(name, live=live) for name in names) or list(names) != sorted(set(names))):
         raise ValueError("invalid renderer session members")
     return tuple(names)
 
 
 class HealthListener(Listener):
     """Serve a bounded sequence of fixed requests on the same private listener."""
+
+    live = False
 
     def __init__(self, reservation, *, clients=1, index=None, asset=None, session=None):
         super().__init__(reservation)
@@ -127,7 +130,7 @@ class HealthListener(Listener):
         if self.session:
             if index is None or asset is not None or not isinstance(session, dict):
                 raise ValueError("invalid renderer session")
-            names = session_members(list(session))
+            names = session_members(list(session), live=self.live)
             pending = tuple((name, session[name]) for name in names)
             if (any(type(body) is not bytes or not 0 < len(body) <= 2 << 20 for _, body in pending) or
                     len(index) + sum(len(body) for _, body in pending) > 4 << 20):
@@ -258,18 +261,24 @@ class HealthListener(Listener):
             if not chunk:
                 raise ValueError("incomplete health response")
             data.extend(chunk)
+        if data != payload:
+            raise ValueError("unexpected health response")
+        return self._validate_response(data, expected)
+
+    def _validate_response(self, data, expected):
         head, separator, body = data.partition(b"\r\n\r\n")
         status, *headers = head.split(b"\r\n")
         lengths = [h.partition(b":")[2].strip() for h in headers
                    if h.partition(b":")[0].lower() == b"content-length"]
-        if (data != payload or not separator or status != b"HTTP/1.1 200 OK"
+        if (not separator or status != b"HTTP/1.1 200 OK"
                 or lengths != [str(len(expected)).encode("ascii")] or body != expected
                 or any(h.lower().startswith(b"transfer-encoding:") for h in headers)):
             raise ValueError("unexpected health response")
         if self.asset:
             mime = b"text/javascript" if self.asset.endswith(".js") else b"text/css"
             types = [h.partition(b":")[2].strip() for h in headers if h.partition(b":")[0].lower() == b"content-type"]
-            if types != [mime + b"; charset=utf-8"]:
+            kind = b"font/ttf" if self.asset.endswith(".ttf") else mime + b"; charset=utf-8"
+            if types != [kind]:
                 raise ValueError("wrong renderer content type")
         self.response = dict(status=int(status.split()[1]), sha256=sha256(data).hexdigest(),
                              body_sha256=sha256(body).hexdigest(), body_bytes=len(body))
