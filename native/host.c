@@ -81,7 +81,7 @@ static void publish(const char *path, const byte *buf, size_t n, int append) {
 /* Retain authority and receipts outside all guest mappings. A rewritten
  * descriptor or probe page cannot grant a read or advance its sequence. */
 static volatile sig_atomic_t timed_probe, clock_granted, clock_count, clock_limit;
-static _Atomic int64_t clock_samples[REPEAT_SAMPLES];
+static _Atomic int64_t clock_samples[SESSION_SAMPLES];
 _Static_assert(__atomic_always_lock_free(sizeof(int64_t), 0), "signal-safe clock samples");
 
 static void clock_reply(greg_t *r) {
@@ -193,6 +193,8 @@ static void deliver(void) {
         for (int i = 0; i < clock_count; ++i) {
             int64_t ms = atomic_load_explicit(&clock_samples[i], memory_order_relaxed);
             if (i < CLOCK_SAMPLES) PROBE_PAGE->clocks[i] = ms;
+            else if (clock_limit == SESSION_SAMPLES)
+                ((int64_t *)ASSET_DATA)[i - CLOCK_SAMPLES] = ms;
             else PROBE_PAGE->more_clocks[i - CLOCK_SAMPLES] = ms;
         }
         __atomic_store_n(&PROBE_PAGE->clock_count, (uint32_t)clock_count, __ATOMIC_RELEASE);
@@ -222,7 +224,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int asset = argc > 2 && !strcmp(argv[1], "--asset-probe-fd");
+    int session = argc > 2 && !strcmp(argv[1], "--session-probe-fd");
+    int asset = session || (argc > 2 && !strcmp(argv[1], "--asset-probe-fd"));
     int index_probe = argc > 2 && !strcmp(argv[1], "--index-probe-fd");
     int repeat = argc > 2 && !strcmp(argv[1], "--repeat-probe-fd");
     int wide_health = asset || index_probe || repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
@@ -314,17 +317,27 @@ int main(int argc, char **argv) {
                  probe_fd, 0) != PROBE_PAGE || PROBE_PAGE->state ||
             (timed_probe && PROBE_PAGE->clock_count)) refuse("bad Linux probe channel");
         if (asset) {
-            /* The controller binds exactly one relative filename before entry. */
-            const char *name = (const char *)PROBE_PAGE->bulk;
-            size_t n = strnlen(name, ASSET_NAME + 1);
-            if (n <= 7 || n > ASSET_NAME || memcmp(name, "assets/", 7) ||
-                memchr(name + 7, '/', n - 7) || memchr(name, '\\', n) || strstr(name, "..") ||
-                mmap(ASSET_DATA, ASSET_MAPPING, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+            /* The name table shares the existing control page. Bind the
+             * index followed by a strictly sorted set of asset names. */
+            unsigned clients = session ? PROBE_PAGE->session.clients : 1;
+            if (session && (clients < 2 || clients > SESSION_CLIENTS ||
+                            memcmp(PROBE_PAGE->bulk, "index.html", 11))) refuse("bad renderer session");
+            const char *previous = NULL;
+            for (unsigned i = session ? 1 : 0; i < clients; ++i) {
+                const char *name = (const char *)PROBE_PAGE->session.names[i];
+                size_t n = strnlen(name, ASSET_NAME + 1);
+                if (n <= 7 || n > ASSET_NAME || memcmp(name, "assets/", 7) ||
+                    memchr(name + 7, '/', n - 7) || memchr(name, '\\', n) || strstr(name, "..") ||
+                    (previous && strcmp(previous, name) >= 0)) refuse("bad asset transfer");
+                previous = name;
+            }
+            if (mmap(ASSET_DATA, ASSET_MAPPING, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                      probe_fd, page) != ASSET_DATA) refuse("bad asset transfer");
         }
         close(probe_fd);
         clock_granted = (launch[6] & 4) != 0;
-        PROBE_ACTIVE = asset ? PROBE_ASSET : index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
+        PROBE_ACTIVE = session ? PROBE_SESSION : asset ? PROBE_ASSET :
+                       index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
                        engine ? PROBE_ENGINE : pattern ? PROBE_RELAY_PATTERN :
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :

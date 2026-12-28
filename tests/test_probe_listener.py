@@ -251,6 +251,62 @@ class HealthListenerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             listener.exchange("net.send_some", peer, 0, bad.replace(b"javascript", b"css"))
 
+    def test_session_serves_frozen_index_and_assets_on_distinct_peers(self):
+        files = {"assets/a-AbCd_123.js": b"script", "assets/b-DefGh_12.css": b"style"}
+        targets = [(None, b"index"), *files.items()]
+        reservation = self.new_listener(index=b"index", session=files)
+        files.clear()
+        peers = set()
+        for position, (asset, body) in enumerate(targets):
+            sock, listener, peer = self.receive(reservation, path="/" + (asset or ""))
+            self.assertNotIn(peer, peers)
+            self.assertTrue(listener.session)
+            self.assertIsNone(listener.response)
+            self.assertEqual((listener.asset, listener.index), (asset, body))
+            mime = "html" if not asset else "javascript" if asset.endswith(".js") else "css"
+            reply = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                     f"Content-Type: text/{mime}; charset=utf-8\r\n\r\n").encode() + body
+            for previous in peers:
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.send_some", previous, 0, reply)
+            peers.add(peer)
+            self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (len(reply), ""))
+            self.assertEqual(listener.response["sha256"], sha256(reply).hexdigest())
+            listener.exchange("net.unwatch", peer, 0, b"")
+            self.assertEqual((listener.asset, listener.index), (asset, body))
+            listener.exchange("net.close", peer, 0, b"")
+            self.assertTrue(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertEqual(listener.complete, position + 1 == len(targets))
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+
+    def test_session_only_advances_after_verified_eof(self):
+        files = {"assets/a-AbCd_123.js": b"script"}
+        _, listener, peer = self.receive(self.new_listener(index=b"index", session=files), path="/")
+        listener.exchange("net.send_some", peer, 0, self.padded_reply(b"index", 128))
+        listener._peer.sendall(b"x")
+        listener.exchange("net.unwatch", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        self.assertEqual((listener.asset, listener.index), (None, b"index"))
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+
+    def test_session_checks_count_order_and_aggregate_before_listen(self):
+        a, b = "assets/a-AbCd_123.js", "assets/b-AbCd_123.js"
+        full = b"x" * (2 << 20)
+        largest = {f"assets/a{i:02d}-AbCd_123.js": b"x" for i in range(19)}
+        self.new_listener(index=b"x", session=largest)
+        self.new_listener(index=b"x", session={a: full, b: full[:-1]})
+        bad = ({}, {a: b""}, {a: bytearray(b"x")}, {a: full + b"x"}, {a: full, b: full},
+               {b: b"x", a: b"x"}, {"index.html": b"x"}, {"../" + a: b"x"}, {**largest, b: b"x"})
+        for i, session in enumerate(bad):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.new_listener(index=b"x", session=session)
+        for options in ({}, {"index": b"x", "asset": a}, {"index": b"x", "clients": 2}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.new_listener(session={a: b"x"}, **options)
+
     def test_index_inclusive_limits_and_close_after_one_client(self):
         for index, size in ((b"x", 128), (b"y" * 2048, 2816)):
             with self.subTest(size=size):

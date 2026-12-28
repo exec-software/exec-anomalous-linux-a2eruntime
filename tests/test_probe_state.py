@@ -39,6 +39,7 @@ SETTINGS_PATH = "/state/dimension-settings"
 SETTINGS_LOCK = SETTINGS_PATH + "/settings.lock"
 STORE_PATH = SETTINGS_PATH + "/settings.bin"
 INDEX_SETUP = b'{"showOnStartup":true}\n'
+SESSION = ("assets/a-abcdefgh.js", "assets/b-abcdefgh.css")
 CREATE_ERROR = (0, "file.write_bytes_durable: destination already exists")
 UNCERTAIN = (0, "file.write_bytes_durable: publication durability uncertain")
 INSPECT_CHILD = "file.inspect_verified_rooted_directory"
@@ -212,6 +213,10 @@ class StateGrantTests(unittest.TestCase):
             grant.prepare_index(INDEX_SETUP)
         if scenario == "asset":
             grant.prepare_index(INDEX_SETUP, asset="assets/main-abcdefgh.js")
+        if scenario == "session":
+            members = list(SESSION)
+            grant.prepare_index(INDEX_SETUP, session=members)
+            members.clear()
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
         for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
@@ -219,7 +224,8 @@ class StateGrantTests(unittest.TestCase):
                 grant.request(op, name)
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
-                                                     "relay", "engine", "movie", "health", "repeat", "index", "asset"))
+                                                     "relay", "engine", "movie", "health", "repeat",
+                                                     "index", "asset", "session"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1213,6 +1219,56 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restarted.prepare_index(INDEX_SETUP, asset="assets/other-abcdefgh.js")
             restarted.prepare_index(INDEX_SETUP, asset=name)
+
+    def test_session_pins_member_order_and_checks_setup_only_on_first_request(self):
+        grant = self.index_grant("session")
+        for name in ("index.html", *SESSION):
+            if name != "index.html":
+                self.http_request(grant)
+                with self.assertRaises(ValueError):
+                    grant.request(INSPECT, "/state")
+                with self.assertRaises(ValueError):
+                    grant.catalog(PROBE, "/state", identity(self.state), "setup.json")
+            for other in ("index.html", *SESSION):
+                if other != name:
+                    with self.assertRaises(ValueError):
+                        grant.index_snapshot(other, 2097152)
+            grant.index_snapshot(name, 2097152)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097152)
+            self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+        self.first_launch.close()
+        with patch("os.write", side_effect=AssertionError("unexpected setup rewrite")), grant.reopen() as restarted:
+            for changed in (None, SESSION[:1], SESSION[::-1], (SESSION[0], "assets/c-abcdefgh.js")):
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    restarted.prepare_index(INDEX_SETUP, session=changed)
+            restarted.prepare_index(INDEX_SETUP, session=SESSION)
+            with self.assertRaises(ValueError):
+                restarted.prepare_index(INDEX_SETUP, session=SESSION)
+
+    def test_session_rechecks_setup_before_later_snapshots(self):
+        grant = self.index_grant("session")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        self.http_request(grant)
+        (self.state / "setup.json").write_bytes(INDEX_SETUP + b" ")
+        with self.assertRaisesRegex(ValueError, "setup fixture changed"):
+            grant.index_snapshot(SESSION[0], 2097152)
+        self.first_launch.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_session_requires_an_ordered_nonempty_set_of_assets(self):
+        with StateGrant(self.parent, "session") as grant:
+            for names in (None, [], SESSION[::-1], SESSION * 2, ("index.html",), (None,), SESSION[0]):
+                with self.subTest(names=names), self.assertRaises(ValueError):
+                    grant.prepare_index(INDEX_SETUP, session=names)
+            with self.assertRaises(ValueError):
+                grant.prepare_index(INDEX_SETUP, session=SESSION, asset=SESSION[0])
+            self.assertFalse(self.state.exists())
 
     def test_index_rechecks_setup_bytes_and_identity_after_probe(self):
         grant = self.index_grant()

@@ -135,6 +135,11 @@ ASSET_POLICY = dict(
     snapshot={"max_bytes": 2097152, "read_limit": 2097152, "modified_ms": 1700000000000},
     response={"status": 200, "max_bytes": 2098176},
 )
+SESSION_POLICY = dict(
+    ASSET_POLICY, fixtures=["session", "session-reopen"], total_bytes=4194304,
+    step_limit=3276800, call_limit=51200, clock_limit=1920, service_limit=1024,
+    text_limit=9437184, cell_limit=32768,
+)
 PAIRED_SERVER = {"execution": "linux-hosted-nil", "role": "server",
                  "network": "private-loopback", "profile": "disposable"}
 # Pin the actual desktop/main.matrix page-check, including line breaks.
@@ -186,7 +191,7 @@ def clock_descriptor(base):
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
-                 renderer_index=False, asset_members=None):
+                 renderer_index=False, asset_members=None, renderer_session=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -202,7 +207,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not repeat or wide, "repeat requires wide locals")
     require(not renderer_index or repeat, "renderer index requires repeat")
     require(asset_members is None or renderer_index, "renderer assets require index")
-    version = (14 if asset_members is not None else 13 if renderer_index else 12 if repeat else
+    require(not renderer_session or asset_members, "renderer session requires assets")
+    version = (15 if renderer_session else 14 if asset_members is not None else
+               13 if renderer_index else 12 if repeat else
                11 if wide else 10 if health else
                9 if movie else 8 if engine else 7 if relay else 6 if settings else
                5 if catalog else 4 if startup else 3 if loopback else 2)
@@ -247,6 +254,11 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         policy["index"] = INDEX_POLICY
     if asset_members is not None:
         policy["asset"] = dict(ASSET_POLICY, members=asset_members)
+    if renderer_session:
+        clients = 1 + len(asset_members)  # The first request is always the index.
+        require(clients <= 20, "too many renderer session clients")
+        policy["session"] = dict(SESSION_POLICY, members=asset_members, clients=clients,
+                                 wait=dict(SESSION_POLICY["wait"], count=2 * clients))
     return policy
 
 
@@ -328,13 +340,14 @@ def check_roles(report, spans):
                 ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
-                 "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14"),
+                 "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            renderer_assets = probe["schema"] == "a2e.linux.probe.v14"
+            renderer_session = probe["schema"] == "a2e.linux.probe.v15"
+            renderer_assets = renderer_session or probe["schema"] == "a2e.linux.probe.v14"
             renderer_index = renderer_assets or probe["schema"] == "a2e.linux.probe.v13"
             repeat = renderer_index or probe["schema"] == "a2e.linux.probe.v12"
             wide = repeat or probe["schema"] == "a2e.linux.probe.v11"
@@ -356,11 +369,14 @@ def check_roles(report, spans):
                     require(prefix + name in spans and
                             0 < len(spans[prefix + name]) <= ASSET_POLICY["snapshot"]["max_bytes"],
                             "missing or invalid signed renderer asset")
+                if renderer_session:
+                    total = sum(len(spans[prefix + name]) for name in ("index.html", *members))
+                    require(total <= SESSION_POLICY["total_bytes"], "renderer session exceeds total byte limit")
             policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
-                                  asset_members=members)
+                                  asset_members=members, renderer_session=renderer_session)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")
@@ -476,7 +492,11 @@ def run(receipt, report, spans, args):
 def call(receipt, report, spans, args, *, entry=False, scenario=None, asset=None):
     require(len(args) >= 2 and args[0] in ROLES, "call requires ROLE FUNCTION [TEXT ...]")
     role, function, *arguments = args
-    if scenario in ASSET_POLICY["fixtures"]:
+    session = scenario in SESSION_POLICY["fixtures"]
+    if session:
+        require(role == "server" and "session" in report.get("linux_probe", {}), "no signed session scenario")
+        require(not arguments and asset is None, "renderer session takes no arguments")
+    elif scenario in ASSET_POLICY["fixtures"]:
         policy = report.get("linux_probe", {})
         require(role == "server" and "asset" in policy, "no signed asset scenario")
         require(not arguments and asset in policy["asset"]["members"], "expected one signed renderer asset")
@@ -515,17 +535,21 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None, asset=None
                                                  *SETTINGS_POLICY["fixtures"], *RELAY_POLICY["fixtures"],
                                                  *ENGINE_POLICY["fixtures"], *MOVIE_POLICY["fixtures"],
                                                  *HEALTH_POLICY["fixtures"], *REPEAT_POLICY["fixtures"],
-                                                 *INDEX_POLICY["fixtures"], *ASSET_POLICY["fixtures"]):
+                                                 *INDEX_POLICY["fixtures"], *ASSET_POLICY["fixtures"],
+                                                 *SESSION_POLICY["fixtures"]):
                 require("listener_anpg" in policy, "no signed listener scenario")
                 require(scenario != "startup" or "startup" in policy, "no signed startup scenario")
                 require(scenario not in CATALOG_POLICY["fixtures"] or "catalog" in policy, "no signed catalog scenario")
                 require(scenario not in SETTINGS_POLICY["fixtures"] or "settings" in policy, "no signed settings scenario")
-                if index or asset is not None:
+                if index or session or asset is not None:
                     # The setup function still needs the ordinary edition-only descriptor.
                     command[4] = data / "server-listener.anpg"
                 command[4].write_bytes(bytes.fromhex(policy["listener_anpg"]))
             renderer = None
-            if asset is not None:
+            if session:
+                renderer = {name: spans[DATA + "renderer/" + name]
+                            for name in ("index.html", *policy["session"]["members"])}
+            elif asset is not None:
                 renderer = {asset: spans[DATA + "renderer/" + asset]}
             elif index:
                 renderer = {"index.html": spans[DATA + "renderer/index.html"]}

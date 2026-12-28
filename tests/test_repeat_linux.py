@@ -192,3 +192,114 @@ class LinuxRendererTests(unittest.TestCase):
         asset.parent.symlink_to(directory / "assets", target_is_directory=True)
         with self.assertRaises(OSError):
             linux.check_linux(self.root, setup=b"{}\n", asset=name)
+
+
+class RendererSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "state").mkdir()
+        self.source = self.root / "share/antimatter/renderer"
+        (self.source / "assets").mkdir(parents=True)
+        self.assets = {"assets/alpha-ABCDEFGH.js": b"script", "assets/beta-12345678.css": b"style"}
+        self.members = list(self.assets)
+        self.index = b"<html></html>"
+        self.setup = b"{}\n"
+        for name, body in {"index.html": self.index, **self.assets}.items():
+            (self.source / name).write_bytes(body)
+
+    def test_linux_session_stages_only_these_members_and_serves_them_on_one_process(self):
+        (self.source / "assets/other-abcdefgh.js").write_bytes(b"extra")
+        before = {p: linux._snapshot(p) for p in self.source.rglob("*") if p.is_file()}
+        staged = linux._seed_renderer(self.root, self.root, self.setup, members=self.members)
+        self.assertEqual(set(staged), {self.root / "state/setup.json", self.root / "renderer/index.html",
+                                      *(self.root / "renderer" / name for name in self.members)})
+        for path in staged:
+            if path.name != "setup.json":
+                self.assertEqual(path.stat().st_mtime_ns, linux.INDEX_MTIME_NS)
+        self.assertEqual(before, {p: linux._snapshot(p) for p in before})
+
+        self.enterContext(patch("a2e.probe.private_loopback"))
+        self.enterContext(patch.object(Path, "cwd", return_value=self.root))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root / "home"),
+                                                "ANTIMATTER_STATE_DIR": str(self.root / "state")}, clear=True))
+        self.enterContext(patch.object(Path, "read_text", return_value="header\n0: 0100007F:1234 0 0A"))
+        launch = self.enterContext(patch.object(linux.subprocess, "Popen"))
+        launch.return_value.poll.return_value = None
+        exchange = self.enterContext(patch.object(linux, "_exchange"))
+        exchange.side_effect = [dict(client_port=50100+i, response_sha256=str(i)) for i in range(3)]
+        result = linux._run(self.root, 0x1234, renderer=True, members=self.members)
+        launch.assert_called_once()
+        launch.return_value.kill.assert_called_once()
+        self.assertEqual(result["pid"], launch.return_value.pid)
+        self.assertEqual([(call.args, call.kwargs) for call in exchange.call_args_list],
+                         [((0x1234,), dict(index=body, asset=name))
+                          for name, body in [(None, self.index), *self.assets.items()]])
+
+    def test_linux_session_rejects_unordered_invalid_or_excess_inputs_before_launch(self):
+        too_many = [f"assets/asset{i:02d}-12345678.js" for i in range(20)]
+        with patch.object(linux.subprocess, "Popen") as launch:
+            for names in ([], too_many, self.members[::-1], self.members * 2, [None], ["index.html"],
+                          [self.members[0], "assets/b-12345678.js/extra"]):
+                with self.subTest(names=names), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, setup=self.setup, members=names)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, members=self.members)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=self.setup, members=self.members, asset=self.members[0])
+            for name in self.members:
+                (self.source / name).write_bytes(b"x" * linux.ASSET_LIMIT)
+            with self.assertRaisesRegex(ValueError, "4 MiB"):
+                linux.check_linux(self.root, setup=self.setup, members=self.members)
+            launch.assert_not_called()
+
+    def test_one_setup_decision_then_one_ordered_snapshot_per_response(self):
+        policy = dict(check_repeat.reliquary.SESSION_POLICY, members=self.members, clients=3)
+        root = dict(operation="file.inspect_rooted_directory", path="/state", value="42:7", error="")
+        decision = dict(operation="file.probe_verified_rooted_path", path="/state/setup.json", value="file", error="")
+        ready = dict(operation="net.next_ready")
+        clock = dict(operation="std_time.now")
+        send = dict(operation="net.send_some")
+        seed = dict(bytes=len(self.setup), sha256=sha256(self.setup).hexdigest())
+        events = [root]
+        for name, body in {"index.html": self.index, **self.assets}.items():
+            events.extend([ready, clock])
+            if name == "index.html":
+                events.extend([root, decision])
+            events.extend([dict(operation="file.read_rooted_snapshot", path="/renderer/" + name, limit=2097152,
+                                modified_ms=1700000000000, bytes=len(body), sha256=sha256(body).hexdigest(), error=""),
+                           clock, send])
+
+        def verify(rows):
+            run = dict(setup=seed, services=rows)
+            return check_repeat.check_snapshot(run, policy, self.index, self.setup, assets=self.assets)
+
+        self.assertEqual(verify(events), "42:7")
+        for altered in (events[:-5], events + events[-5:], events[:8] + events[-5:] + events[8:-5],
+                        [*events[:-3], root, decision, *events[-3:]],
+                        [*events[:-3], dict(events[-3], sha256="0"*64), *events[-2:]],
+                        [*events[:-3], dict(events[-3], path=events[-8]["path"]), *events[-2:]],
+                        [*events[:-3], send, clock, events[-3]]):
+            with self.subTest(events=altered), self.assertRaises(ValueError):
+                verify(altered)
+
+    def test_session_usage_is_bound_to_the_signed_limits(self):
+        policy = dict(check_repeat.reliquary.SESSION_POLICY, members=self.members, clients=3)
+        report = dict(linux_probe=dict(session=policy, settings={}), roles=dict(server=dict(sha256="role")))
+        receipt = dict(sha256="image")
+        run = dict(status="blocked", scenario="session", role="server", execution="anpg-native-nil",
+                   network="private-loopback", sha256="role", reliquary_sha256="image", members=self.members,
+                   anpg=dict(grants=["edition_read", "clock_read"], monotonic_ms=[1, 2, 3, 4]),
+                   blocked=dict(interop="net.wait", function="nil__std__net__wait", line=369),
+                   steps=1, calls=1, text_bytes=policy["text_limit"], cells_used=policy["cell_limit"],
+                   services=[dict(operation="net.wait")] * (3 + 17 * 3))
+        run.update({key: value for key, value in policy.items() if key.endswith("_limit")})
+        self.enterContext(patch.object(check_repeat, "check_settings"))
+        check_repeat.check_launch(run, "session", receipt, report)
+        for key in ("cells_used", "text_bytes"):
+            for usage in (True, 0, run[key]+1):
+                with self.subTest(key=key, usage=usage), self.assertRaises(ValueError):
+                    check_repeat.check_launch(dict(run, **{key: usage}), "session", receipt, report)
+        for change in (dict(asset=self.members[0]), dict(members=self.members[::-1]), dict(service_limit=9999),
+                       dict(text_limit=policy["text_limit"]+1), dict(cell_limit=policy["cell_limit"]+1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_repeat.check_launch(dict(run, **change), "session", receipt, report)

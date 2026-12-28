@@ -16,7 +16,7 @@ enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, LOCALS = 192, MOVIE_LOCALS = 25
 /* Preserve decimal literals as spans until use. Only the exact integer
  * subset has arithmetic, comparison and conversion support. */
 enum { DECIMAL_LITERAL = NIL_NONE + 1, RECORD, VARIANT, ARRAY, SNAPSHOT_BYTES };
-enum { CELLS = 8192, INDEX_CELLS = 10240, CONFIG = 4, REPLY = 128 };
+enum { CELLS = 8192, INDEX_CELLS = 10240, SESSION_CELLS = 32768, CONFIG = 4, REPLY = 128 };
 /* A value fits in two machine words. Aggregates need a cell index and a
  * type span. Scalars use the same storage for their 64-bit number. */
 typedef struct {
@@ -25,7 +25,7 @@ typedef struct {
     uint32_t length;
     union { int64_t num; const uint8_t *bytes; };
 } Value;
-_Static_assert(SNAPSHOT_BYTES <= UINT8_MAX && INDEX_CELLS <= UINT16_MAX && sizeof(Value) == 16, "guest value layout");
+_Static_assert(SNAPSHOT_BYTES <= UINT8_MAX && SESSION_CELLS <= UINT16_MAX && sizeof(Value) == 16, "guest value layout");
 
 static Span span(Value v) { return (Span){v.bytes,v.length}; }
 static Value named(uint8_t kind, uint16_t id, Span s) {
@@ -41,8 +41,8 @@ typedef struct {
 typedef struct {
     uint32_t depth, sp, used;
     uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received;
-    int64_t listener, peer;
-    uint32_t global_count, cells_used, cell_limit, index_read;
+    int64_t listener;
+    uint32_t global_count, cells_used, cell_limit, index_read, turn, clients;
     Span current;
     Instruction *last;
     Value stack[STACK];
@@ -55,6 +55,7 @@ typedef struct {
     uint8_t *strings;
     uint32_t text_limit;
     Span reply[REPLY];
+    int64_t peers[SESSION_CLIENTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
     /* Append the bounded text pool after the variable-size aggregate pool. */
     struct { Span name; Value value; uint32_t first, capacity; } cells[];
@@ -102,7 +103,8 @@ static int push_boolean(Machine *m, int n) { return push(m, boolean(n)); }
 static int push_string(Machine *m, Span s) { return push(m, string(s)); }
 static int enter(Machine *m, Span name, uint32_t argc) {
     Function fn;
-    uint32_t call_limit = PROBE_ACTIVE >= PROBE_REPEAT ? REPEAT_CALL_LIMIT :
+    uint32_t call_limit = PROBE_ACTIVE == PROBE_SESSION ? 51200 :
+                          PROBE_ACTIVE >= PROBE_REPEAT ? REPEAT_CALL_LIMIT :
                           PROBE_ACTIVE >= PROBE_MOVIE ? 8192 : CALL_LIMIT;
     if (m->depth >= DEPTH || m->sp < argc || NIL_RESULT->calls >= call_limit ||
         !nil_function(&m->db, name, &fn) || fn.params != argc || !fn.count || fn.count > CODE) return 0;
@@ -451,13 +453,17 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
     switch (step->reply) {
     case NEW_TOKEN:
         /* The SDK encodes readable handles as 8 * token + 1. */
-        /* Retain the closed peer's token until the next accept. */
-        if (n || value <= 0 || value > INT64_MAX / 8 || value == m->listener || value == m->peer) return 0;
+        if (n || value <= 0 || value > INT64_MAX / 8 || value == m->listener) return 0;
         if (step->op == PROBE_LISTEN) m->listener = value;
-        else m->peer = value;
+        else {
+            /* A descriptor may be recycled. Its old token stays retired. */
+            for (uint32_t i = 0; i < m->turn; ++i)
+                if (value == m->peers[i]) return 0;
+            m->peers[m->turn] = value;
+        }
         return 1;
     case LISTENER_READY: expected = m->listener * 8 + 1; break;
-    case PEER_READY: expected = m->peer * 8 + 1; break;
+    case PEER_READY: expected = m->peers[m->turn] * 8 + 1; break;
     case ADDRESS: {
         int64_t port;
         return !value && n > 10 && n <= 15 && IS(((Span){page->text,10}),"127.0.0.1:") &&
@@ -480,7 +486,8 @@ static int bytes_text(Machine *m, Value v, Span *out);
 static int bytes_array(Machine *m, const uint8_t *data, int64_t count, int64_t fill);
 static int probe(Machine *m, Span *a, uint32_t available) {
     int loopback = PROBE_ACTIVE >= PROBE_LOOPBACK;
-    if (!PROBE_ACTIVE || !m->entry || m->requests >= (loopback ? 256u : 32u)) return 0;
+    uint32_t requests = PROBE_ACTIVE == PROBE_SESSION ? 1024u : loopback ? 256u : 32u;
+    if (!PROBE_ACTIVE || !m->entry || m->requests >= requests) return 0;
     uint32_t op, count = 1;
     if (!a) {
         if (!loopback || !m->desktop || !available) return 0;
@@ -580,31 +587,26 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     int64_t first = 0, second = 0, third = 0;
     const SocketStep *step = NULL;
     enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
-    int asset = PROBE_ACTIVE == PROBE_ASSET;
+    int asset = PROBE_ACTIVE >= PROBE_ASSET;
     if (op == PROBE_INDEX_SNAPSHOT) {
+        const uint8_t *name = PROBE_PAGE->session.names[m->turn];
         if (m->index_read || m->network_step >= TOTAL_STEPS ||
             health_steps[m->network_step].op != PROBE_SEND ||
             args[0].kind != NIL_TEXT || !IS(span(args[0]),"/renderer") ||
             args[1].kind != NIL_TEXT ||
-            (asset ? (args[1].length > ASSET_NAME || PROBE_PAGE->bulk[args[1].length] ||
-                      !same(span(args[1]), (Span){PROBE_PAGE->bulk,args[1].length})) :
+            (asset ? (args[1].length > ASSET_NAME || name[args[1].length] ||
+                      !same(span(args[1]), (Span){name,args[1].length})) :
                      !IS(span(args[1]),"index.html")) ||
             args[2].kind != NIL_INT || args[2].num != 2097152) return 0;
         text = span(args[1]);
         first = args[2].num;
     } else if (PROBE_ACTIVE >= PROBE_HEALTH &&
         (op >= PROBE_WAIT || op == PROBE_LISTEN || op == PROBE_BLOCKING || op == PROBE_WATCH)) {
-        /* Only the repeat probe reuses the exchange after close. Never replay
-         * listen, set_blocking or watch on the original listener. Keep the
-         * task cursor monotonic so a third connection cannot be dispatched. */
-        uint32_t cursor = m->network_step;
-        if (cursor >= TOTAL_STEPS && PROBE_ACTIVE == PROBE_REPEAT)
-            cursor -= TOTAL_STEPS - SETUP_STEPS;
-        if (cursor >= TOTAL_STEPS) return 0;
-        step = &health_steps[cursor];
+        if (m->network_step >= TOTAL_STEPS) return 0;
+        step = &health_steps[m->network_step];
         if (op != step->op) return 0;
         if (step->token) {
-            first = step->token == LISTENER ? m->listener : m->peer;
+            first = step->token == LISTENER ? m->listener : m->peers[m->turn];
             if (args[0].kind != NIL_INT || args[0].num != first) return 0;
         }
         if (op == PROBE_LISTEN) {
@@ -700,7 +702,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     int bulk_send = op == PROBE_SEND && PROBE_ACTIVE >= PROBE_INDEX;
     uint8_t *bulk = asset ? ASSET_DATA : page->bulk;
     uint8_t *payload = bulk_send ? bulk : page->text;
-    uint32_t max_send = asset ? ASSET_RESPONSE : sizeof page->bulk;
+    int large = PROBE_ACTIVE == PROBE_ASSET || (asset && m->turn);
+    uint32_t max_send = large ? ASSET_RESPONSE : sizeof page->bulk;
     if (text.n > (bulk_send ? max_send : sizeof page->text) ||
         __atomic_load_n(&page->state,__ATOMIC_ACQUIRE)) return 0;
     page->sequence = ++m->requests;
@@ -721,7 +724,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         state = __atomic_load_n(&page->state,__ATOMIC_ACQUIRE);
     } while (state == 1);
     if ((state != 2 && state != 3) || page->sequence != m->requests ||
-        page->operation != op || page->length > (op == PROBE_INDEX_SNAPSHOT ? (asset ? ASSET_BYTES : 2048) + 64 : sizeof page->text) ||
+        page->operation != op || page->length > (op == PROBE_INDEX_SNAPSHOT ? (large ? ASSET_BYTES : 2048) + 64 : sizeof page->text) ||
         page->second || page->third != third || (state == 3 && page->first)) return 0;
     m->sp -= count;
     if (op == PROBE_SEARCH) {
@@ -752,7 +755,13 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     Value result;
     if (step || op == PROBE_WAIT || op == PROBE_NEXT) {
         if (state != 2 || (step ? !health_reply(m,step,page,text.n) : page->first || page->length)) return 0;
-        ++m->network_step;
+        /* Only a confirmed close rearms the next exchange. Setup is
+         * never replayed and each renderer request needs its own read. */
+        if (++m->network_step == TOTAL_STEPS && m->turn + 1 < m->clients) {
+            ++m->turn;
+            m->network_step = SETUP_STEPS;
+            m->index_read = 0;
+        }
     }
     if (op == PROBE_LISTEN && state != 3 && (!loopback || page->first <= 0)) return 0;
     /* The fresh profile authorizes only an absent idle snapshot. */
@@ -1081,7 +1090,7 @@ static int finish(Value value) {
 }
 
 static __attribute__((noinline)) int interpret(Machine *m) {
-    uint32_t fuel = PROBE_ACTIVE >= PROBE_REPEAT ? REPEAT_FUEL : FUEL;
+    uint32_t fuel = PROBE_ACTIVE == PROBE_SESSION ? 3276800 : PROBE_ACTIVE >= PROBE_REPEAT ? REPEAT_FUEL : FUEL;
     while (NIL_RESULT->steps < fuel) {
         ++NIL_RESULT->steps;
         Frame *f = &m->frames[m->depth - 1];
@@ -1281,13 +1290,16 @@ static void diagnostic(char *out, uint32_t capacity, Span s) {
 int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
     uintptr_t base = ((uintptr_t)data + size + 15) & ~(uintptr_t)15;
     Machine *m = (Machine *)base;
-    uint32_t cells = PROBE_ACTIVE >= PROBE_INDEX ? INDEX_CELLS : CELLS;
-    int asset = PROBE_ACTIVE == PROBE_ASSET;
-    uint32_t limit = asset ? 6u << 20 : 1u << 20;
-    _Static_assert(sizeof(Machine) + INDEX_CELLS * sizeof *m->cells + (6u << 20) <= ASSET_BASE - 0x804000,
+    int session = PROBE_ACTIVE == PROBE_SESSION;
+    uint32_t cells = session ? SESSION_CELLS : PROBE_ACTIVE >= PROBE_INDEX ? INDEX_CELLS : CELLS;
+    int asset = PROBE_ACTIVE >= PROBE_ASSET;
+    uint32_t limit = session ? 9u << 20 : asset ? 6u << 20 : 1u << 20;
+    _Static_assert(sizeof(Machine) + SESSION_CELLS * sizeof *m->cells + (9u << 20) <= ASSET_BASE - 0x804000,
                    "machine exceeds writable arena");
     if (size > UINT32_MAX || base > (asset ? ASSET_BASE : VM_RO_BASE) -
         sizeof(Machine) - cells * sizeof *m->cells - limit) return 9;
+    m->clients = session ? PROBE_PAGE->session.clients : PROBE_ACTIVE == PROBE_REPEAT ? 2 : 1;
+    if (m->clients > SESSION_CLIENTS) return 9;
     m->cell_limit = cells;
     m->text_limit = limit;
     m->strings = (uint8_t *)(m->cells + cells);
@@ -1312,6 +1324,11 @@ int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
     }
     if (!enter(m, name, m->sp)) return 12;
     int status = interpret(m);
+    if (session) {
+        /* Both pools are append-only, so these are also their peak sizes. */
+        PROBE_PAGE->session.cells_used = m->cells_used;
+        PROBE_PAGE->session.text_bytes = m->used;
+    }
     if (status && m->last) {
         NilResult *out = NIL_RESULT;
         Instruction *ins = m->last;

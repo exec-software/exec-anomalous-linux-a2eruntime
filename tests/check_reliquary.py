@@ -65,6 +65,20 @@ def check_assets(renderer, policy, index):
             "wrong renderer asset policy")
 
 
+def check_session(renderer, policy, asset):
+    """Apply the session bounds to the independently checked asset inventory."""
+    paths = ["index.html", *asset["members"]]
+    require(2 <= len(paths) <= 20, "invalid renderer session client count")
+    require(sum((renderer / name).stat().st_size for name in paths) <= 4194304,
+            "renderer session exceeds total byte limit")
+    expected = dict(asset, fixtures=["session", "session-reopen"], clients=len(paths),
+                    wait={"timeout_ms": 100, "count": 2 * len(paths), "ready": 1},
+                    step_limit=3276800, call_limit=51200, clock_limit=1920, service_limit=1024,
+                    total_bytes=4194304, text_limit=9437184, cell_limit=32768)
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer session policy")
+
+
 def check_resources(root):
     """Check the entire published tree, independently of the CLI's inventory."""
     data = root / "share/antimatter"
@@ -133,7 +147,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 15)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 16)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -143,6 +157,7 @@ def check(bundle, scratch):
         require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
         require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
         require(("asset" in policy) == (revision >= 14), "wrong renderer asset scope")
+        require(("session" in policy) == (revision >= 15), "wrong renderer session scope")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -326,6 +341,11 @@ def check(bundle, scratch):
                      ("server", "asset-reopen", "index.html"), ("server", "index", member),
                      ("server", "asset", member, member)):
             invoke(cli, "probe", renamed, *args, reject=True)
+    if policy and revision >= 15:
+        check_session(extracted / "share/antimatter/renderer", policy["session"], policy["asset"])
+        for scenario in ("session", "session-reopen"):
+            invoke(cli, "probe", renamed, "desktop", scenario, reject=True)
+            invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -433,6 +453,7 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "index"), ("probe", candidate, "server", "index-reopen"),
                      ("probe", candidate, "server", "asset", member),
                      ("probe", candidate, "server", "asset-reopen", member),
+                     ("probe", candidate, "server", "session"), ("probe", candidate, "server", "session-reopen"),
                      ("probe", candidate, "desktop", "paired")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")
