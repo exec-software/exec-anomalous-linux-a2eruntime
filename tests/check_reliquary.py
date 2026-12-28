@@ -215,7 +215,11 @@ def check(bundle, scratch):
             for operation in operations:
                 site = (("std_time", operation.removeprefix("std_time.")) if operation.startswith("std_time.")
                         else ("intrinsic", operation))
-                require(site in declared, f"{role}: missing signed call site for {operation}")
+                if role == "server" and operation == "std_time.now" and site not in declared:
+                    count = metadata["report"]["roles"][role]["opcodes"].get("TIME_NOW")
+                    require(type(count) is int and 0 < count <= 1_000_000, "missing server wall-clock opcode")
+                else:
+                    require(site in declared, f"{role}: missing signed call site for {operation}")
     require({p.name for p in public.parent.iterdir()} == support_files
             and not any(bundle.rglob("*.key")), "unexpected signing material or launcher files")
 

@@ -92,6 +92,11 @@ counts encoded calls. It neither grants access nor proves a call was reached.
 
 ## Repackage or debug an existing pair
 
+Set `NIL_SDK` to the CMake build that produced the bundled interpreter.
+The [split SDK compatibility checks](docs/adr/0021-split-sdk-editions.md)
+cover the annotated v3 desktop, the v4 server and the server's TIME_NOW
+instruction. Older unannotated v3 editions remain supported.
+
 From this repository, substitute the absolute paths of a trusted Linux
 bundle built with the updated launcher, a new destination and Anomalous.
 

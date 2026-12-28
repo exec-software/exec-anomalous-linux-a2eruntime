@@ -182,9 +182,12 @@ def install_probe(stage, report, *, wide_locals=False):
             pattern_hash = sha256(output.read_bytes()).hexdigest()
         if src and (src / "webview_runtime.cpp").is_file():
             output = libexec / "probe-webview"
-            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-I", src,
-                            NATIVE / "probe_webview.cpp", src / "webview_runtime.cpp", "-ldl",
-                            "-pthread", "-Wl,-z,relro,-z,now,-z,noexecstack", "-o", output], check=True)
+            # Split SDKs also define Context::mount here. Discard that unused UI
+            # path while requiring every standalone WebView symbol to resolve.
+            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-O2", "-ffunction-sections",
+                            "-I", src, NATIVE / "probe_webview.cpp", src / "webview_runtime.cpp",
+                            "-ldl", "-pthread", "-Wl,--gc-sections,--no-undefined,-z,relro,-z,now,-z,noexecstack",
+                            "-o", output], check=True)
             adapter_hash = sha256(output.read_bytes()).hexdigest()
     if wide_locals and not pattern_hash:
         raise ValueError("wide locals require the matching SDK pattern adapter")

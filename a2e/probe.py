@@ -664,8 +664,6 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     task.kill()
         if role == "server":
             output["locked"] = controller.locked
-        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
-            output["settings"] = controller.settings_evidence()
         if catalog and any(row["operation"] == "random.bytes" for row in events):
             steps, calls = struct.unpack_from("<II", channel, 1200)
             require(steps and calls, "missing pre-journal counters")
@@ -695,6 +693,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "probe returned a different edition")
             output.update(status="returned", **{k: reply[k] for k in
                           ("steps", "calls", "globals", "patterns", "value", "stdout")})
+        # Diagnose a VM failure before asking an interrupted migration or
+        # event loop for its completion witness.
+        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
+            output["settings"] = controller.settings_evidence()
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
                     "incomplete health exchange or unexpected stop")

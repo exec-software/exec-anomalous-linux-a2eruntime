@@ -291,6 +291,14 @@ def check_roles(report, spans):
             declared = {(site["namespace"], site["target"]) for site in inventory}
             requests = {("std_time", name[9:]) if name.startswith("std_time.") else ("intrinsic", name)
                         for name in expected[role]}
+            # The split SDK emits a zero-operand TIME_NOW instead of a direct
+            # std_time.now call. Both enter the same locked server service.
+            # Keep the literal interop inventory and its site counts intact.
+            if role == "server" and ("std_time", "now") in requests - declared:
+                opcodes = report["roles"][role].get("opcodes")
+                count = opcodes.get("TIME_NOW") if type(opcodes) is dict else None
+                if type(count) is int and 0 < count <= 1_000_000:
+                    requests.remove(("std_time", "now"))
             require(requests <= declared, "requested Linux probe outside edition inventory")
     prefix = DATA + "renderer/"
     renderer = {name[len(prefix):]: digest(value) for name, value in spans.items() if name.startswith(prefix)}

@@ -312,9 +312,16 @@ class CatalogGateTests(unittest.TestCase):
                 replies[-1] = replace(replies[-1], **change)
                 self.invoke(body, *replies, mode="health", failure=15)
 
+    def test_wall_clock_opcode_uses_the_timed_server_channel(self):
+        for mode in ("timed", "loopback", "settings", "engine", "movie", "wide-health"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode=mode), 123)
+        for mode in (None, "basic"):
+            self.invoke([op("TIME_NOW")], mode=mode, failure=16)
+        self.invoke([op("TIME_NOW")], mode="timed", role="desktop", failure=16)
+        self.invoke([op("TIME_NOW", "extra")], mode="timed", failure=16)
+
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
-        self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
-        self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
         for mode, count, limit in (("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
