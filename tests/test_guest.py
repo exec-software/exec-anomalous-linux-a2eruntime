@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 from a2e.package import build_loader, compress, descriptor
-from test_inspect_nil import image, text, word
+from test_inspect_nil import image, replace_word, text, word
 
 
 @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64",
@@ -52,6 +52,24 @@ class GuestTests(unittest.TestCase):
         desktop = image(3, 0)
         self.assertGreater(len(compress(server)), 8192)
         self.run_pair([(compress(raw), raw, 0) for raw in (server, desktop)])
+
+    def test_annotated_v3_is_delivered_unchanged_for_either_role(self):
+        server = image(3, 2)
+        desktop = image(3, 2, {3: word(1) + text("title") + text("desktop")})
+        self.run_pair([(compress(raw), raw, 0) for raw in (server, desktop)])
+
+    def test_annotation_support_does_not_admit_other_flags_or_section_layouts(self):
+        annotated = image(3, 2)
+        for first, second in (
+                (image(3, 1), image(3, 3)),
+                (image(3, 4), image(4, 0)),
+                (image(3, 2, {1: b""}), image(4, 2, {5: b""})),
+                (image(4, 1), image(4, 3)),
+                # A v3 edition cannot add a class section or substitute it for types.
+                (image(3, 2, {7: word(0)}), replace_word(annotated, 16, 7)),
+                # Duplicate section tag and an offset inside the section table.
+                (replace_word(annotated, 36, 1), replace_word(annotated, 20, 115))):
+            self.run_pair([(compress(raw), raw, 8) for raw in (first, second)])
 
     def test_malformed_compression_with_matching_input_digests(self):
         # A truncated extended literal run and a zero back-reference.

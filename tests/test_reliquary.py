@@ -221,6 +221,33 @@ class SignedTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "operations or descriptor"):
                 re.admit(self.signed(), self.public)
 
+    def test_server_wall_clock_opcode_satisfies_only_the_server_clock_requirement(self):
+        original = instruction
+
+        def lowered(name, *args):
+            if name == "INTEROP_CALL" and args[:2] == ("std_time", "now"):
+                return original("TIME_NOW")
+            return original(name, *args)
+
+        with patch(__name__ + ".instruction", side_effect=lowered):
+            self.install_editions(re.ROLES)
+        self.report["linux_probe"] = re.probe_policy(re.digest(b"test adapter"),
+                                                     self.files[re.DATA + "desktop.anpg"])
+        _, report, _ = re.admit(self.signed(), self.public)
+        server = report["roles"]["server"]
+        self.assertEqual(server["opcodes"]["TIME_NOW"], 1)
+        self.assertNotIn("now", {s["target"] for s in server["interop_targets"]})
+        for count in (None, 0, -1, 1.0, True, "1", 1_000_001):
+            self.report["roles"]["server"]["opcodes"]["TIME_NOW"] = count
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "edition inventory"):
+                re.admit(self.signed(), self.public)
+        self.report["roles"]["server"]["opcodes"]["TIME_NOW"] = 1
+        desktop = self.report["roles"]["desktop"]
+        desktop["opcodes"]["TIME_NOW"] = 1
+        desktop["interop_targets"] = [s for s in desktop["interop_targets"] if s["namespace"] != "std_time"]
+        with self.assertRaisesRegex(ValueError, "edition inventory"):
+            re.admit(self.signed(), self.public)
+
     def test_signed_v2_clock_sites_are_role_and_namespace_specific(self):
         self.install_editions(re.ROLES)
         self.report["linux_probe"] = re.probe_policy(re.digest(b"test adapter"),

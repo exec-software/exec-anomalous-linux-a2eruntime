@@ -71,19 +71,33 @@ static Value integer(int64_t n) { return (Value){.kind=NIL_INT, .num=n}; }
 static Value boolean(int n) { return (Value){.kind=NIL_BOOL, .num=!!n}; }
 static Value string(Span s) { return named(NIL_TEXT,0,s); }
 static int numeric(Value v) { return v.kind == NIL_INT || v.kind == NIL_BOOL; }
-static int decimal(Span s, int64_t *value) {
-    if (!s.n || s.n > 20) return 0;
+/* Only PUSH_CONST admits a hexadecimal prefix. Counts and ports remain
+ * decimal. Accumulate with the sign so INT64_MIN is representable. */
+static int parse_integer(Span s, int64_t *out, int literal) {
+    if (!s.n) return 0;
     int negative = s.p[0] == '-';
-    if (s.n == (uint32_t)negative) return 0;
+    uint32_t i = negative || s.p[0] == '+';
+    unsigned base = 10;
+    if (literal && s.n >= i + 2 && s.p[i] == '0' && (s.p[i+1] | 32) == 'x') {
+        base = 16;
+        i += 2;
+    } else if (s.n > 20 || s.p[0] == '+') return 0;
+    if (i == s.n) return 0;
     int64_t n = 0;
-    for (uint32_t i = negative; i < s.n; ++i) {
-        int d = s.p[i] - '0';
-        if (d < 0 || d > 9 || __builtin_mul_overflow(n, 10, &n) ||
-            __builtin_add_overflow(n, negative ? -d : d, &n)) return 0;
+    for (; i < s.n; ++i) {
+        unsigned c = s.p[i], d = c - '0';
+        if (d > 9) {
+            c |= 32;
+            if (base != 16 || c < 'a' || c > 'f') return 0;
+            d = c - 'a' + 10;
+        }
+        if (__builtin_mul_overflow(n,base,&n) ||
+            __builtin_add_overflow(n,negative ? -(int)d : (int)d,&n)) return 0;
     }
-    *value = n;
+    *out = n;
     return 1;
 }
+static int decimal(Span s, int64_t *out) { return parse_integer(s,out,0); }
 static int fractional(Span s) {
     if (!s.n || s.n > 32) return 0;
     uint32_t start = s.p[0] == '-', point = 0;
@@ -122,6 +136,7 @@ static int enter(Machine *m, Span name, uint32_t argc) {
     ++NIL_RESULT->calls;
     return 1;
 }
+static int payload_type(Value v, Span type);
 static int global(Machine *m, Instruction *ins, uint32_t available) {
     Span name = ins->args[0];
     uint32_t i = 0;
@@ -131,10 +146,7 @@ static int global(Machine *m, Instruction *ins, uint32_t available) {
     Value v = store ? m->stack[m->sp - 1] : m->globals[i].value;
     if (ins->argc == 2) {
         Span type = ins->args[1];
-        if (!((IS(type,"text") && v.kind == NIL_TEXT) ||
-              (IS(type,"i64") && v.kind == NIL_INT) ||
-              (IS(type,"i32") && v.kind == NIL_INT && v.num >= INT32_MIN && v.num <= INT32_MAX) ||
-              (IS(type,"f64") && v.kind == DECIMAL_LITERAL))) return 0;
+        if (!payload_type(v,type) || (IS(type,"i32") && (v.num < INT32_MIN || v.num > INT32_MAX))) return 0;
     }
     if (!store) return push(m, v);
     if (i == m->global_count) m->globals[m->global_count++].name = name;
@@ -936,7 +948,8 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
         return request(m);
     if (available) {
         Value v = m->stack[m->sp-1];
-        if (signature(a,"text.to_bytes",1,"i64") && v.kind == NIL_TEXT) {
+        if (v.kind == NIL_TEXT && (signature(a,"text.to_bytes",1,"array<u8>") ||
+                                   signature(a,"text.to_bytes",1,"i64"))) {
             --m->sp;
             return bytes_array(m,v.bytes,v.length,0);
         }
@@ -1137,7 +1150,7 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!nil_constant(&m->db, a[0], &value) || !push_string(m, value)) return 14;
         } else if ((op == OP_PUSH_CONST) && n == 1) {
             int64_t value;
-            if (decimal(a[0], &value)) {
+            if (parse_integer(a[0], &value, 1)) {
                 if (!push_integer(m, value)) return 14;
             } else if (!fractional(a[0]) ||
                        !push(m, named(DECIMAL_LITERAL,0,a[0]))) return 14;
@@ -1248,7 +1261,9 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             } else if (!enter(m, a[0], (uint32_t)count)) return 12;
         } else if (op == OP_INTEROP_CALL) {
             if (!interop(m, ins, available)) return 15;
-        } else if (!n && op == OP_TIME_NOW && PROBE_ACTIVE >= PROBE_MOVIE) {
+        } else if (!n && op == OP_TIME_NOW) {
+            /* probe() applies the same server, entry and timed-mode checks to
+             * this instruction and to an explicit std_time.now call. */
             Span now[] = {LITERAL("std_time"), LITERAL("now"), LITERAL("0"), LITERAL("i64")};
             if (!probe(m, now, available)) return 16;
         } else if (!n && (op == OP_TIME_SLEEP)) {
@@ -1268,6 +1283,8 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!numeric(*v)) return 14;
             if (!n && (op == OP_NOT)) *v = boolean(!v->num);
             else if (n == 1 && IS(a[0],"bool") && (uint64_t)v->num <= 1) v->kind = NIL_BOOL;
+            else if (n && v->kind == NIL_INT && IS(a[0],"u32")) v->num = (uint32_t)v->num;
+            else if (n && v->kind == NIL_INT && IS(a[0],"u64")) continue;
             else if (n == 1 && (IS(a[0],"i64") ||
                      (IS(a[0],"u8") && (uint64_t)v->num <= 255) ||
                      (IS(a[0],"i32") && v->num >= INT32_MIN && v->num <= INT32_MAX))) *v = integer(v->num);
