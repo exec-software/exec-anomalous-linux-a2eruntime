@@ -14,7 +14,8 @@ import subprocess
 import sys
 import tempfile
 
-from repeat_linux import SURFACE_BODIES, SURFACE_FILES, check_linux, read_renderer
+from repeat_linux import (COMMIT, COMMITTED, OPEN_LAYOUT, SURFACE_BODIES, SURFACE_FILES, check_linux,
+                          layout_evidence, layout_store, read_renderer, reopened_body)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a2e import reliquary
@@ -32,7 +33,35 @@ def network(run, clients=2):
     return rows
 
 
-def compare_sockets(rows, reference, *, index=None, asset=None, assets=None):
+def received_layout(events):
+    """Recover exactly the values selected by the browser, including the generated view ID."""
+    commits = []
+    for row in events:
+        if row["operation"] != "net.received":
+            continue
+        require(type(row["value"]) is str, "expected a textual HTTP request")
+        if not row["value"].startswith("POST "):
+            continue
+        request = row["value"].encode()
+        require(len(request) <= 4096, "oversized guest bridge request")
+        body = request.partition(b"\r\n\r\n")[2]
+        query = json.loads(body.decode())
+        require(type(query) is dict, "invalid bridge envelope")
+        if query.get("channel") != COMMIT:
+            continue
+        args = query.get("args")
+        require(type(args) is list and len(args) == 2 and type(args[1]) is int and args[1] == 0,
+                "expected first Lambda commit against version zero")
+        data = json.dumps(args[0], ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        layout_evidence(data)
+        require(body == b'{"channel":"surface:commit-layout","args":[' + data + b',0]}',
+                "noncanonical Lambda layout request")
+        commits.append(data)
+    require(len(commits) == 1, "expected one guest layout commit")
+    return commits[0]
+
+
+def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, layout=None, reopen=False):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     port = reference["port"]
     requests = [(asset, index)] if index is not None else [(None, None)] * 2
@@ -59,23 +88,31 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None):
     step("watch", 1, listener, 1)
     endpoints = set()
     for peer, linux, (name, body) in zip(handles[1:], reference["exchanges"], requests, strict=True):
-        if name in SURFACE_BODIES:
+        if name in SURFACE_BODIES or name == COMMIT:
             payload = '{"channel":"' + name + '","args":[]}'
+            read_back = reopen and name == OPEN_LAYOUT
+            if name == COMMIT:
+                require(layout is not None and not reopen, "unexpected commit or missing layout")
+                payload = '{"channel":"surface:commit-layout","args":[' + layout.decode() + ',0]}'
+                expected_body = COMMITTED
+            else:
+                expected_body = reopened_body(layout) if read_back else SURFACE_BODIES[name]
             request = (f"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
-                       f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
+                       f"Content-Type: application/json\r\nContent-Length: {len(payload.encode())}\r\n"
                        f"Connection: close\r\n\r\n{payload}")
-            require(len(request) <= 256 and linux.get("channel") == name and body == SURFACE_BODIES[name]
+            require(len(request.encode()) <= (4096 if name == COMMIT else 256)
+                    and linux.get("channel") == name and body == expected_body
                     and reliquary.canonical(linux.get("value")) == reliquary.canonical(json.loads(body)["result"]),
                     "wrong Linux desktop bridge exchange")
-            limit = 1024
+            limit = 4096 if read_back else 1024
         else:
             require("channel" not in linux and "value" not in linux, "unexpected Linux bridge response")
             path = "/" + (name or "") if body is not None else "/healthz"
             request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
             limit = (2 << 20) + 1024 if name else 2816
         require(linux["client_eof"] is True and linux["status"] == 200
-                and linux["request_bytes"] == len(request)
-                and linux["request_sha256"] == sha256(request.encode("ascii")).hexdigest(),
+                and linux["request_bytes"] == len(request.encode())
+                and linux["request_sha256"] == sha256(request.encode()).hexdigest(),
                 "Linux request or connection close mismatch")
         if body is not None:
             require(linux["body_bytes"] == len(body) and linux["body_sha256"] == sha256(body).hexdigest()
@@ -96,7 +133,7 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None):
         step("next_ready", 0)
         step("wait", 1, timeout_ms=100)
         step("next_ready", peer * 8 + 1)
-        step("receive", len(request), peer, 65536)
+        step("receive", len(request.encode()), peer, 65536)
         step("received", request)
         step("next_ready", 0)
         step("send_some", linux["response_bytes"], sha256=linux["response_sha256"],
@@ -108,27 +145,42 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None):
                 f"network operation {index + 1} differs from {wanted['operation']}")
 
 
-def check_settings(run, scenario, settings):
+def check_settings(run, scenario, settings, *, layout=None, reopen=False):
     store = run["settings"]
+    target = layout_store(layout) if layout is not None else MIGRATION_STORE
     require(run["locked"] is True and store["private"] is True and store["lock_held"] is True
-            and store["checksum_verified"] is True and store["published_bytes"] == len(MIGRATION_STORE)
-            and store["published_sha256"] == settings["replace_sha256"], "bad settings state")
+            and store["checksum_verified"] is True and store["published_bytes"] == len(target)
+            and store["published_sha256"] == sha256(target).hexdigest(), "bad settings state")
     path = settings["path"]
     initial = dict(path=path, error="", bytes=len(INITIAL_STORE), sha256=settings["create_sha256"])
     migrated = dict(path=path, error="", bytes=len(MIGRATION_STORE), sha256=settings["replace_sha256"])
     write, read = "file.write_bytes_durable", "file.read_regular_bytes"
     events = [row for row in run["services"] if row["operation"] == write
               or (row["operation"] == read and row["path"] == path)]
-    if scenario in ("repeat", "index", "asset", "session", "live"):
+    if reopen:
+        require(layout is not None and scenario == "live", "unexpected Lambda restart")
+        expected = [dict(path=path, operation=read, limit=settings["read_limit"], error="",
+                         bytes=len(target), sha256=sha256(target).hexdigest())]
+    elif scenario in ("repeat", "index", "asset", "session", "live"):
         verify = dict(initial, operation=read, limit=settings["read_limit"])
         expected = [dict(initial, operation=write, replace=False, value=1), verify, verify,
                     dict(migrated, operation=write, replace=True, value=1)]
+        if layout is not None:
+            expected.extend([dict(migrated, operation=read, limit=settings["read_limit"]),
+                             dict(path=path, operation=write, replace=True, value=1, error="", bytes=len(target),
+                                  sha256=sha256(target).hexdigest())])
     else:
         expected = [dict(migrated, operation=read, limit=settings["read_limit"])]
     require(reliquary.canonical(events) == reliquary.canonical(expected), "incorrect settings migration or reopen")
+    if reopen:
+        offset = run["services"].index(events[0])
+        proof = [dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
+                 expected[0], digest_event(target[:-64]), digest_event(target)]
+        require(offset > 0 and reliquary.canonical(run["services"][offset-1:offset+3]) == reliquary.canonical(proof),
+                "incorrect reopened settings checksums")
 
 
-def check_launch(run, scenario, receipt, report):
+def check_launch(run, scenario, receipt, report, *, layout=None, reopen=False):
     policy = report["linux_probe"]
     family = scenario.removesuffix("-reopen")
     require(family in ("repeat", "index", "asset", "session", "live") and scenario in policy[family]["fixtures"],
@@ -152,19 +204,70 @@ def check_launch(run, scenario, receipt, report):
     for key, value in usage.items():
         require(type(run[key]) is int and run[key] == signed[key] and type(value) is int and 0 < value <= run[key],
                 f"invalid {key} accounting")
-    check_settings(run, scenario, policy["settings"])
-    return network(run, signed["clients"])
+    clients = signed["clients"]
+    if family == "live" and "layout" in signed:
+        modified = run.get("layout", {}).get("modified_ms")
+        require(type(modified) is int and modified > 0 and layout is not None
+                and reliquary.canonical(run["layout"]) ==
+                reliquary.canonical(dict(layout_evidence(layout), modified_ms=modified)),
+                "wrong guest layout publication")
+        if reopen:
+            clients = signed["layout"]["reopen"]["clients"]
+    else:
+        require(layout is None and "layout" not in run and not reopen, "unexpected guest layout")
+    check_settings(run, scenario, policy["settings"], layout=layout, reopen=reopen)
+    return network(run, clients)
 
 
-def check_lambda_services(events, order):
+def digest_event(data):
+    return dict(operation="checksum.sha256_hex", bytes=len(data), value=sha256(data).hexdigest(), error="")
+
+
+def layout_events(layout, held, *, modified_ms=None):
+    """Rebuild the expected state transition independently of the grant implementation."""
+    info = layout_evidence(layout)
+    directory = "/state/dimension-settings"
+    path = directory + "/settings.bin"
+    store = layout_store(layout)
+
+    scoped = digest_event(("default/v1." + info["sha256"]).encode())
+    if modified_ms is not None:
+        return [held, scoped, dict(operation="file.read_verified_rooted_snapshot_with_permissions",
+                                  path=info["path"], limit=921600, bytes=len(layout), sha256=info["sha256"],
+                                  mode=0o600, modified_ms=modified_ms, error="")]
+
+    return [
+        held, digest_event(layout), scoped,
+        dict(operation="file.probe_verified_rooted_path", path=info["path"], value="missing", error=""),
+        dict(operation="file.create_verified_rooted_file", path=info["path"], bytes=len(layout), mode=0o600,
+             sha256=info["sha256"], value=1, error=""),
+        held, digest_event(store[:-64]), digest_event(store),
+        dict(operation="file.is_private_directory", path=directory, value=1, error=""),
+        dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
+        dict(operation="file.read_regular_bytes", path=path, bytes=len(MIGRATION_STORE), limit=262144,
+             sha256=sha256(MIGRATION_STORE).hexdigest(), error=""),
+        digest_event(MIGRATION_STORE),
+        dict(operation="file.write_bytes_durable", path=path, bytes=len(store), replace=True,
+             sha256=sha256(store).hexdigest(), value=1, error=""),
+    ]
+
+
+def check_lambda_services(events, order, *, layout=None, modified_ms=None):
     """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
     begin = next((i for i, row in enumerate(events) if row["operation"] == "net.wait"), None)
     require(begin is not None, "missing guest HTTP phase")
+    require(not any(row["operation"] in ("file.create_verified_rooted_file",
+                                         "file.read_verified_rooted_snapshot_with_permissions")
+                    or str(row.get("path", "")).startswith("/state/dimension-settings/layout-")
+                    for row in events[:begin]), "unexpected layout access before HTTP")
     locks = [row["value"] for row in events[:begin] if row["operation"] == "file.acquire_file_lock"
              and row.get("path") == "/state/dimension-settings/settings.lock" and row["error"] == ""]
     require(len(locks) == 1 and type(locks[0]) is int and locks[0] > 0, "missing guest settings lock")
     held = dict(operation="file.file_lock_is_held", handle=locks[0], value=1, error="")
     missing = [dict(operation="file.exists", path=path, value=0, error="") for path in SURFACE_FILES]
+    if modified_ms is not None:
+        require(type(modified_ms) is int and modified_ms > 0 and layout is not None, "invalid layout restart")
+        missing = missing[:1]  # The versioned settings reference supersedes the legacy layout file.
     probes = [row for row in events if row.get("path") in SURFACE_FILES]
     require(reliquary.canonical(probes) == reliquary.canonical(missing), "unexpected Lambda file access")
     clock = "std_time.now"
@@ -177,11 +280,14 @@ def check_lambda_services(events, order):
         reads = ["file.read_rooted_snapshot"]
         if name == "index.html":
             reads[:0] = ["file.inspect_rooted_directory", "file.probe_verified_rooted_path"]
-        elif name in SURFACE_BODIES:
-            reads = ["file.file_lock_is_held", "file.exists"]
+        elif name in SURFACE_BODIES or name == COMMIT:
             offset = cursor + len(request)
-            expected = [held, missing[list(SURFACE_BODIES).index(name)]]
-            require(reliquary.canonical(events[offset:offset+2]) == reliquary.canonical(expected),
+            if name == COMMIT or (name == OPEN_LAYOUT and modified_ms is not None):
+                expected = layout_events(layout, held, modified_ms=modified_ms)
+            else:
+                expected = [held, missing[list(SURFACE_BODIES).index(name)]]
+            reads = [row["operation"] for row in expected]
+            require(reliquary.canonical(events[offset:offset+len(expected)]) == reliquary.canonical(expected),
                     f"wrong lock or state read for {name}")
         operations = request + reads + response
         rows = events[cursor:cursor+len(operations)]
@@ -194,7 +300,7 @@ def check_lambda_services(events, order):
                     and type(row["value"]) is int and row["value"] > 0, "invalid HTTP wall clock")
 
 
-def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
+def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout=None, reopen=False):
     """Bind each read to its response and the one seeded setup decision."""
     require(run["setup"] == dict(bytes=len(setup), sha256=sha256(setup).hexdigest()), "wrong setup seed")
     snapshot = policy["snapshot"]
@@ -206,15 +312,18 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
     sends = [i for i, row in enumerate(events) if row["operation"] == "net.send_some"]
     if assets is not None:
         static = assets
+        clients = policy["layout"]["reopen"]["clients"] if reopen else policy["clients"]
         if "guest_bridge" in policy:
             order = ["index.html", *assets]
-            require([name for name in order if name in SURFACE_BODIES] == list(SURFACE_BODIES)
+            channels = list(SURFACE_BODIES) + ([COMMIT] if layout is not None and not reopen else [])
+            require([name for name in order if name in channels] == channels
                     and len(sends) == len(order), "incomplete Lambda desktop sequence")
-            check_lambda_services(events, order)
-            static = {name: data for name, data in assets.items() if name not in SURFACE_BODIES}
-            sends = [i for i, name in zip(sends, order, strict=True) if name not in SURFACE_BODIES]
+            check_lambda_services(events, order, layout=layout,
+                                  modified_ms=run["layout"]["modified_ms"] if reopen else None)
+            static = {name: data for name, data in assets.items() if name not in channels}
+            sends = [i for i, name in zip(sends, order, strict=True) if name not in channels]
         names = sorted(static) if policy.get("order") == "index-then-browser" else list(static)
-        require(asset is None and names == policy["members"] and len(assets) + 1 == policy["clients"],
+        require(asset is None and names == policy["members"] and len(assets) + 1 == clients,
                 "wrong session sequence")
         requests.extend(static.items())
     positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"]
@@ -266,7 +375,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     policy = report["linux_probe"]
     require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13",
                                  "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16",
-                                 "a2e.linux.probe.v17", "a2e.linux.probe.v18"),
+                                 "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Compare live guest WebView traffic, first-run defaults and Lambda desktop reads with Linux."""
+"""Compare live guest WebView traffic, first-run defaults and Lambda desktop state with Linux."""
 
 import argparse
 from hashlib import sha256
@@ -14,8 +14,10 @@ import subprocess
 import tempfile
 import time
 
-from check_repeat import check_launch, check_snapshot, compare_sockets, default_bytes, reliquary, require, setup_bytes
-from repeat_linux import SURFACE_BODIES, SURFACE_FILES, check_linux, read_renderer
+from check_repeat import (check_launch, check_snapshot, compare_sockets, default_bytes, received_layout,
+                          reliquary, require, setup_bytes)
+from repeat_linux import (COMMIT, COMMITTED, OPEN_LAYOUT, SURFACE_BODIES, SURFACE_FILES,
+                          check_linux, layout_evidence, read_renderer, reopened_body)
 
 
 GUEST_FILES = (
@@ -72,9 +74,11 @@ def run_webview(bundle, image):
         require(process.returncode == 0 and not errors.stat().st_size,
                 errors.read_text(errors="replace") or f"desktop live exited with {process.returncode}")
         guest = json.loads((root / "receipt.json").read_bytes())
-        for run in (guest, guest["live_server"]):
-            require(all(before <= t <= after for t in run["anpg"]["monotonic_ms"]),
-                    "clock sample outside the live launch")
+        launches = [guest, guest["reopen"]] if "reopen" in guest else [guest]
+        for launch in launches:
+            for run in (launch, launch["live_server"]):
+                require(all(before <= t <= after for t in run["anpg"]["monotonic_ms"]),
+                        "clock sample outside the live launch")
         return guest
 
 
@@ -176,7 +180,7 @@ def compare_bridge(control, setup, profile):
             "first-run bridge replies differ from Linux")
 
 
-def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
+def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, layout=None, reopen=False):
     policy = report["linux_probe"]
     require(guest["event"] == "linux.probe" and guest["scenario"] == "live" and guest["role"] == "desktop"
             and guest["network"] == "private-loopback" and guest["execution"] == "anpg-native-nil"
@@ -193,7 +197,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
     renderer = guest["renderer"]
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
-    surface = policy.get("schema") == "a2e.linux.probe.v18"
+    persist = policy.get("schema") == "a2e.linux.probe.v19"
+    surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
     if surface or policy.get("schema") == "a2e.linux.probe.v17":
         require(signed["bridge"] == ["setup:get", "user:get"]
                 and signed.get("profile_function") == "antimatter__preferences__default_profile"
@@ -213,17 +218,35 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
                 and "profile" not in guest and "profile_requests" not in renderer and "bridge_sha256" not in renderer,
                 "unexpected profile read in v16")
     order = renderer["order"]
-    require(type(order) is list and all(type(name) is str for name in order)
-            and order[:1] == ["index.html"] and len(order) == signed["clients"], "wrong live renderer order")
+    clients = signed["clients"]
     responses = dict(files)
+    channels = dict(SURFACE_BODIES)
+    if persist:
+        count = len(files) + len(channels)
+        expected = dict(expected_version=0, max_bytes=3072, commits=1,
+                        reopen=dict(clients=count, waits=2*count, response_limit=4096, read_limit=921600))
+        require(layout is not None and clients == count + 1
+                and reliquary.canonical(signed.get("layout")) == reliquary.canonical(expected),
+                "wrong signed Lambda layout scope")
+        if reopen:
+            clients = count
+            channels[OPEN_LAYOUT] = reopened_body(layout)
+        else:
+            channels[COMMIT] = COMMITTED
+    else:
+        require(not reopen and layout is None and "layout" not in signed and "layout" not in guest["live_server"],
+                "unexpected Lambda layout")
+    require(type(order) is list and all(type(name) is str for name in order)
+            and order[:1] == ["index.html"] and len(order) == clients, "wrong live renderer order")
     if surface:
-        expected = dict(channels=list(SURFACE_BODIES), method="POST", path="/api/bridge",
-                        max_bytes=256, response_limit=1024, missing=SURFACE_FILES)
+        expected = dict(channels=list(SURFACE_BODIES) + ([COMMIT] if persist else []),
+                        method="POST", path="/api/bridge", max_bytes=4096 if persist else 256,
+                        response_limit=1024, missing=SURFACE_FILES)
         require(reliquary.canonical(signed.get("guest_bridge")) == reliquary.canonical(expected)
                 and guest["live_server"].get("surface_files_absent") == SURFACE_FILES
-                and [name for name in order if name in SURFACE_BODIES] == list(SURFACE_BODIES),
-                "wrong Lambda desktop reads or state")
-        responses.update(SURFACE_BODIES)
+                and [name for name in order if name in channels] == list(channels),
+                "wrong Lambda desktop traffic or state")
+        responses.update(channels)
     else:
         require("guest_bridge" not in signed and "surface_files_absent" not in guest["live_server"],
                 "unexpected Lambda desktop reads")
@@ -249,17 +272,36 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
     return {name: responses[name] for name in order[1:]}
 
 
-def check(pair, *, first_run_profile=False, lambda_desktop=False):
+def check_restart(first, second):
+    """Bind the two windows to a single private profile and an unchanged settings generation."""
+    def directory(run):
+        rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
+                and row.get("path") == "/state/dimension-settings"]
+        require(len(rows) == 1 and rows[0]["error"] == "" and type(rows[0]["value"]) is str
+                and len(rows[0]["value"].split(":")) == 2 and all(x.isdecimal() for x in rows[0]["value"].split(":")),
+                "missing guest Dimension directory identity")
+        return rows[0]["value"]
+
+    before, after = first["live_server"], second["live_server"]
+    require(directory(before) == directory(after) and before["layout"] == after["layout"]
+            and before["settings"] == after["settings"], "guest layout changed on restart")
+    require(max(run["anpg"]["monotonic_ms"][-1] for run in (first, before))
+            <= min(run["anpg"]["monotonic_ms"][0] for run in (second, after)), "overlapping desktop launches")
+
+
+def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
-    surface = policy.get("schema") == "a2e.linux.probe.v18"
+    persist = policy.get("schema") == "a2e.linux.probe.v19"
+    surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
     fresh = surface or policy.get("schema") == "a2e.linux.probe.v17"
     require(fresh or policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
     require(fresh or not first_run_profile, "package with --first-run-profile first")
     require(surface or not lambda_desktop, "package with --lambda-desktop first")
+    require(persist or not lambda_layout, "package with --lambda-layout first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -281,27 +323,60 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False):
         if fresh:
             profile = default_bytes(minimal, minimal / image.name, report, folder, policy["live"]["profile_function"])
         guest = run_webview(minimal, minimal / image.name)
-    server = guest["live_server"]
-    require(server["event"] == "linux.probe" and "first_launch" not in server, "expected one live guest launch")
-    rows = check_launch(server, "live", receipt, report)
-    port = rows[0]["port"]
-    assets = check_desktop(guest, receipt, report, files, setup, port, profile=profile)
     index = files["index.html"]
-    check_snapshot(server, policy["live"], index, setup, assets=assets)
-    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True,
-                           first_run_profile=fresh, lambda_desktop=surface)
-    require(control["phase"] == "fresh" and server["settings"]["published_sha256"] == control["settings_sha256"]
-            and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
-    compare_sockets(rows, control, index=index, assets=assets)
+    launches = [guest]
+    layout = None
+    if persist:
+        require(type(guest.get("reopen")) is dict and "reopen" not in guest["reopen"],
+                "expected exactly two live desktops")
+        launches.append(guest["reopen"])
+        layout = received_layout(guest["live_server"]["services"])
+        check_restart(guest, guest["reopen"])
+    else:
+        require("reopen" not in guest, "unexpected second live desktop")
+
+    traces, orders, roots = [], [], []
+    for phase, desktop in enumerate(launches):
+        reopen = phase == 1
+        server = desktop["live_server"]
+        require(server["event"] == "linux.probe" and "first_launch" not in server, "expected one server per window")
+        rows = check_launch(server, "live", receipt, report, layout=layout, reopen=reopen)
+        assets = check_desktop(desktop, receipt, report, files, setup, rows[0]["port"],
+                               profile=profile, layout=layout, reopen=reopen)
+        roots.append(check_snapshot(server, policy["live"], index, setup, assets=assets, layout=layout, reopen=reopen))
+        traces.append(rows)
+        orders.append(assets)
+    require(len(set(roots)) == 1, "guest setup root changed on restart")
+
+    controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces], setup=setup, members=list(orders[0]),
+                           live=True, first_run_profile=fresh, lambda_desktop=surface, layout=layout,
+                           reopen_members=list(orders[1]) if persist else None)
+    for phase, (desktop, rows, assets, control) in enumerate(zip(launches, traces, orders, controls, strict=True)):
+        server = desktop["live_server"]
+        require(control["phase"] == ("fresh", "restart")[phase]
+                and server["settings"]["published_sha256"] == control["settings_sha256"]
+                and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
+        compare_sockets(rows, control, index=index, assets=assets, layout=layout, reopen=phase == 1)
+        if fresh:
+            compare_bridge(control, setup, profile)
+        if surface:
+            require(control.get("surface_files_absent") == SURFACE_FILES, "Linux published legacy desktop state")
     scope = "live renderer static HTTP responses"
     if fresh:
-        compare_bridge(control, setup, profile)
         scope += " and first-run setup:get and user:get replies"
     if surface:
-        require(control.get("surface_files_absent") == SURFACE_FILES, "Linux published Lambda desktop state")
         scope += " plus guest surface:get and surface:open-layout HTTP responses"
-    return {"matches_linux": True, "scope": scope,
-            "guest_bundle_files": list(GUEST_FILES), "reliquary": receipt, "guest": guest, "linux": control}
+    result = {"guest_bundle_files": list(GUEST_FILES), "reliquary": receipt, "guest": guest, "linux": controls[0]}
+    if persist:
+        initial, restart = controls
+        modified = initial["layout"]["modified_ms"]
+        expected = reliquary.canonical(dict(layout_evidence(layout), modified_ms=modified))
+        require(restart["pid"] != initial["pid"] and type(modified) is int and modified > 0
+                and all(reliquary.canonical(r["layout"]) == expected for r in controls),
+                "Linux layout did not survive restart")
+        result["linux_reopen"] = restart
+        scope += ", one surface:commit-layout and full desktop read-back after restart"
+    return {"matches_linux": True, "scope": scope, **result}
 
 
 if __name__ == "__main__":
@@ -309,6 +384,7 @@ if __name__ == "__main__":
     parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
     parser.add_argument("--first-run-profile", action="store_true", help="require signed v17 or later first-run reads")
     parser.add_argument("--lambda-desktop", action="store_true", help="require signed v18 Lambda desktop reads")
+    parser.add_argument("--lambda-layout", action="store_true", help="require signed v19 Lambda layout commit")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
-                           lambda_desktop=args.lambda_desktop), indent=2))
+                           lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout), indent=2))

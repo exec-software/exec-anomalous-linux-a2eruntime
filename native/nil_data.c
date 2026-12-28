@@ -14,7 +14,7 @@ typedef struct {
     const Span *member;
     const Span *assignment;
     const char *error;
-    uint32_t item_cap, total, count;
+    uint32_t item_cap, total, count, optional_at;
     int64_t limit;
 } Parser;
 
@@ -127,7 +127,11 @@ static int array(Parser *p, uint32_t depth) {
             uint32_t start = p->pos;
             if (!value(p, depth + 1)) return 0;
             if (split) {
-                if (p->total++ < p->limit) {
+                /* Retain just the selected encoded value, still validating
+                 * all following entries and the closing delimiter. */
+                if (p->optional_at) {
+                    if (p->total++ != p->limit) p->pos = start;
+                } else if (p->total++ < p->limit) {
                     if (p->count >= p->item_cap) return 0;
                     p->items[p->count++] = (Span){p->out + start, p->pos - start};
                 } else p->pos = start;
@@ -321,7 +325,7 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (!budget || i >= op.n || op.p[i++] != ':') return 0;
         op.p += i;
         op.n -= i;
-        if (!equal(op, "array_items") && (index || !(equal(op, "from_json") ||
+        if (!equal(op, "array_items") && !equal(op, "optional_at") && (index || !(equal(op, "from_json") ||
             equal(op, "optional_get") || equal(op, "kind") || equal(op, "set") || equal(op, "size")))) return 0;
         if (source.n > budget) failure = "source exceeds the caller's JSON byte limit";
         else if (argument.n > budget) failure = "argument exceeds the caller's JSON byte limit";
@@ -370,8 +374,9 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         space(&p);
         int first = peek(&p);
         int size = equal(op, "size");
-        if (equal(op, "array_items")) {
-            if (index < 0 || peek(&p) != '[') return 0;
+        p.optional_at = equal(op, "optional_at");
+        if (p.optional_at || equal(op, "array_items")) {
+            if (!p.optional_at && (index < 0 || first != '[')) return 0;
             p.items = items;
             p.limit = index;
         } else if (index || !(lookup || p.assignment || text || boolean || numeric || shape || size ||
@@ -379,7 +384,10 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (!(text && first == '"' ? quoted(&p, -1) : value(&p, 0))) return 0;
         space(&p);
         if (p.input.n) return 0;
-        const char *error = size && first != '[' && first != '{' ? "expected array or object" :
+        if (p.optional_at) p.items = 0;
+        const char *error = p.optional_at && first != '[' ? "expected array" :
+                            p.optional_at && index < 0 ? "array index out of range" :
+                            size && first != '[' && first != '{' ? "expected array or object" :
                             (lookup || p.assignment) && first != '{' ? "expected object" :
                             text && first != '"' ? "expected text" :
                             numeric && first != '-' && (first < '0' || first > '9') ? "expected number" :

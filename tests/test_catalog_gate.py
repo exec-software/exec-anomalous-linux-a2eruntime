@@ -36,6 +36,9 @@ BOOL_RESULT = "nil::std::core::Result<bool,text>"
 BYTES_RESULT = "nil::std::core::Result<array<u8>,text>"
 SNAPSHOT = "nil::std::io::FileSnapshot"
 SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
+PERMISSIONS = "nil::std::io::FileSnapshotWithPermissions"
+PERMISSIONS_RESULT = f"nil::std::core::Result<{PERMISSIONS},text>"
+LAYOUT_NAME = b"lambda-layout.json"
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -122,6 +125,44 @@ def bridge_post(name="surface:get", size=256):
     return header.ljust(size-len(tail), b"x") + tail
 
 
+def layout_turns(size=4096):
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, bridge_post()) +
+            browser_turn(2, bridge_post("surface:open-layout")) +
+            browser_turn(3, bridge_post("surface:commit-layout", size)))
+
+
+def array_bytes(size):
+    return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "255"),
+            op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8")]
+
+
+def layout_create(size, parents=False):
+    return [op("PUSH_CONST_STR", key) for key in ("root", "id", "layout")] + [
+        *array_bytes(size), op("PUSH_CONST", str(int(parents))), op("CAST", "bool"), service(probe.LAYOUT_CREATE, 5)]
+
+
+def layout_creation(size):
+    return Exchange(probe.LAYOUT_CREATE, ROOT + IDENTITY + LAYOUT_NAME + b"\xff" * size,
+                    len(ROOT), len(IDENTITY), len(LAYOUT_NAME), value=1)
+
+
+def committed_turns(size=4096):
+    events = layout_turns(size)
+    events.insert(-3, (layout_create(1), layout_creation(1)))
+    return events
+
+
+def layout_read(limit=921600, result=PERMISSIONS_RESULT):
+    return [op("PUSH_CONST_STR", key) for key in ("root", "id", "layout")] + [
+        op("PUSH_CONST", str(limit)), service(probe.LAYOUT_READ, 4, result)]
+
+
+def layout_snapshot(data):
+    return Exchange(probe.LAYOUT_READ, ROOT + IDENTITY + LAYOUT_NAME, len(ROOT), len(IDENTITY), 921600,
+                    1701234567890, data + sha256(data).hexdigest().encode())
+
+
 def health_program(turn):
     body, replies = [], []
     for instructions, exchange in turn:
@@ -194,6 +235,8 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
+              "layout": LAYOUT_NAME,
+              "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
@@ -230,7 +273,7 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        session = mode in ("session", "live", "lambda")
+        session = mode in ("session", "live", "lambda", "layout", "layout-reopen")
         asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
@@ -267,11 +310,14 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        start = bulk if (asset or mode == "index") and exchange.target == "net.send_some" else 32
+                        extended = exchange.target == probe.LAYOUT_CREATE or (
+                            exchange.target == "checksum.sha256_hex" and size > 1024)
+                        start = bulk if extended or ((asset or mode == "index") and exchange.target == "net.send_some") else 32
                         self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
-                        start = bulk if exchange.target == probe.INDEX_READ else 32
+                        long_request = exchange.target == "net.received" and len(data) > 1024
+                        start = bulk if exchange.target in (probe.INDEX_READ, probe.LAYOUT_READ) or long_request else 32
                         self.assertLessEqual(len(data), length - bulk if start == bulk else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
                         page[start:start+len(data)] = data
@@ -500,7 +546,8 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
         padding = op("LABEL", "pad")
-        for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240)):
+        for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
+                               ("layout-reopen", 10240)):
             with self.subTest(mode=mode):
                 # The return instruction is appended by edition().
                 body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
@@ -565,9 +612,143 @@ class CatalogGateTests(unittest.TestCase):
         for wrong in (index_read(), third[14][0]):
             self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2, 1), failure=15)
 
+    def test_layout_long_post_is_copied_before_the_asset_area_is_reused(self):
+        for size in (1024, 1025, 4096):
+            with self.subTest(size=size):
+                body, replies = health_program(committed_turns(size))
+                request = bridge_post("surface:commit-layout", size)
+                # The final HTTP response overwrites the beginning of the
+                # transfer area. Compare the whole saved request in the VM.
+                check = [op("LOAD_LOCAL", "net.received"), service("text.to_bytes", 1, "i64"),
+                         service("checksum.sha256_hex", 1, TEXT_RESULT),
+                         op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+                if size <= 3072:
+                    digest = sha256(request).hexdigest()
+                    reply = Exchange("checksum.sha256_hex", request, data=digest.encode())
+                    self.assertEqual(self.invoke([*body, *check], *replies, reply, kind="text", mode="layout",
+                                                 corrupt=choose_slots(0, 2, 3, 4)), digest)
+                else:
+                    self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received"), op("STRLEN")],
+                                                 *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4)), size)
+
+    def test_layout_full_capacity_still_allows_assets_after_the_commit(self):
+        names = (b"index.html", *MAX_ASSETS.values())
+        turns = committed_turns()
+        slots = [0, 20, 21, 22]
+        for slot in range(19, 0, -1):
+            turns += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+            slots.append(slot)
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="layout",
+                                     session_names=names, corrupt=choose_slots(*slots)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="layout",
+                    session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_layout_commit_rejects_wrong_bulk_path_and_receive_length(self):
+        before = layout_turns()[:-17]
+        for request in (b"POST /api/bridge", b"POST /wrong HTTP/1.1".ljust(1025)):
+            body, replies = health_program(before + browser_turn(3, request)[:13])
+            self.invoke(body, *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for size in (1024, 1026, 4097):
+            body, replies = health_program(layout_turns(1025)[:-4])
+            replies[-1] = replace(replies[-1], data=bridge_post("surface:commit-layout", size))
+            self.invoke(body, *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_only_layout_commit_can_use_the_long_receive_and_the_third_post(self):
+        index = browser_turn(0, b"GET /", ("index", b"index.html"))
+        select = browser_turn(1, bridge_post())
+        last = browser_turn(2, bridge_post("surface:commit-layout", 1025))
+        for sequence, slots in ((index + last[:13], (0, 2)), (index + select + last[:13], (0, 2, 3)),
+                                (index + select + last[:13], (0, 2, 4)), (index + last[:13], (0, 4)),
+                                (index + last[:13], (0, 1)), (layout_turns(4097)[:-5], (0, 2, 3)),
+                                (committed_turns() + browser_turn(4, bridge_post())[:13], (0, 2, 3, 4, 4))):
+            with self.subTest(slots=slots):
+                body, replies = health_program(sequence)
+                self.invoke(body, *replies, mode="layout", corrupt=choose_slots(*slots), failure=15)
+        body, replies = health_program(layout_turns(256)[:-4])
+        self.invoke(body, *replies, mode="lambda", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        body, replies = health_program(committed_turns()[:-3])
+        self.invoke([*body, *net_call("send_some", PEER - 3, "oversize", 0)], *replies,
+                    mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_layout_create_requires_commit_slot_false_parent_flag_and_bounded_bytes(self):
+        first = layout_turns()[:-3]
+        body, replies = health_program(first)
+        unwrap = op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool")
+        for size in (1, 3072):
+            create = layout_creation(size)
+            self.assertIs(self.invoke([*body, *layout_create(size), unwrap], *replies, create, mode="layout",
+                                      kind="bool", corrupt=choose_slots(0, 2, 3, 4)), True)
+        self.invoke([*body, *layout_create(1), op("POP"), *layout_create(1)], *replies, layout_creation(1),
+                    mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        empty_name = layout_create(1)
+        empty_name[2] = op("PUSH_CONST_STR", "relative")
+        for bad in (layout_create(0), layout_create(3073), layout_create(1, True), empty_name, index_read(),
+                    net_call("send_some", PEER - 3, "large", 0)):
+            self.invoke([*body, *bad], *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        premature, served = health_program(first[:-1])
+        self.invoke([*premature, *layout_create(1)], *served, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for mode in ("layout", "lambda", "session", "live"):
+            self.invoke(layout_create(1), mode=mode, failure=15)
+        body, replies = health_program(layout_turns()[:-20])
+        self.invoke([*body, *layout_create(1)], *replies, mode="layout", corrupt=choose_slots(0, 2, 3), failure=15)
+
+    def test_only_layout_can_hash_a_large_payload(self):
+        for size in (1025, 3072):
+            data = b"\xff" * size
+            digest = sha256(data).hexdigest()
+            checksum = [*array_bytes(size), service("checksum.sha256_hex", 1, TEXT_RESULT),
+                        op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+            reply = Exchange("checksum.sha256_hex", data, data=digest.encode())
+            for mode in ("layout", "layout-reopen"):
+                self.assertEqual(self.invoke(checksum, reply, mode=mode, kind="text"), digest)
+            self.invoke(checksum, mode="lambda", failure=15)
+        self.invoke([*array_bytes(3073), service("checksum.sha256_hex", 1, TEXT_RESULT)], mode="layout", failure=15)
+
+    def test_reopen_returns_typed_private_snapshot_across_the_next_send(self):
+        events = layout_turns()[:-17]
+        body, replies = health_program(events[:-3])
+        long_send = Exchange("net.send_some", b"z" * 4096, first=PEER - 2, value=4096)
+        tail, final = health_program([(net_call("send_some", PEER - 2, "reopened", 0), long_send), *events[-2:]])
+        record = [*layout_read(), op("UNWRAP_VARIANT", "1", PERMISSIONS_RESULT, PERMISSIONS), op("STORE_LOCAL", "r")]
+        for data in (b"{}", bytes(range(256)) * 12):
+            for name, expected in (("content", len(data)), ("sha256", sha256(data).hexdigest()),
+                                   ("modified_ms", 1701234567890), ("permissions", 0o600)):
+                with self.subTest(size=len(data), field=name):
+                    get = [op("LOAD_LOCAL", "r"), op("GET_FIELD", name)]
+                    if name == "content":
+                        get.append(op("LEN"))
+                    kind = "text" if name == "sha256" else "i64"
+                    actual = self.invoke([*body, *record, *tail, *get], *replies, layout_snapshot(data), *final,
+                                         kind=kind, mode="layout-reopen", corrupt=choose_slots(0, 2, 3))
+                    self.assertEqual(actual, expected)
+
+    def test_reopen_is_one_use_and_only_enlarges_the_open_layout_reply(self):
+        body, replies = health_program(layout_turns()[:-20])
+        reply = layout_snapshot(b"{}")
+        for mode in ("layout", "lambda"):
+            self.invoke([*body, *layout_read()], *replies, mode=mode, corrupt=choose_slots(0, 2, 3), failure=15)
+        for call in (layout_create(1), layout_read(limit=921601), layout_read(result=SNAPSHOT_RESULT),
+                     net_call("send_some", PEER - 2, "large", 0)):
+            self.invoke([*body, *call], *replies, mode="layout-reopen", corrupt=choose_slots(0, 2, 3), failure=15)
+        for bad in (layout_snapshot(b""), layout_snapshot(b"z" * 3073), replace(reply, data=b"{}" + b"G" * 64),
+                    replace(reply, status=3, value=0, data=b"error")):
+            self.invoke([*body, *layout_read()], *replies, bad, mode="layout-reopen",
+                        corrupt=choose_slots(0, 2, 3), failure=15)
+        for call in (layout_read(), layout_create(1), net_call("send_some", PEER - 2, "too_long", 0)):
+            self.invoke([*body, *layout_read(), op("POP"), *call], *replies, reply, mode="layout-reopen",
+                        corrupt=choose_slots(0, 2, 3), failure=15)
+        first, reads = health_program(layout_turns()[:-37])
+        for call in (layout_read(), net_call("send_some", PEER - 1, "oversize", 0)):
+            self.invoke([*first, *call], *reads, mode="layout-reopen", corrupt=choose_slots(0, 2), failure=15)
+        sequence = layout_turns(256)[:-4]
+        sequence.insert(-16, (layout_read(), reply))
+        short, received = health_program(sequence)
+        self.invoke(short, *received, mode="layout-reopen", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
-        for mode in ("session", "live", "lambda"):
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
             self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
             self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
             for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
@@ -581,7 +762,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_session_service_count_includes_non_network_operations(self):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
-        for mode in ("session", "live", "lambda"):
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
             self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
             self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
@@ -699,7 +880,8 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
+        for mode, count, limit in (("layout-reopen", 1920, 288), ("layout", 1920, 288),
+                                    ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
                                    ("asset", 192, 288),
                                    ("index", 192, 288), ("repeat", 192, 288),
                                    ("wide-health", 128, 288), ("wide-movie", 96, 288),
@@ -931,7 +1113,8 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
-                            ("session", 51200), ("live", 51200), ("lambda", 51200)):
+                            ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
+                            ("layout-reopen", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -947,7 +1130,8 @@ class CatalogGateTests(unittest.TestCase):
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
-                            ("session", 3276800), ("live", 3276800), ("lambda", 3276800)):
+                            ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
+                            ("layout-reopen", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -957,7 +1141,8 @@ class CatalogGateTests(unittest.TestCase):
             return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
         for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
-                            ("session", 32768), ("live", 32768), ("lambda", 32768)):
+                            ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
+                            ("layout-reopen", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

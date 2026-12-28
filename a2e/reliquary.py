@@ -217,7 +217,7 @@ def clock_descriptor(base):
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
                  renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
-                 first_run_profile=False, lambda_desktop=False):
+                 first_run_profile=False, lambda_desktop=False, lambda_layout=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -238,7 +238,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "live renderer requires a session and the matching WebView adapter")
     require(not first_run_profile or live_fonts is not None, "first-run profile requires live renderer")
     require(not lambda_desktop or first_run_profile, "Lambda desktop requires first-run profile")
-    version = (18 if lambda_desktop else 17 if first_run_profile else 16 if live_fonts is not None else
+    require(not lambda_layout or lambda_desktop, "Lambda layout requires Lambda desktop")
+    version = (19 if lambda_layout else 18 if lambda_desktop else 17 if first_run_profile else
+               16 if live_fonts is not None else
                15 if renderer_session else 14 if asset_members is not None else
                13 if renderer_index else 12 if repeat else
                11 if wide else 10 if health else
@@ -253,6 +255,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         ops = {**ops, "server": [*ops["server"], *HEALTH_OPS]}
     if renderer_index:
         ops = {**ops, "server": [*ops["server"], "file.read_rooted_snapshot"]}
+    if lambda_layout:
+        ops = {**ops, "server": [*ops["server"], "file.create_verified_rooted_file",
+                                 "file.read_verified_rooted_snapshot_with_permissions"]}
     policy = {"schema": f"a2e.linux.probe.v{version}",
               "adapter_sha256": adapter, "operations": ops if adapter else dict(ops, desktop=[]),
               "desktop_anpg": clock_descriptor(desktop) if adapter else ""}
@@ -294,8 +299,10 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         members = sorted([*asset_members, *live_fonts])
         clients = 1 + len(members)
         require(clients <= 20, "too many live renderer clients")
-        if lambda_desktop:
-            clients += 2  # Guest POSTs share the listener, never the static file slots.
+        channels = ["surface:get", "surface:open-layout"] if lambda_desktop else []
+        if lambda_layout:
+            channels.append("surface:commit-layout")
+        clients += len(channels)  # Guest POSTs share the listener, never the static file slots.
         policy["live"] = dict(policy["session"], fixtures=["live"], members=members, clients=clients,
                               wait=dict(SESSION_POLICY["wait"], count=2 * clients),
                               order="index-then-browser", bridge=["setup:get"], ready="ready")
@@ -303,9 +310,17 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             policy["live"].update(bridge=["setup:get", "user:get"], profile_function=PROFILE_FUNCTION)
         if lambda_desktop:
             policy["live"]["guest_bridge"] = {
-                "channels": ["surface:get", "surface:open-layout"], "method": "POST", "path": "/api/bridge",
-                "max_bytes": 256, "response_limit": 1024,
+                "channels": channels, "method": "POST", "path": "/api/bridge",
+                "max_bytes": 4096 if lambda_layout else 256, "response_limit": 1024,
                 "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+            }
+        if lambda_layout:
+            # The second launch serves the same files and both reads, without another commit.
+            reopen_clients = 1 + len(members) + 2
+            policy["live"]["layout"] = {
+                "expected_version": 0, "max_bytes": 3072, "commits": 1,
+                "reopen": {"clients": reopen_clients, "waits": 2 * reopen_clients,
+                           "response_limit": 4096, "read_limit": 921600},
             }
     return policy
 
@@ -389,13 +404,14 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
                  "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
-                 "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18"),
+                 "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            lambda_desktop = probe["schema"] == "a2e.linux.probe.v18"
+            lambda_layout = probe["schema"] == "a2e.linux.probe.v19"
+            lambda_desktop = lambda_layout or probe["schema"] == "a2e.linux.probe.v18"
             first_run_profile = lambda_desktop or probe["schema"] == "a2e.linux.probe.v17"
             live = first_run_profile or probe["schema"] == "a2e.linux.probe.v16"
             renderer_session = live or probe["schema"] == "a2e.linux.probe.v15"
@@ -438,7 +454,8 @@ def check_roles(report, spans):
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
                                   asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
-                                  first_run_profile=first_run_profile, lambda_desktop=lambda_desktop)
+                                  first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
+                                  lambda_layout=lambda_layout)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

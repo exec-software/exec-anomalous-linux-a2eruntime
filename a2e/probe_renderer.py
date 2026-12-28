@@ -43,7 +43,7 @@ def _unique(pairs):
     return obj
 
 
-def _read(client, host, setup, profile=None, guest_reads=()):
+def _read(client, host, setup, profile=None, guest_channels=()):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
 
@@ -88,21 +88,35 @@ def _read(client, host, setup, profile=None, guest_reads=()):
         raise ValueError("unknown resource")
 
     length = fields.get("content-length", "")
+    limit = 4096 if "surface:commit-layout" in guest_channels else _BODY
     if (method != "POST" or not setup or target != "/api/bridge" or fields.get("origin") != origin
             or fields.get("content-type", "").lower() != "application/json"
-            or not re.fullmatch("[1-9][0-9]{0,2}", length) or int(length) > _BODY):
+            or not re.fullmatch("[1-9][0-9]{0,3}", length) or int(length) > limit):
         raise ValueError("unavailable operation")
     while len(body) < int(length):
         body += receive()
     if len(body) != int(length):
         raise ValueError("unavailable bridge request")
     query = json.loads(body.decode("utf-8"), object_pairs_hook=_unique)
+    if ("surface:commit-layout" in guest_channels and type(query) is dict and
+            set(query) == {"channel", "args"} and query["channel"] == "surface:commit-layout"):
+        args = query["args"]
+        if (type(args) is not list or len(args) != 2 or type(args[1]) is not int or args[1] != 0
+                or type(args[0]) is not dict or set(args[0]) != {"antimatter.lambda.views"}
+                or type(args[0]["antimatter.lambda.views"]) is not str):
+            raise ValueError("unexpected initial layout")
+        data = json.dumps(args[0], ensure_ascii=False, separators=(",", ":")).encode()
+        if len(data) > 3072:
+            raise ValueError("initial layout is too large")
+        return "surface:commit-layout", data
+    if len(body) > _BODY:
+        raise ValueError("unexpected bridge size")
     if query == {"channel": "setup:get", "args": []}:
         return None
     if profile is not None and query == {"channel": "user:get", "args": []}:
         return _PROFILE
-    for channel in guest_reads:
-        if query == {"channel": channel, "args": []}:
+    for channel in guest_channels:
+        if channel != "surface:commit-layout" and query == {"channel": channel, "args": []}:
             return channel
     raise ValueError("unavailable bridge request")
 
@@ -128,7 +142,7 @@ class Renderer:
         if "index.html" not in self._files or not self._files["index.html"][1]:
             raise ValueError("missing renderer entry")
         self._setup = self._profile = None
-        self._guest_reads = ()
+        self._guest_channels = ()
         self._profile_requests = 0
         self._bridge_sha256 = {}
         if setup is not None:
@@ -208,7 +222,7 @@ class Renderer:
         status = None
         try:
             try:
-                name = _read(client, self._host, self._setup, self._profile, self._guest_reads)
+                name = _read(client, self._host, self._setup, self._profile, self._guest_channels)
                 if name is None:
                     mime, data = "application/json", self._setup
                 elif name is _PROFILE:
@@ -223,7 +237,7 @@ class Renderer:
                         raise ValueError("renderer transfer limit")
                     self._budget -= len(data)
                 status = "200 OK"
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, RecursionError):
                 status, mime, data = "403 Forbidden", "application/json", _REFUSED
                 with self._lock:
                     self._rejected += 1

@@ -60,6 +60,30 @@ class NilDataTests(unittest.TestCase):
             self.assertEqual(self.reply("bounded_json:8388608:size", source), ["", str(count)])
         self.assertEqual(self.reply("size", '"item"'), ["expected array or object", ""])
 
+    def test_optional_at_selects_one_encoded_item_and_checks_the_whole_array(self):
+        body = '{"antimatter.lambda.views":"' + 'a' * 1800 + '"}'
+        args = '[' + body + ',0]'
+        for op in ("optional_at", "bounded_json:8388608:optional_at"):
+            with self.subTest(op=op):
+                self.assertEqual(self.reply(op, args), ["", body])
+                self.assertEqual(self.reply(op, args, index=1), ["", "0"])
+                self.assertEqual(self.reply(op, args, index=2), ["", ""])
+                self.assertEqual(self.reply(op, "[]", index=2**63-1), ["", ""])
+                self.assertEqual(self.reply(op, "[null]"), ["", "null"])
+                self.assertEqual(self.reply(op, '["",false,{"b":0,"a":[1]}]', index=2),
+                                 ["", '{"a":[1],"b":0}'])
+                self.assertEqual(self.reply(op, '[1]', index=-1), ["array index out of range", ""])
+                self.assertEqual(self.reply(op, '{}'), ["expected array", ""])
+                self.assertEqual(self.reply(op, '[0,' + '1,' * 128 + '2]', index=129), ["", "2"])
+                for bad in ('[1,]', '[1,{"x":1,"x":2}]', '[0]x', '[1,{}', '[1,01]'):
+                    self.assertIsNone(self.reply(op, bad))
+                self.assertIsNone(self.reply(op, args, capacity=100))
+                self.assertIsNone(self.reply(op, args, argument="ignored"))
+        self.assertEqual(self.reply("bounded_json:2:optional_at", "[0]"),
+                         ["source exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:6:optional_at", r'["\n"]'),
+                         ["JSON output exceeds the caller's JSON byte limit", ""])
+
     def test_array_items_returns_total_and_limited_prefix(self):
         op = "bounded_json:8388608:array_items"
         self.assertEqual(self.reply(op, "[]", "", 20), ["", "0"])

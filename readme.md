@@ -11,6 +11,7 @@ programs feed two launch paths.
 | Check the desktop address | In the Linux application | Execute the signed desktop predicate in ANPG before hosted startup |
 | Load the renderer in the v16 test | Linux server provides the comparison responses | Both guest entry points run in A2E with a Linux WebView and a setup-only bridge |
 | Select Lambda in the v18 test | A fresh server handles both desktop reads | The guest server dispatches both POSTs and the controller provides setup and profile defaults |
+| Save and restart in the v19 test | Two launches share a disposable profile | The first guest stores one layout and the second reopens it under new locks |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -41,7 +42,8 @@ includes CSS-linked TrueType fonts and uses the browser's request order.
 With a compatible application build, v17 also loads the first page of
 the setup wizard using the server edition's own empty profile.
 The v18 probe selects Lambda and opens its fresh layout through the
-running guest server. The first automatic layout save is refused.
+running guest server. V18 refuses the first automatic layout save.
+V19 lets the guest publish the initial desk and restore it after restart.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -65,8 +67,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [its direct dependencies](docs/adr/0022-signed-renderer-assets.md),
 [one persistent renderer session](docs/adr/0023-renderer-session.md),
 [live WebView requests](docs/adr/0024-live-renderer.md),
-[the first-run profile](docs/adr/0025-first-run-profile.md)
-and [the Lambda desktop](docs/adr/0026-lambda-desktop.md).
+[the first-run profile](docs/adr/0025-first-run-profile.md),
+[the Lambda desktop](docs/adr/0026-lambda-desktop.md)
+and [layout persistence](docs/adr/0027-lambda-persistence.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -348,6 +351,30 @@ The setup wizard now opens over Lambda. Expect a save notice when Lambda
 tries to persist its initial layout. The probe still refuses writes to
 the layout, event streams and other bridge channels. Use the separate
 hosted workflow to test saving and reopening a workspace.
+
+## Compare the first layout save and restart
+
+Use a fresh directory and the same application inputs as the Lambda
+desktop test. Signing v19 enables a second launch in `desktop live`.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --lambda-layout
+python3 -B tests/check_live.py --lambda-layout "$PAIR" > "$PAIR/layout.json"
+```
+
+The first guest accepts a single `surface:commit-layout` after the two
+desktop reads. Both roles exit. A new guest server and desktop reopen
+the same disposable profile, read back version 1 and leave the files
+unchanged. The checker replays the submitted desk on two Linux launches
+and compares the complete HTTP exchanges. On the reference application
+that means 22 responses and then 21, with no layout save error.
+
+Inspect `guest.live_server.layout` and `guest.reopen.live_server.layout`
+for the matching file digest, version, mode and modification time.
+The generated desk ID can differ between runs. Both guest launches
+work without the Linux NIL interpreter. The profile lasts only for this
+test. Saving subsequent changes, wizard edits and general workspace access
+remain separate work.
 
 ## Execute a function without the Linux VM
 

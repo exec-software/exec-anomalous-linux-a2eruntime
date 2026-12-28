@@ -76,6 +76,86 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             linux._bridge(45678, "surface:get")
 
+    def test_first_layout_binds_utf8_values_to_one_commit_path_and_versioned_settings(self):
+        data = '{"antimatter.lambda.views":"λ"}'.encode()
+        payload = b'{"channel":"surface:commit-layout","args":[' + data + b',0]}'
+        request = (b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+                   b"Content-Type: application/json\r\nContent-Length: 79\r\nConnection: close\r\n\r\n" + payload)
+        row = dict(operation="net.received", value=request.decode())
+        self.assertEqual(check_repeat.received_layout([row]), data)
+        self.assertEqual(linux.layout_evidence(data), dict(
+            version=1, mode=0o600, bytes=32,
+            sha256="2bfc3609dc53a3e5b4164d20d5730027a11602079baa73b142081269f1a9624a",
+            path="/state/dimension-settings/layout-aab9c840ef3ec507258979ebb610783a3f78daf5053bf9d4695f5decb3c3c440.json"))
+        self.assertEqual(linux.layout_store(), check_repeat.MIGRATION_STORE)
+        self.assertEqual(sha256(linux.layout_store(data)).hexdigest(),
+                         "5863a9892eb8d5bb2c529187e2dd10b011c34b2fa5176dcec2cd220e3a01f81b")
+        self.assertEqual(len(linux.layout_store(data)), 332)
+        for invalid in ([], [row, row]):
+            with self.assertRaises(ValueError):
+                check_repeat.received_layout(invalid)
+        for changed in (payload + b" ", payload.replace(b",0]", b",false]"), payload.replace(b",0]", b",1]"),
+                        payload.replace(data, b'{"antimatter.lambda.views":{}}'), payload.replace(data, b'{}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"' + b"x" * 3072 + b'"}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"x","antimatter.lambda.views":"x"}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"x","other":"x"}'),
+                        payload.replace(b'"args"', b'"other":1,"args"')):
+            with self.subTest(payload=changed[:100]), self.assertRaises(ValueError):
+                check_repeat.received_layout([dict(row, value=request.replace(payload, changed).decode())])
+
+        body = b'{"ok":true,"result":1}'
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n"
+        self.client.recv.side_effect = [head + body, b""]
+        result = linux._surface_exchange(45678, "surface:commit-layout", layout=data)
+        self.client.sendall.assert_called_once_with(request)
+        self.assertEqual(result["value"], 1)
+        for changed in (body.replace(b"1", b"0"), body.replace(b"1", b"2")):
+            self.client.recv.side_effect = [head + changed, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, "surface:commit-layout", layout=data)
+
+    def test_restart_verifies_both_settings_checksums_and_never_rewrites_the_store(self):
+        policy = check_repeat.reliquary.SETTINGS_POLICY
+        data = b'{"antimatter.lambda.views":"{}"}'
+        store = linux.layout_store(data)
+        digest = sha256(store).hexdigest()
+        path = policy["path"]
+        events = [dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
+                  dict(operation="file.read_regular_bytes", path=path, bytes=332, limit=262144, sha256=digest, error=""),
+                  dict(operation="checksum.sha256_hex", bytes=268, value=sha256(store[:-64]).hexdigest(), error=""),
+                  dict(operation="checksum.sha256_hex", bytes=332, value=digest, error="")]
+        settings = dict(checksum_verified=True, lock_held=True, private=True, published_bytes=332, published_sha256=digest)
+
+        def verify(rows):
+            check_repeat.check_settings(dict(locked=True, settings=settings, services=rows), "live", policy,
+                                        layout=data, reopen=True)
+
+        verify(events)
+        for invalid in (events[:-1], [events[0], events[1], events[3], events[2]],
+                        [*events[:2], dict(events[2], value=digest), events[3]],
+                        [*events, dict(operation="file.write_bytes_durable", path=path)]):
+            with self.assertRaises(ValueError):
+                verify(invalid)
+
+    def test_restart_requires_version_one_with_exact_original_layout_bytes(self):
+        data = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        body = b'{"ok":true,"result":{"version":1,"values":' + data + b'}}'
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)).encode() + b"\r\n\r\n")
+        self.client.recv.side_effect = [head, body, b""]
+        result = linux._surface_exchange(45678, "surface:open-layout", layout=data, reopen=True)
+        self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+        self.assertTrue(self.client.sendall.call_args.args[0].endswith(b'{"channel":"surface:open-layout","args":[]}'))
+        for changed in (body.replace(b"1", b"0"), body.replace(b"x", b"y"), body[:-1], body + b" "):
+            self.client.recv.side_effect = [head + changed, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, "surface:open-layout", layout=data, reopen=True)
+        for name, options in (("surface:open-layout", {}), ("surface:commit-layout", {}),
+                              ("surface:commit-layout", dict(reopen=True, layout=data))):
+            self.client.recv.side_effect = [head + body, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, name, **options)
+
     def test_renderer_reads_exact_body_and_eof(self):
         self.client.recv.side_effect = [self.head, self.index[:1024], self.index[1024:], b""]
         result = linux._exchange(45678, index=self.index)
@@ -325,6 +405,61 @@ class RendererSessionTests(unittest.TestCase):
                 with self.subTest(created=created), self.assertRaises(ValueError):
                     linux.check_linux(self.root, **options)
 
+    def test_two_linux_launches_share_an_unchanged_private_layout_and_setup(self):
+        data = b'{"antimatter.lambda.views":"{}"}'
+        first = [self.members[0], "surface:get", self.members[1], "surface:open-layout", "surface:commit-layout"]
+        second = ["surface:get", *reversed(self.members), "surface:open-layout"]
+        options = dict(setup=self.setup, members=first, reopen_members=second, live=True,
+                       first_run_profile=True, lambda_desktop=True, layout=data)
+        launch = self.enterContext(patch.object(linux.subprocess, "Popen"))
+        for change in (dict(reopen_members=None), dict(reopen_members=first), dict(reopen_members=second[1:]),
+                       dict(reopen_members=second[:1] + second[2:]), dict(members=first[:-1]), dict(layout=None),
+                       dict(ports=[12345]), dict(lambda_desktop=False), dict(first_run_profile=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                linux.check_linux(self.root, **(options | change))
+        launch.assert_not_called()
+
+        def worker(command, *, cwd, **kwargs):
+            settings = cwd / "state/dimension-settings/settings.bin"
+            seed = cwd / "state/setup.json"
+            blob = cwd / linux.layout_evidence(data)["path"].lstrip("/")
+            self.assertNotIn(data, command)
+            if "--layout-worker" in command:
+                self.assertEqual(command[-len(first):], first)
+                settings.parent.mkdir()
+                for path, content in ((settings, linux.layout_store(data)), (seed, self.setup), (blob, data)):
+                    path.touch(mode=0o600)
+                    path.write_bytes(content)
+                if alter == "bad mode":
+                    blob.chmod(0o644)
+                elif alter == "extra blob":
+                    (settings.parent / "layout-unexpected.json").write_bytes(data)
+                elif alter == "wrong reference":
+                    settings.write_bytes(linux.layout_store())
+            else:
+                self.assertIn("--reopen-worker", command)
+                self.assertEqual(command[-len(second):], second)
+                for path in (settings, seed, blob):
+                    if alter == path.name:
+                        other = path.with_suffix(".copy")
+                        other.touch(mode=0o600)
+                        other.write_bytes(path.read_bytes())
+                        other.replace(path)
+            return launch.return_value
+
+        launch.side_effect = worker
+        launch.return_value.returncode = 0
+        launch.return_value.communicate.return_value = (b'{"pid":1}', b"")
+        alter = None
+        fresh, restart = linux.check_linux(self.root, **options)
+        self.assertEqual(fresh["layout"], restart["layout"])
+        self.assertEqual(fresh["settings_bytes"], 332)
+        self.assertEqual([c.kwargs["input"] for c in launch.return_value.communicate.call_args_list], [data, data])
+        for alter in ("settings.bin", "setup.json", Path(fresh["layout"]["path"]).name,
+                      "extra blob", "bad mode", "wrong reference"):
+            with self.subTest(change=alter), self.assertRaises(ValueError):
+                linux.check_linux(self.root, **options)
+
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
         order = ["index.html", "surface:get", *self.members, "surface:open-layout"]
@@ -360,6 +495,9 @@ class RendererSessionTests(unittest.TestCase):
             events.extend([clock] * 5)
 
         check_repeat.check_lambda_services(events, order)
+        for operation in ("file.create_verified_rooted_file", "file.read_verified_rooted_snapshot_with_permissions"):
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services([dict(operation=operation), *events], order)
         i = events.index(held)
         for at, changed in ((0, dict(acquire, value=13)), (i, dict(held, handle=13)), (i, dict(held, value=True)),
                             (i+1, dict(events[i+1], value=1)), (i+1, dict(events[i+1], path=paths[order[-1]])),
@@ -372,6 +510,31 @@ class RendererSessionTests(unittest.TestCase):
                 check_repeat.check_lambda_services(invalid, order)
         with self.assertRaises(ValueError):
             check_repeat.check_lambda_services(events, ["index.html", *self.members, *paths])
+
+        # Reuse the final HTTP exchange to isolate the state operations.
+        data = b'{"antimatter.lambda.views":"{}"}'
+        last = max(i for i, row in enumerate(events) if row["operation"] == "net.receive")
+        offset = events.index(held, last)
+        commit = check_repeat.layout_events(data, held)
+        read = check_repeat.layout_events(data, held, modified_ms=456)
+        self.assertEqual([row["operation"] for row in read], [
+            "file.file_lock_is_held", "checksum.sha256_hex", "file.read_verified_rooted_snapshot_with_permissions"])
+        self.assertEqual(read[-1]["limit"], 921600)
+        self.assertEqual(commit[4]["path"], read[-1]["path"])
+        self.assertEqual(commit[-1]["sha256"], sha256(linux.layout_store(data)).hexdigest())
+        start = max(i for i, row in enumerate(events) if row["operation"] == "net.wait" and i < last - 3)
+        for prefix, actions, names, modified in ((events + events[start:offset], commit, [*order, linux.COMMIT], None),
+                                                (events[:offset], read, order, 456)):
+            def verify(rows):
+                check_repeat.check_lambda_services(prefix + rows + events[offset+2:], names,
+                                                   layout=data, modified_ms=modified)
+            verify(actions)
+            for i, row in enumerate(actions):
+                for key in row:
+                    with self.subTest(action=i, field=key, modified=modified), self.assertRaises(ValueError):
+                        verify([*actions[:i], dict(row, **{key: None}), *actions[i+1:]])
+            with self.assertRaises(ValueError):
+                verify(actions + [actions[-1]])
 
     def test_linux_session_stages_only_these_members_and_serves_them_on_one_process(self):
         (self.source / "assets/other-abcdefgh.js").write_bytes(b"extra")

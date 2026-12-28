@@ -188,6 +188,62 @@ class LiveWebViewTests(unittest.TestCase):
         renderer["bytes"] += 29 + 46
         return guest
 
+    def test_v19_commits_once_then_opens_the_same_layout_in_a_new_browser_order(self):
+        first = self.lambda_guest()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v19"
+        self.policy.update(clients=7, layout=dict(expected_version=0, max_bytes=3072, commits=1,
+                           reopen=dict(clients=6, waits=12, response_limit=4096, read_limit=921600)))
+        self.policy["guest_bridge"]["channels"].append("surface:commit-layout")
+        self.policy["guest_bridge"]["max_bytes"] = 4096
+        again = deepcopy(first)
+        data = b'{"antimatter.lambda.views":"{}"}'
+        first["renderer"]["order"].insert(5, "surface:commit-layout")
+        first["renderer"]["bytes"] += 22
+        first["renderer"]["requests"] += 1
+        again["renderer"]["order"] = ["index.html", FONT, SCRIPT, "surface:get", CSS, "surface:open-layout"]
+        again["renderer"]["bytes"] += len(data) - 2
+
+        def verify(guest, reopen):
+            return live.check_desktop(guest, dict(sha256="image"), self.report, FILES, SETUP,
+                                      PORT, profile=PROFILE, layout=data, reopen=reopen)
+
+        self.assertEqual(verify(first, False)["surface:commit-layout"], b'{"ok":true,"result":1}')
+        restored = verify(again, True)
+        self.assertEqual(restored["surface:open-layout"], b'{"ok":true,"result":{"version":1,"values":' + data + b'}}')
+        self.assertNotIn("surface:commit-layout", restored)
+        for guest, reopen in ((first, True), (again, False)):
+            with self.assertRaises(ValueError):
+                verify(guest, reopen)
+        for guest, reopen in ((first, False), (again, True)):
+            renderer = guest["renderer"]
+            for change in (dict(bytes=renderer["bytes"]-1), dict(requests=renderer["requests"]+1),
+                           dict(order=renderer["order"][:-1]),
+                           dict(files=renderer["files"] | {"surface:commit-layout": "bad"})):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify(dict(guest, renderer=renderer | change), reopen)
+        signed = self.policy["layout"]
+        for change in (dict(commits=True), dict(max_bytes=3073), dict(expected_version=False),
+                       dict(reopen=signed["reopen"] | {"clients": 7}), dict(reopen={}), dict(extra=True)):
+            self.policy["layout"] = signed | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(first, False)
+
+    def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
+        directory = dict(operation="file.inspect_verified_rooted_directory",
+                         path="/state/dimension-settings", value="12:34", error="")
+        first = deepcopy(self.guest)
+        first["live_server"].update(services=[directory], layout=dict(modified_ms=200), settings=dict(size=332))
+        second = deepcopy(first)
+        second["anpg"]["monotonic_ms"] = [41, 42, 43, 70]
+        second["live_server"]["anpg"]["monotonic_ms"] = [40, 42, 44, 60]
+        live.check_restart(first, second)
+        for change in (dict(services=[dict(directory, value="12:35")]), dict(services=[]),
+                       dict(services=[directory, directory]), dict(services=[dict(directory, error="failed")]),
+                       dict(layout=dict(modified_ms=201)), dict(settings=dict(size=176)),
+                       dict(anpg=dict(monotonic_ms=[36, 41, 42, 43]))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                live.check_restart(first, dict(second, live_server=second["live_server"] | change))
+
     def test_surface_posts_can_be_interleaved_but_never_substitute_for_files(self):
         guest = self.lambda_guest()
         renderer = guest["renderer"]

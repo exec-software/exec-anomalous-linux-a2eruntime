@@ -104,10 +104,14 @@ desktop still takes its fallback path in v17.
 [ADR 0026](docs/adr/0026-lambda-desktop.md) adds the v18 Lambda desktop.
 The running guest handles both surface reads. All 21 complete HTTP
 responses matched a fresh Linux server. The automatic layout save still
-produces a refusal. Compare the first `surface:commit-layout` and the
-result of reopening that layout next. Keep setup creation, event streaming
-and existing-profile access separate. Retain the smoke test, mixed run
-and hosted workflow.
+produces a refusal in v18.
+[ADR 0027](docs/adr/0027-lambda-persistence.md) covers v19. The first
+guest publishes the generated desk and its Dimension settings reference.
+A new server and WebView reopen version 1 without replacing either file.
+All 43 HTTP responses matched the same two launches on Linux. Next,
+compare a deliberate edit and a stale version after restart. Keep setup
+creation, event streaming and existing-profile access separate. Retain
+the smoke test, mixed run and hosted workflow.
 
 ## What remains
 
