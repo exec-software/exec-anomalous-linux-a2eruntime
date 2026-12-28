@@ -37,7 +37,8 @@ _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
 _ASSET_SCENARIOS = ("asset", "asset-reopen")
-_SESSION_SCENARIOS = ("session", "session-reopen", "live")
+_LIVE_SCENARIOS = ("live", "live-reopen")
+_SESSION_SCENARIOS = ("session", "session-reopen", *_LIVE_SCENARIOS)
 _INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS, *_SESSION_SCENARIOS)
 _REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
 _HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS, *_INDEX_SCENARIOS)
@@ -130,6 +131,47 @@ _MIGRATION_FIELDS = (b"co.antimatter.next", b"co.antimatter.next.settings", b"mi
                      b"legacy-profile", b"preference", b"1", b"text", b"default")
 MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + field for field in _MIGRATION_FIELDS)
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
+
+
+class _Layout:
+    """Expected bytes for a single guest-authored, first-version layout."""
+
+    def __init__(self, data):
+        if type(data) is not bytes or not 0 < len(data) <= 3072:
+            raise ValueError("invalid layout bytes")
+        self.data = data
+        self.digest = sha256(data).hexdigest()
+        ref = b"v1." + self.digest.encode("ascii")
+        scoped = b"default/" + ref
+        self.name = "layout-" + sha256(scoped).hexdigest() + ".json"
+        self.path = _SETTINGS_PATH + "/" + self.name
+        fields = (*_MIGRATION_FIELDS[:2], b"default", b"layout", b"preference", b"1", b"text", ref)
+        body = b"ADKS1\x02" + MIGRATION_BODY[6:] + b"".join(len(f).to_bytes(2, "little") + f for f in fields)
+        self.store = body + sha256(body).hexdigest().encode("ascii")
+        self.reopen_steps = (
+            ("file.file_lock_is_held", ""),
+            ("checksum.sha256_hex", scoped),
+            ("file.read_verified_rooted_snapshot_with_permissions", self.path),
+        )
+        self.fd = None
+        self.published = False
+        self.steps = (
+            ("file.file_lock_is_held", ""),
+            ("checksum.sha256_hex", data),
+            ("checksum.sha256_hex", scoped),
+            ("file.probe_verified_rooted_path", self.path),
+            ("file.create_verified_rooted_file", self.path),
+            ("file.file_lock_is_held", ""),
+            ("checksum.sha256_hex", body),
+            ("checksum.sha256_hex", self.store),
+            ("file.is_private_directory", _SETTINGS_PATH),
+            ("file.is_private_regular_file", _STORE_PATH),
+            ("file.read_regular_bytes", _STORE_PATH),
+            ("checksum.sha256_hex", MIGRATION_STORE),
+            ("file.write_bytes_durable", _STORE_PATH),
+        )
+
+
 _DIGESTS = {
     "settings-locked": (INITIAL_BODY, "create-store"),
     "store-read": (INITIAL_BODY, "verify-store"),
@@ -288,7 +330,7 @@ class StateGrant:
         self._members = None
         self._pending_reads = set()
         self._fresh_profile = False
-        self._surface = None
+        self._surface = self._layout = None
         self._renderer_steps = None
 
     @property
@@ -358,27 +400,43 @@ class StateGrant:
             self._handoff = handoff
 
     def reopen(self):
-        """Transfer only a completed migration witness after closing both locks."""
+        """Transfer the completed publication witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
-                or self._scenario == "live" or self._scenario.endswith("-reopen")):
+                or (self._scenario in _LIVE_SCENARIOS and not self._layout) or self._scenario.endswith("-reopen")):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario + "-reopen")
         child._restart, self._handoff = self._handoff, None
         child._setup = self._setup
         child._members = self._members
+        if self._layout:
+            child._layout = _Layout(self._layout.data)
+            child._layout.published = True
         return child
 
-    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False, lambda_desktop=False):
+    @property
+    def restored_layout(self):
+        # The old bytes are only an independent expectation for the HTTP
+        # reply. The guest must read its copy from the reopened descriptor.
+        return self._layout.data if self._restart and self._layout else None
+
+    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False, lambda_desktop=False,
+                      lambda_layout=False):
         """Seed the signed default once. The guest can only test its existence."""
         if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
-        if fresh_profile and self._scenario != "live":
+        if fresh_profile and self._scenario not in _LIVE_SCENARIOS:
             raise ValueError("fresh profile requires a live session")
         if lambda_desktop and not fresh_profile:
             raise ValueError("Lambda requires a fresh profile")
         self._fresh_profile = fresh_profile
         self._surface = list(_SURFACE_FILES) if lambda_desktop else None
+        if self._scenario == "live-reopen" and not (self.restored_layout and lambda_layout):
+            raise ValueError("layout restart requires a completed first save")
+        if lambda_layout and self._restart is None:
+            if not self._surface:
+                raise ValueError("layout commit requires a Lambda desktop")
+            self._surface.append("surface:commit-layout")
         if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
             raise ValueError("unexpected renderer asset")
         if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
@@ -387,7 +445,7 @@ class StateGrant:
         if asset is not None:
             members = session_members([asset])
         elif session is not None:
-            members += session_members(session, live=self._scenario == "live")
+            members += session_members(session, live=self._scenario in _LIVE_SCENARIOS)
         if self._restart is not None and self._members != members:
             raise ValueError("changed renderer selection")
         if self._restart is None:
@@ -404,7 +462,7 @@ class StateGrant:
             raise ValueError("wrong setup fixture")
         self._verify_setup()
         self._members = members
-        if self._scenario == "live":
+        if self._scenario in _LIVE_SCENARIOS:
             self._pending_reads = set(members)
         steps = list(_PROFILE_STEPS)
         # The two POSTs can arrive between static files. Bind their
@@ -415,7 +473,7 @@ class StateGrant:
                 steps.extend(_RENDERER_SETUP)
             # In live mode WebView chooses the order after the index. The
             # grant still requires one unused signed member at each step.
-            target = "/renderer/" if i and self._scenario == "live" else "/renderer/" + name
+            target = "/renderer/" if i and self._scenario in _LIVE_SCENARIOS else "/renderer/" + name
             steps.append(("file.read_rooted_snapshot", target))
             steps.extend(_HTTP_RESPONSE)
         self._renderer_steps = tuple(steps)
@@ -445,10 +503,11 @@ class StateGrant:
             os.close(fd)
 
     def _generations(self):
-        return tuple(_generation(os.fstat(fd)) for fd in
-                     (self._root, self._state, self._catalog, self._settings,
-                      self._lock, self._settings_lock, self._store_fd,
-                      *(fd for fd, _ in self._relay_dirs.values())))
+        descriptors = [self._root, self._state, self._catalog, self._settings, self._lock,
+                       self._settings_lock, self._store_fd, *(fd for fd, _ in self._relay_dirs.values())]
+        if self._layout:
+            descriptors.append(self._layout.fd)
+        return tuple(_generation(os.fstat(fd)) for fd in descriptors)
 
     def _check_restart(self):
         if self._restart is None:
@@ -458,6 +517,8 @@ class StateGrant:
                  (_LOCK, self._state, self._lock), (_SETTINGS_LOCK, self._settings, self._settings_lock),
                  (_SETTINGS_FILE, self._settings, self._store_fd))
         paths += tuple((name, self._root, fd) for name, (fd, _) in self._relay_dirs.items())
+        if self._layout:
+            paths += ((self._layout.name, self._settings, self._layout.fd),)
         try:
             for (name, directory, fd), witness in zip(paths, self._restart, strict=True):
                 entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -482,8 +543,11 @@ class StateGrant:
             self._settings = existing(_SETTINGS, self._state)
             self._store_fd = existing(_SETTINGS_FILE, self._settings,
                                       os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            if self._layout:
+                self._layout.fd = existing(self._layout.name, self._settings,
+                                           os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             self._check_restart()
-            self._store_data = MIGRATION_STORE
+            self._store_data = self._layout.store if self._layout else MIGRATION_STORE
         except OSError:
             raise ValueError("cannot reopen settings fixture") from None
 
@@ -521,6 +585,14 @@ class StateGrant:
 
     def catalog(self, op: str, root: str, identity: str, child: str) -> str:
         """Allow the guest's ordered catalog, profile and settings operations."""
+        if self._layout and op == "file.probe_verified_rooted_path" and root == _SETTINGS_PATH:
+            self._layout_target(root, identity, child)
+            self._relay_request(op, self._layout.path)
+            try:
+                os.stat(child, dir_fd=self._settings, follow_symlinks=False)
+            except FileNotFoundError:
+                return "missing"
+            raise ValueError("unexpected existing layout")
         if root != "/state" or identity != self._startup_identity():
             raise ValueError("outside verified catalog grant")
         if self._relay_step is not None and self._scenario in _MOVIE_SCENARIOS:
@@ -768,7 +840,8 @@ class StateGrant:
         if (self._scenario not in _RELAY_SCENARIOS
                 or self._catalog_phase != ("reopened" if self._restart else "migrated")
                 or self._final_queries != (5 if self._restart else 2)
-                or self._read_store() != MIGRATION_STORE):
+                or self._read_store() != (self._layout.store if self._layout and self._layout.published
+                                          else MIGRATION_STORE)):
             raise ValueError("relay requires completed locked migration")
         self._check_relay_dirs()
 
@@ -804,6 +877,15 @@ class StateGrant:
             # only after the ordered check and identity verification.
             self._startup_identity()
             value = 0
+        elif self._layout and path == _SETTINGS_PATH:
+            self._verify_child(_SETTINGS, self._settings)
+            value = 1
+        elif self._layout and path in (_STORE_PATH, self._layout.path):
+            # These calls check their operands and pinned files in the
+            # corresponding settings or layout handler.
+            value = 0
+        elif self._layout and op == "checksum.sha256_hex" and type(path) is bytes:
+            value = sha256(path).hexdigest()
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
@@ -844,8 +926,8 @@ class StateGrant:
         self._relay_step += 1
         return value, ""
 
-    def surface_request(self, channel):
-        """Bind this turn to a single ordered guest read instead of a file snapshot."""
+    def surface_request(self, channel, layout=None):
+        """Bind this turn to one ordered guest bridge call instead of a static file."""
         if (not self._surface or channel != self._surface[0] or not self.engine_active
                 or "index.html" in self._pending_reads):
             raise ValueError("unexpected live surface request")
@@ -857,15 +939,23 @@ class StateGrant:
         if (steps[cursor - 1:cursor] != (("net.received", ""),)
                 or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
             raise ValueError("surface read outside guest request")
-        reads = (("file.file_lock_is_held", ""), ("file.exists", "/state/" + _SURFACE_FILES[channel]))
-        self._renderer_steps = steps[:target] + reads + steps[target+1:]
+        if channel == "surface:commit-layout":
+            self._layout = _Layout(layout)
+            actions = self._layout.steps
+        elif self.restored_layout and channel == "surface:open-layout" and layout is None:
+            actions = self._layout.reopen_steps
+        elif layout is None:
+            actions = (("file.file_lock_is_held", ""), ("file.exists", "/state/" + _SURFACE_FILES[channel]))
+        else:
+            raise ValueError("unexpected layout payload")
+        self._renderer_steps = steps[:target] + actions + steps[target+1:]
         self._surface.pop(0)
 
     def index_snapshot(self, child, limit):
         if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
                 type(limit) is not int or limit != 2097152):
             raise ValueError("unexpected renderer snapshot")
-        if self._scenario == "live":
+        if self._scenario in _LIVE_SCENARIOS:
             if child not in self._pending_reads or ("index.html" in self._pending_reads) != (child == "index.html"):
                 raise ValueError("unexpected live renderer snapshot")
             self._relay_request("file.read_rooted_snapshot", "/renderer/" + (child if child == "index.html" else ""))
@@ -902,7 +992,14 @@ class StateGrant:
         self._require_settings()
         if self._relay_step is not None and type(data) is bytes and data == b"/state":
             return self._relay_request("checksum.sha256_hex", "/state")[0]
+        if self._layout and self.engine_active and type(data) is bytes:
+            return self._relay_request("checksum.sha256_hex", data)[0]
         expected, phase = _DIGESTS.get(self._catalog_phase, (None, None))
+        if self.restored_layout:
+            if self._catalog_phase == "decode-migration":
+                expected = self._layout.store[:-64]
+            elif self._catalog_phase == "verify-migration":
+                expected = self._layout.store
         if type(data) is not bytes or data != expected:
             raise ValueError("unexpected settings checksum")
         self._catalog_phase = phase
@@ -937,6 +1034,10 @@ class StateGrant:
 
     def private_settings(self, path: str) -> tuple[int, str]:
         self._require_settings(path)
+        if self._layout and self.engine_active:
+            self._relay_request("file.is_private_regular_file", path)
+            self._read_store()
+            return 1, ""
         phases = {"store-created": "read-store", "check-file": "reread"}
         if self._catalog_phase not in phases:
             raise ValueError("unexpected settings inspection")
@@ -946,6 +1047,9 @@ class StateGrant:
 
     def read_settings(self, path: str, limit: int) -> bytes:
         self._require_settings(path)
+        if self._layout and self.engine_active and type(limit) is int and limit == 262144:
+            self._relay_request("file.read_regular_bytes", path)
+            return self._read_store()
         phases = {"read-store": "store-read", "reread": "reread-store"}
         if self._catalog_phase not in phases or type(limit) is not int or limit != 262144:
             raise ValueError("unexpected settings read")
@@ -959,8 +1063,10 @@ class StateGrant:
             raise ValueError("settings checksum mismatch")
         if self._scenario in _INDEX_SCENARIOS:
             self._verify_setup()
-            if self._scenario == "live" and (self._pending_reads or self._surface):
+            if self._scenario in _LIVE_SCENARIOS and (self._pending_reads or self._surface):
                 raise ValueError("incomplete live renderer session")
+        if self._layout:
+            self.layout_evidence()
         if self._scenario in _RELAY_SCENARIOS:
             self._require_relay()
             if self._scenario in _ENGINE_SCENARIOS:
@@ -980,11 +1086,57 @@ class StateGrant:
     def write_settings(self, path: str, data: bytes, replace: bool) -> tuple[int, str]:
         """Publish one guest-encoded snapshot, following secure_file_io.cpp."""
         self._require_settings(path)
+        if self._layout:
+            layout = self._layout
+            if (layout.fd is None or layout.published or replace is not True
+                    or type(data) is not bytes or data != layout.store or self._restart is not None):
+                raise ValueError("unexpected layout settings")
+            self._checked_bytes(layout.fd, layout.name, layout.data)
+            self._relay_request("file.write_bytes_durable", path)
+            result = self._publish(_SETTINGS_FILE, data, True)
+            layout.published = result == (1, "")
+            return result
         if (self._restart is not None or type(replace) is not bool or type(data) is not bytes
                 or self._catalog_phase != ("replace-store" if replace else "create-store")
                 or data != (MIGRATION_STORE if replace else INITIAL_STORE)):
             raise ValueError("unexpected settings publication")
         self._catalog_phase = "spent"
+        result = self._publish(_SETTINGS_FILE, data, replace)
+        if result == (1, ""):
+            self._catalog_phase = "migrated" if replace else "store-created"
+        return result
+
+    def _layout_target(self, root, identity, name):
+        if not self._layout or root != _SETTINGS_PATH or name != self._layout.name:
+            raise ValueError("outside layout grant")
+        self._verify_child(_SETTINGS, self._settings, identity)
+
+    def create_layout(self, root, identity, name, data):
+        self._layout_target(root, identity, name)
+        layout = self._layout
+        if self._restart is not None or layout.fd is not None or type(data) is not bytes or data != layout.data:
+            raise ValueError("unexpected layout publication")
+        self._relay_request("file.create_verified_rooted_file", layout.path)
+        return self._publish(name, data, False)
+
+    def read_layout(self, root, identity, name, limit):
+        self._layout_target(root, identity, name)
+        if not self.restored_layout or type(limit) is not int or limit != 921600:
+            raise ValueError("unexpected layout snapshot")
+        layout = self._layout
+        self._relay_request("file.read_verified_rooted_snapshot_with_permissions", layout.path)
+        data = self._checked_bytes(layout.fd, layout.name, layout.data)
+        return data, os.fstat(layout.fd).st_mtime_ns // 1_000_000
+
+    def layout_evidence(self):
+        layout = self._layout
+        if not layout or not layout.published or self._read_store() != layout.store:
+            raise ValueError("missing layout publication")
+        self._checked_bytes(layout.fd, layout.name, layout.data)
+        return dict(version=1, path=layout.path, bytes=len(layout.data), sha256=layout.digest, mode=0o600,
+                    modified_ms=os.fstat(layout.fd).st_mtime_ns // 1_000_000)
+
+    def _publish(self, target, data, replace):
         directory = self._settings
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         reason = "cannot create staging file"
@@ -1015,12 +1167,14 @@ class StateGrant:
                 self._checked_bytes(fd, stage, data)
                 if replace:
                     self._read_store()
+                    if self._layout:
+                        self._checked_bytes(self._layout.fd, self._layout.name, self._layout.data)
                 reason = "cannot publish staging file"
                 if replace:
-                    os.replace(stage, _SETTINGS_FILE, src_dir_fd=directory, dst_dir_fd=directory)
+                    os.replace(stage, target, src_dir_fd=directory, dst_dir_fd=directory)
                 else:
                     try:
-                        os.link(stage, _SETTINGS_FILE, src_dir_fd=directory,
+                        os.link(stage, target, src_dir_fd=directory,
                                 dst_dir_fd=directory, follow_symlinks=False)
                     except FileExistsError:
                         return 0, _WRITE_ERROR + "destination already exists"
@@ -1039,11 +1193,13 @@ class StateGrant:
                         os.unlink(stage, dir_fd=directory)
             os.fsync(directory)
             reason = "file published, but its generation could not be confirmed"
-            self._checked_bytes(fd, _SETTINGS_FILE, data)
+            self._checked_bytes(fd, target, data)
         except OSError:
             return 0, _WRITE_ERROR + reason
-        self._store_fd, self._store_data = fd, data
-        self._catalog_phase = "migrated" if replace else "store-created"
+        if target == _SETTINGS_FILE:
+            self._store_fd, self._store_data = fd, data
+        else:
+            self._layout.fd = fd
         return 1, ""
 
     def request(self, op: str, path: str, create: bool = False) -> tuple[int | str, str]:

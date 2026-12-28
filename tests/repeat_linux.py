@@ -27,6 +27,40 @@ SURFACE_BODIES = {
     "surface:open-layout": b'{"ok":true,"result":{"version":0,"values":{}}}',
 }
 SURFACE_FILES = ["/state/desktop-surface.json", "/state/lambda-layout.json"]
+COMMIT = "surface:commit-layout"
+COMMITTED = b'{"ok":true,"result":1}'
+OPEN_LAYOUT = "surface:open-layout"
+
+
+def layout_evidence(data):
+    """Derive the only admissible initial layout path from the browser's compact UTF-8 values."""
+    if type(data) is not bytes or not 0 < len(data) <= 3072:
+        raise ValueError("Expected a bounded Lambda layout")
+    values = json.loads(data.decode("utf-8"))
+    if (type(values) is not dict or set(values) != {"antimatter.lambda.views"}
+            or type(values["antimatter.lambda.views"]) is not str
+            or json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode() != data):
+        raise ValueError("Expected one compact Lambda views string")
+    digest = sha256(data).hexdigest()
+    key = sha256(("default/v1." + digest).encode()).hexdigest()
+    return dict(version=1, path=f"/state/dimension-settings/layout-{key}.json",
+                bytes=len(data), sha256=digest, mode=0o600)
+
+
+def layout_store(data=None):
+    """Encode the fresh migration and, after a commit, its versioned default/layout reference."""
+    prefix = (b"co.antimatter.next", b"co.antimatter.next.settings")
+    records = [(*prefix, b"migration", b"legacy-profile", b"preference", b"1", b"text", b"default")]
+    if data is not None:
+        reference = b"v1." + sha256(data).hexdigest().encode("ascii")
+        records.append((*prefix, b"default", b"layout", b"preference", b"1", b"text", reference))
+    body = b"ADKS1" + bytes([len(records)]) + b"".join(
+        len(field).to_bytes(2, "little") + field for record in records for field in record)
+    return body + sha256(body).hexdigest().encode("ascii")
+
+
+def reopened_body(layout):
+    return b'{"ok":true,"result":{"version":1,"values":' + layout + b'}}'
 
 
 def _snapshot(path):
@@ -81,12 +115,17 @@ def _targets(asset, members, *, live=False):
     return (None, *(_member(name, live=live) for name in members))
 
 
-def _static_members(order):
-    """Exclude the two guest POSTs when staging files, keeping their live order on the wire."""
-    if (type(order) is not list or not 3 <= len(order) <= 21 or any(type(n) is not str for n in order)
-            or [name for name in order if name in SURFACE_BODIES] != list(SURFACE_BODIES)):
-        raise ValueError("Expected surface:get followed by surface:open-layout")
-    return [name for name in order if name not in SURFACE_BODIES]
+def _static_members(order, layout=None):
+    """Exclude guest POSTs when staging files, keeping their live order on the wire."""
+    channels = list(SURFACE_BODIES)
+    if layout is not None:
+        layout_evidence(layout)
+        channels.append(COMMIT)
+    if (type(order) is not list or not 1 <= len(order) - len(channels) <= 19
+            or any(type(n) is not str for n in order)
+            or [name for name in order if name in channels] != channels):
+        raise ValueError("Expected ordered Lambda desktop requests")
+    return [name for name in order if name not in channels]
 
 
 def _seed_renderer(root, linux, setup, *, asset=None, members=None, live=False, first_run_profile=False):
@@ -150,8 +189,9 @@ def _request(port, path, request, limit):
     return client_port, fields, body, response
 
 
-def _post(port, channel):
-    payload = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode()
+def _post(port, channel, args=None):
+    payload = json.dumps({"channel": channel, "args": [] if args is None else args},
+                         ensure_ascii=False, separators=(",", ":")).encode()
     host = f"{HOST}:{port}"
     return (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n"
@@ -187,12 +227,23 @@ def _wire_receipt(client_port, request, response, body):
             "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _surface_exchange(port, name):
-    if name not in SURFACE_BODIES:
-        raise ValueError("Unknown Lambda desktop read")
-    request = _post(port, name)
-    client_port, fields, body, response = _request(port, "/api/bridge", request, 1024)
-    if body != SURFACE_BODIES[name] or fields.get(b"content-type") != [b"application/json"]:
+def _surface_exchange(port, name, *, layout=None, reopen=False):
+    args, limit = None, 1024
+    if reopen:
+        if name != OPEN_LAYOUT or layout is None:
+            raise ValueError("Expected Lambda layout read-back")
+        layout_evidence(layout)
+        expected, limit = reopened_body(layout), 4096
+    elif name == COMMIT and layout is not None:
+        layout_evidence(layout)
+        args, expected = [json.loads(layout), 0], COMMITTED
+    elif name in SURFACE_BODIES:
+        expected = SURFACE_BODIES[name]
+    else:
+        raise ValueError("Unknown Lambda desktop operation")
+    request = _post(port, name, args)
+    client_port, fields, body, response = _request(port, "/api/bridge", request, limit)
+    if body != expected or fields.get(b"content-type") != [b"application/json"]:
         raise ValueError(f"Unexpected Linux {name} response")
     return dict(_wire_receipt(client_port, request, response, body), channel=name, value=json.loads(body)["result"])
 
@@ -221,7 +272,7 @@ def _exchange(port, *, index=None, asset=None, live=False):
 
 
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
-         lambda_desktop=False):
+         lambda_desktop=False, layout=None, reopen=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -240,7 +291,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
     if renderer:
-        static = _static_members(members) if lambda_desktop else members
+        static = _static_members(members, None if reopen else layout) if lambda_desktop else members
         targets = _targets(asset, static, live=live)
         bodies = {name: read_renderer(directory, name, live=live) for name in targets}
         order = (None, *members) if lambda_desktop else targets
@@ -249,9 +300,9 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
     if first_run_profile:
         _require_no_profile(root, lambda_desktop)
-        if os.path.lexists(root / "state/setup.json"):
-            raise ValueError("Expected an unseeded first-run Linux profile")
-    process = subprocess.Popen(command, env=env, stdout=sys.stderr)
+        if os.path.lexists(root / "state/setup.json") != reopen:
+            raise ValueError("Unexpected Linux setup state at launch")
+    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr)
     try:
         # Wait for LISTEN without spending an extra request on readiness.
         endpoint = f"0100007F:{port:04X}"
@@ -268,8 +319,16 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
         options = {"live": True} if live else {}
         exchanges = []
         for name, body in requests:
-            if lambda_desktop and name in SURFACE_BODIES:
-                exchanges.append(_surface_exchange(port, name))
+            if lambda_desktop and (name in SURFACE_BODIES or name == COMMIT):
+                if name == COMMIT:
+                    folder = root / "state/dimension-settings"
+                    store = folder / "settings.bin"
+                    before = _snapshot(store)
+                    if before[-1] != layout_store() or any(folder.glob("layout-*.json")):
+                        raise ValueError("Linux layout was not fresh before the first commit")
+                exchanges.append(_surface_exchange(port, name, layout=layout, reopen=reopen and name == OPEN_LAYOUT))
+                if name == COMMIT and (_snapshot(store)[:2] == before[:2] or store.read_bytes() != layout_store(layout)):
+                    raise ValueError("Linux did not replace the settings reference")
                 _require_no_profile(root, lambda_desktop)
             else:
                 exchanges.append(_exchange(port, index=body, asset=name, **options))
@@ -291,14 +350,21 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 
 
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
-                lambda_desktop=False):
-    """Repeat on a shared profile, or replay a single live WebView launch in browser order."""
+                lambda_desktop=False, layout=None, reopen_members=None):
+    """Replay each browser order on the same profile, reopening any layout on a second server."""
+    if layout is not None and not lambda_desktop:
+        raise ValueError("Lambda layout requires signed desktop traffic")
     if lambda_desktop and not first_run_profile:
         raise ValueError("Lambda desktop requires first-run profile reads")
-    static = _static_members(members) if lambda_desktop else members
+    static = _static_members(members, layout) if lambda_desktop else members
+    if layout is not None:
+        if sorted(_static_members(reopen_members)) != sorted(static):
+            raise ValueError("Reopened Linux renderer members differ from first launch")
+    elif reopen_members is not None:
+        raise ValueError("Unexpected Linux renderer restart")
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
-    phases = ("fresh",) if live else ("fresh", "restart")
+    phases = ("fresh",) if live and layout is None else ("fresh", "restart")
     if asset is not None or members is not None or live:
         _targets(asset, static, live=live)
         if setup is None:
@@ -326,19 +392,23 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         settings = root / "state/dimension-settings/settings.bin"
         for phase, port in zip(phases, ports, strict=True):
             mode = "--renderer-worker" if setup is not None else "--worker"
-            if first_run_profile:
+            if layout is not None:
+                mode = "--layout-worker" if phase == "fresh" else "--reopen-worker"
+            elif first_run_profile:
                 mode = "--lambda-worker" if lambda_desktop else "--profile-worker"
             elif members is not None:
                 mode = "--live-worker" if live else "--session-worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
             if members is not None:
-                command.extend(members)
+                command.extend(reopen_members if mode == "--reopen-worker" else members)
             elif asset is not None:
                 command.append(asset)
+            # Keep generated view IDs and the layout outside the process argument list.
+            source = subprocess.DEVNULL if layout is None else subprocess.PIPE
             worker = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                      stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                output, diagnostics = worker.communicate(timeout=130)
+                output, diagnostics = worker.communicate(input=layout, timeout=130)
             except BaseException:
                 try:
                     os.killpg(worker.pid, signal.SIGKILL)
@@ -363,6 +433,16 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 result["user_json_absent"] = True
                 if lambda_desktop:
                     result["surface_files_absent"] = SURFACE_FILES.copy()
+            if layout is not None:
+                evidence = layout_evidence(layout)
+                blob = root / evidence["path"].lstrip("/")
+                if (list(settings.parent.glob("layout-*.json")) != [blob]
+                        or blob.lstat().st_mode != (stat.S_IFREG | 0o600) or blob.read_bytes() != layout
+                        or generation[2] != (stat.S_IFREG | 0o600) or published != layout_store(layout)):
+                    raise ValueError("Linux saved a different layout or settings reference")
+                result["layout"] = dict(evidence, modified_ms=blob.stat().st_mtime_ns // 1_000_000)
+                if phase == "fresh":
+                    snapshots.update({blob: _snapshot(blob), seed: _snapshot(seed)})
             runs.append({"phase": phase, **result,
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
             if phase == "fresh":
@@ -373,7 +453,11 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker", "--lambda-worker"):
+    if len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker"):
+        print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
+                              live=True, first_run_profile=True, lambda_desktop=True,
+                              layout=sys.stdin.buffer.read(3073), reopen=sys.argv[1] == "--reopen-worker")))
+    elif len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker", "--lambda-worker"):
         mode = sys.argv[1]
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=mode != "--session-worker", first_run_profile=mode in ("--profile-worker", "--lambda-worker"),

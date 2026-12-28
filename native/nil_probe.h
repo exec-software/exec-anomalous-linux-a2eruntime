@@ -9,14 +9,22 @@
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
 /* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
-enum { PROBE_LAMBDA = 2, SURFACE_POSTS = 2 };
+enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, SURFACE_POSTS = 3, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096 };
 #define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
 /* Private socket limits set at launch, separate from the shared table. */
 typedef struct {
-    uint32_t clients, post_mask, receive_limit;
+    uint32_t clients, post_mask, receive_limit, commit_bit, reopen_bit;
 } ProbeNetwork;
 #define PROBE_NETWORK ((ProbeNetwork *)(uintptr_t)0x8000ac)
-_Static_assert(0x8000ac + sizeof(ProbeNetwork) <= 0x800100, "network limits overlap NIL result");
+/* The host computes the profile limits once, including for a direct call.
+ * Nothing in the shared controller page can change these bounds. */
+enum { WIDE_LOCALS = 288, SESSION_CELLS = 32768 };
+typedef struct {
+    uint32_t calls, fuel, locals, frame_ops, cells, text_bytes, clocks, requests;
+} ProbeLimits;
+#define PROBE_LIMITS ((ProbeLimits *)(uintptr_t)0x8000c0)
+_Static_assert(0x8000ac + sizeof(ProbeNetwork) <= 0x8000c0 &&
+               0x8000c0 + sizeof(ProbeLimits) <= 0x800100, "private limits overlap NIL result");
 #define PROBE_PAGE ((ProbePage *)(uintptr_t)0x802000)
 enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_CONFIGURE, PROBE_WINDOW, PROBE_SHOW, PROBE_CLOSE,
@@ -26,7 +34,7 @@ enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_LIST, PROBE_INSPECT, PROBE_SNAPSHOT, PROBE_BYTES, PROBE_DIGEST,
        PROBE_WRITE, PROBE_REGULAR, PROBE_READ, PROBE_HELD, PROBE_SEARCH, PROBE_WAIT, PROBE_NEXT,
        PROBE_ACCEPT, PROBE_DELAY, PROBE_PEER, PROBE_RECV, PROBE_GOT, PROBE_SEND, PROBE_UNWATCH, PROBE_NET_CLOSE,
-       PROBE_INDEX_SNAPSHOT };
+       PROBE_INDEX_SNAPSHOT, PROBE_CREATE, PROBE_RESTORE };
 enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128, REPEAT_SAMPLES = 192, SESSION_SAMPLES = 1920 };
 enum { PROBE_BASIC = 1, PROBE_TIMED, PROBE_LOOPBACK, PROBE_STARTUP, PROBE_CATALOG, PROBE_SETTINGS,
        PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX, PROBE_ASSET,

@@ -58,7 +58,7 @@ class StateGrantTests(unittest.TestCase):
         self.first_launch = self.enterContext(ExitStack())
         self.state = self.parent / "state"
         self.lock = self.state / ".server.lock"
-        self.lambda_desktop = False
+        self.lambda_desktop = self.lambda_layout = False
 
     def test_fresh_state_and_task_lock_lifetime(self):
         grant = StateGrant(self.parent, "fresh")
@@ -219,7 +219,7 @@ class StateGrantTests(unittest.TestCase):
             if scenario == "live":
                 members.append("assets/font-abcdefgh.ttf")
             grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live",
-                                lambda_desktop=self.lambda_desktop)
+                                lambda_desktop=self.lambda_desktop, lambda_layout=self.lambda_layout)
             members.clear()
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
@@ -1150,14 +1150,14 @@ class StateGrantTests(unittest.TestCase):
                 grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
             grant.movie_event(op)
 
-    def http_request(self, grant, surface=None):
+    def http_request(self, grant, surface=None, layout=None):
         now = "std_time.now"
         self.http_events(grant, ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
                                  "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
                                  "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
                                  "net.received"))
         if surface:
-            grant.surface_request(surface)
+            grant.surface_request(surface, layout)
         self.http_events(grant, (now, "net.next_ready", now))
 
     def http_response(self, grant):
@@ -1312,6 +1312,109 @@ class StateGrantTests(unittest.TestCase):
         for name in ("surface:get", "surface:open-layout", "surface:commit-layout"):
             with self.assertRaises(ValueError):
                 grant.surface_request(name)
+
+    def begin_layout(self):
+        self.lambda_desktop = self.lambda_layout = True
+        grant = self.index_grant("live")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        for channel, path in (("surface:get", "desktop-surface.json"), ("surface:open-layout", "lambda-layout.json")):
+            self.http_request(grant, channel)
+            grant.settings_lock_held(self.settings_token)
+            grant.request(EXISTS, "/state/" + path)
+            self.http_response(grant)
+        data = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        self.http_request(grant, "surface:commit-layout", data)
+        grant.settings_lock_held(self.settings_token)
+        ref = b"v1." + sha256(data).hexdigest().encode()
+        source = b"default/" + ref
+        name = "layout-" + sha256(source).hexdigest() + ".json"
+        root = identity(self.state / SETTINGS)
+        with self.assertRaises(ValueError):
+            grant.settings_digest(data[:-1])
+        self.assertEqual(grant.settings_digest(data), ref[3:].decode())
+        self.assertEqual(grant.settings_digest(source), name[7:-5])
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, SETTINGS_PATH, "wrong", name)
+        self.assertEqual(grant.catalog(PROBE, SETTINGS_PATH, root, name), "missing")
+        return grant, data, ref, name, root
+
+    def publish_layout(self):
+        grant, data, ref, name, root = self.begin_layout()
+        path = self.state / SETTINGS / name
+        for target, claimed, child, blob in ((SETTINGS_PATH, root, name, b"wrong"),
+                                             (SETTINGS_PATH, "1:2", name, data),
+                                             ("/state", root, name, data),
+                                             (SETTINGS_PATH, root, "../" + name, data)):
+            with self.assertRaises(ValueError):
+                grant.create_layout(target, claimed, child, blob)
+        self.assertFalse(path.exists())
+        self.assertEqual(grant.create_layout(SETTINGS_PATH, root, name, data), (1, ""))
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with self.assertRaises(ValueError):
+            grant.create_layout(SETTINGS_PATH, root, name, data)
+        with self.assertRaises(ValueError):
+            grant.layout_evidence()
+        grant.settings_lock_held(self.settings_token)
+        fields = (b"co.antimatter.next", b"co.antimatter.next.settings", b"default", b"layout",
+                  b"preference", b"1", b"text", ref)
+        body = b"ADKS1\x02" + MIGRATION_BODY[6:] + b"".join(len(f).to_bytes(2, "little") + f for f in fields)
+        store = body + sha256(body).hexdigest().encode()
+        grant.settings_digest(body)
+        grant.settings_digest(store)
+        self.assertEqual(grant.request(PRIVATE, SETTINGS_PATH), (1, ""))
+        self.assertEqual(grant.private_settings(STORE_PATH), (1, ""))
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), MIGRATION_STORE)
+        grant.settings_digest(MIGRATION_STORE)
+        for wrong, replace in ((store, False), (MIGRATION_STORE, True), (store[:-1], True)):
+            with self.assertRaises(ValueError):
+                grant.write_settings(STORE_PATH, wrong, replace)
+        self.assertEqual(grant.write_settings(STORE_PATH, store, True), (1, ""))
+        self.assertEqual(grant.layout_evidence()["sha256"], ref[3:].decode())
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, store, True)
+        self.http_response(grant)
+        for asset in (*SESSION, "assets/font-abcdefgh.ttf"):
+            self.http_request(grant)
+            grant.index_snapshot(asset, 2097152)
+            self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_sha256"], sha256(store).hexdigest())
+        self.assertEqual((self.state / SETTINGS / "settings.bin").read_bytes(), store)
+        self.first_launch.close()
+        return grant, path, data
+
+    def test_one_layout_is_reopened_by_generation_and_never_created_twice(self):
+        grant, path, data = self.publish_layout()
+        with grant.reopen() as child:
+            child.prepare_index(INDEX_SETUP, session=[*SESSION, "assets/font-abcdefgh.ttf"],
+                                fresh_profile=True, lambda_desktop=True, lambda_layout=True)
+            self.assertEqual(child.restored_layout, data)
+            with self.assertRaises(ValueError):
+                child.layout_evidence()
+            with self.assertRaises(ValueError):
+                child.create_layout(SETTINGS_PATH, identity(path.parent), path.name, data)
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_replaced_layout_with_identical_bytes_is_refused_on_restart(self):
+        grant, path, data = self.publish_layout()
+        path.rename(path.with_name("old"))
+        path.touch(mode=0o600)
+        path.write_bytes(data)
+        with self.assertRaises(ValueError), grant.reopen():
+            pass
+
+    def test_layout_cannot_replace_an_intervening_file(self):
+        grant, data, _, name, root = self.begin_layout()
+        path = self.state / SETTINGS / name
+        path.write_bytes(b"keep")
+        result, _ = grant.create_layout(SETTINGS_PATH, root, name, data)
+        self.assertEqual(result, 0)
+        self.assertEqual(path.read_bytes(), b"keep")
+        self.assertEqual((path.parent / "settings.bin").read_bytes(), MIGRATION_STORE)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
 
     def test_profile_precondition_cannot_be_added_to_a_server_session(self):
         with StateGrant(self.parent, "session") as grant, self.assertRaises(ValueError):

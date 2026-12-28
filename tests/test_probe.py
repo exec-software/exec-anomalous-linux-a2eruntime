@@ -545,7 +545,7 @@ class ProbeTests(unittest.TestCase):
             start.assert_not_called()
 
     def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
-                      lambda_desktop=False):
+                      lambda_desktop=False, lambda_layout=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -553,7 +553,8 @@ class ProbeTests(unittest.TestCase):
                                         movie=True, health=True, wide=True, repeat=True,
                                         renderer_index=renderer_index, asset_members=asset_members,
                                         renderer_session=renderer_session, live_fonts=live_fonts,
-                                        first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop)
+                                        first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop,
+                                        lambda_layout=lambda_layout)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -713,6 +714,32 @@ class ProbeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid live guest bridge"):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
                                 "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
+                isolate.assert_not_called()
+
+    def test_layout_requires_signed_save_and_restart_before_isolation(self):
+        name = "assets/main-12345678.js"
+        for change in ("read", "create", "reopen", "response_limit", "expected_version", "channels"):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            if change == "read":
+                policy["operations"]["server"].remove(probe.LAYOUT_READ)
+            elif change == "create":
+                policy["operations"]["server"].remove(probe.LAYOUT_CREATE)
+            elif change == "reopen":
+                del live["layout"]["reopen"]
+            elif change == "response_limit":
+                live["layout"]["reopen"]["response_limit"] += 1
+            elif change == "expected_version":
+                live["layout"]["expected_version"] = 1
+            else:
+                live["guest_bridge"]["channels"].reverse()
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "missing layout operation|invalid live guest bridge"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()
 
     def test_session_projects_fixed_slots_without_adding_server_arguments(self):

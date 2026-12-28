@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import struct
 
 runtime = Path(sys.argv[1])
 data = Path("verified/share/antimatter")
@@ -47,16 +48,30 @@ def capture(role, descriptor, fd=None, mode="", *, default=None):
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
                     "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000ac",
+                    "-ex", f"dump binary memory {label}.limits 0x8000c0 0x8000e0",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
-             "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15}
-    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session", "live", "lambda")
-    live = {"live": 1, "lambda": 2}.get(mode, 0)
-    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32) | (live << 64)
+             "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15,
+             "layout": 15, "layout-reopen": 15}
+    active = modes[mode.removeprefix("wide-")]
+    wide = mode.startswith("wide-") or active >= 12
+    live = {"live": 1, "lambda": 2, "layout": 3, "layout-reopen": 4}.get(mode, 0)
+    expected = active | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
-        raise ValueError("wrong probe activation mode")
+        raise ValueError(f"wrong probe activation mode for {label}")
+    if revision >= 19:
+        limits = (51200 if active == 15 else 10240 if active >= 12 else 8192 if active >= 10 else 4096,
+                  3276800 if active == 15 else 327680 if active >= 12 else 250000,
+                  288 if wide else 256 if active >= 10 else 192,
+                  10240 if live >= 2 else 8192,
+                  32768 if active == 15 else 10240 if active >= 13 else 8192,
+                  (9 if active == 15 else 6 if active == 14 else 1) << 20,
+                  1920 if active == 15 else 192 if active >= 12 else {0: 0, 10: 96, 11: 128}.get(active, 16),
+                  1024 if active == 15 else 256 if active >= 3 else 32)
+        if struct.unpack("<8I", Path(label + ".limits").read_bytes()) != limits:
+            raise ValueError(f"wrong private execution limits for {label}")
 
 
 @contextmanager
@@ -80,7 +95,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 19)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 20)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -124,6 +139,9 @@ for role in ("server", "desktop"):
                                    "net.received", "net.send_some", "net.unwatch", "net.close"]
                     if revision >= 13:
                         suffix.append("file.read_rooted_snapshot")
+                    if revision >= 19:
+                        suffix += ["file.create_verified_rooted_file",
+                                   "file.read_verified_rooted_snapshot_with_permissions"]
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
                     capture(role, base, fd, "movie")
@@ -156,7 +174,10 @@ for role in ("server", "desktop"):
                     if revision >= 16:
                         live = policy.get("live", {}).get("members")
                         posts = policy["live"].get("guest_bridge", {}).get("channels", [])
-                        if posts != (["surface:get", "surface:open-layout"] if revision >= 18 else []):
+                        expected = ["surface:get", "surface:open-layout"] if revision >= 18 else []
+                        if revision >= 19:
+                            expected.append("surface:commit-layout")
+                        if posts != expected:
                             raise ValueError("wrong live guest bridge operations")
                         if (not live or live != sorted(set(live)) or not set(members).issubset(live)
                                 or policy["live"].get("clients") != len(live) + 1 + len(posts)):
@@ -166,6 +187,11 @@ for role in ("server", "desktop"):
                         if posts:
                             with channel(session=live) as lambda_fd:
                                 capture(role, base, lambda_fd, "lambda")
+                        if revision >= 19:
+                            with channel(session=live) as layout_fd:
+                                capture(role, base, layout_fd, "layout")
+                            with channel(session=live) as reopen_fd:
+                                capture(role, base, reopen_fd, "layout-reopen")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -177,7 +203,7 @@ fn main() {
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
                   "repeat-server", "index-server", "asset-server", "session-server", "live-server",
-                  "setup-server", "profile-server", "lambda-server"] {
+                  "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -196,7 +222,8 @@ fn main() {
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
                                   "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
-                                  "asset-server" | "session-server" | "live-server" | "lambda-server") {
+                                  "asset-server" | "session-server" | "live-server" | "lambda-server" |
+                                  "layout-server" | "layout-reopen-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

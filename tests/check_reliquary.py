@@ -79,7 +79,7 @@ def check_session(renderer, policy, asset):
             "wrong renderer session policy")
 
 
-def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False):
+def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -104,8 +104,9 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     require(2 <= clients <= 20, "invalid live renderer client count")
     require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
             "live renderer exceeds total byte limit")
+    lambda_desktop = lambda_desktop or lambda_layout
     if lambda_desktop:
-        clients += 2
+        clients += 3 if lambda_layout else 2
     expected = dict(session, fixtures=["live"], members=sorted(members), clients=clients,
                     wait={"timeout_ms": 100, "count": 2 * clients, "ready": 1},
                     order="index-then-browser", bridge=["setup:get"], ready="ready")
@@ -117,6 +118,14 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             "method": "POST", "path": "/api/bridge", "max_bytes": 256, "response_limit": 1024,
             "channels": ["surface:get", "surface:open-layout"],
             "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+        }
+    if lambda_layout:
+        expected["guest_bridge"]["channels"].append("surface:commit-layout")
+        expected["guest_bridge"]["max_bytes"] = 4096
+        expected["layout"] = {
+            "expected_version": 0, "max_bytes": 3072, "commits": 1,
+            "reopen": {"clients": clients - 1, "waits": 2 * (clients - 1),
+                       "response_limit": 4096, "read_limit": 921600},
         }
     require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
             "wrong live renderer policy")
@@ -206,7 +215,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 19)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 20)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -341,6 +350,9 @@ def check(bundle, scratch):
                              response={"status": 200, "max_bytes": 2816})
                 require(json.dumps(policy["index"], sort_keys=True) == json.dumps(index, sort_keys=True),
                         "wrong renderer index policy")
+            if revision == 19:
+                expected["server"] += ["file.create_verified_rooted_file",
+                                       "file.read_verified_rooted_snapshot_with_permissions"]
         require(policy["operations"] == expected, "unexpected probe authority")
         for role, operations in expected.items():
             inventory = metadata["report"]["roles"][role]["interop_targets"]
@@ -411,7 +423,7 @@ def check(bundle, scratch):
             invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
     if policy and revision >= 16:
         check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"],
-                   first_run_profile=revision >= 17, lambda_desktop=revision == 18)
+                   first_run_profile=revision >= 17, lambda_desktop=revision >= 18, lambda_layout=revision == 19)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

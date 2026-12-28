@@ -75,6 +75,7 @@ static void publish(const char *path, const byte *buf, size_t n, int append) {
 #ifdef A2E_VM
 #include "nil_host.h"
 #include "nil_probe.h"
+#include "nil_index.h"
 #include <stdatomic.h>
 #include <time.h>
 
@@ -224,7 +225,9 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
+    int live = argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
+               argc > 2 && !strcmp(argv[1], "--layout-probe-fd") ? PROBE_LAYOUT :
+               argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
                argc > 2 && !strcmp(argv[1], "--live-probe-fd");
     int session = live || (argc > 2 && !strcmp(argv[1], "--session-probe-fd"));
     int asset = session || (argc > 2 && !strcmp(argv[1], "--asset-probe-fd"));
@@ -348,11 +351,24 @@ int main(int argc, char **argv) {
         PROBE_WIDE_LOCALS = wide_health || wide_movie;
         PROBE_LIVE = live;
         unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
-        unsigned posts = live == PROBE_LAMBDA ? SURFACE_POSTS : 0;
-        *PROBE_NETWORK = (ProbeNetwork){gets + posts, ((1u << posts) - 1u) << gets, posts ? 256 : 128};
+        unsigned posts = live == PROBE_LAYOUT ? SURFACE_POSTS : live >= PROBE_LAMBDA ? 2 : 0;
+        *PROBE_NETWORK = (ProbeNetwork){gets + posts, ((1u << posts) - 1u) << gets,
+                                        live == PROBE_LAYOUT ? LAYOUT_REQUEST : posts ? 256 : 128,
+                                        live == PROBE_LAYOUT ? 1u << (gets + 2) : 0,
+                                        live == PROBE_REOPEN ? 1u << (gets + 1) : 0};
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }
+    *PROBE_LIMITS = (ProbeLimits){
+        .calls = session ? 51200 : repeat || asset || index_probe ? 10240 : movie ? 8192 : 4096,
+        .fuel = session ? 3276800 : repeat || asset || index_probe ? 327680 : 250000,
+        .locals = PROBE_WIDE_LOCALS ? WIDE_LOCALS : movie ? 256 : 192,
+        .frame_ops = live >= PROBE_LAMBDA ? NIL_LAMBDA_FRAME_OPS : NIL_MAX_FRAME_OPS,
+        .cells = session ? SESSION_CELLS : asset || index_probe ? 10240 : 8192,
+        .text_bytes = session ? 9u << 20 : asset ? 6u << 20 : 1u << 20,
+        .clocks = clock_limit,
+        .requests = session ? 1024 : loopback ? 256 : 32,
+    };
 #endif
     deliver();
     byte *edition = (byte *)arena + retained;

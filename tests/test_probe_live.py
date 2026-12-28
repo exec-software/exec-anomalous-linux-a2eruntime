@@ -40,7 +40,7 @@ def start(listener):
     return handle
 
 
-def exchange(listener, name, *, bad=None):
+def exchange(listener, name, *, bad=None, commit=None, restored=None):
     def net(op, first=0, second=0, payload=b""):
         value, error = listener.exchange("net." + op, first, second, payload)
         if error:
@@ -62,12 +62,14 @@ def exchange(listener, name, *, bad=None):
     wire = net("received")
     path = "/" if name == "index.html" else "/" + name
     host = f"127.0.0.1:{listener.port}"
-    if name in SURFACE:
-        data = query(name)
+    if name in SURFACE or commit:
+        data = commit or query(name)
         expected = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
                     f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n"
                     f"Connection: close\r\n\r\n{data.decode()}")
-        body, mime = SURFACE[name], "application/json"
+        body, mime = (b'{"ok":true,"result":1}' if commit else SURFACE[name]), "application/json"
+        if restored:
+            body = b'{"ok":true,"result":{"version":1,"values":' + restored + b'}}'
     else:
         expected = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
         body = FILES[name]
@@ -215,6 +217,53 @@ class LiveTests(unittest.TestCase):
         server.server.pop("surface_files_absent")
         with self.assertRaisesRegex(ValueError, "missing surface evidence"):
             server.receipt()
+
+    def test_layout_commit_and_reopen_use_original_browser_connections(self):
+        name = "surface:commit-layout"
+        layout = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        body = b'{"channel":"surface:commit-layout","args":[' + layout + b',0]}'
+        evidence = {"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()}
+
+        def launch(listener):
+            start(listener)
+            exchange(listener, "index.html")
+            exchange(listener, "surface:get")
+            exchange(listener, "surface:open-layout", restored=restored)
+            if not restored:
+                exchange(listener, name, commit=body)
+            exchange(listener, SCRIPT)
+            exchange(listener, FONT)
+            return {"layout": evidence, "user_json_absent": True,
+                    "surface_files_absent": ["/state/desktop-surface.json", "/state/lambda-layout.json"]}
+
+        for restored in (None, layout):
+            with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE,
+                              lambda_layout=True, restored_layout=restored) as server:
+                self.assertEqual(request(server)[0], 200)
+                self.assertEqual(setup_request(server, body)[0], 403)
+                self.assertEqual(setup_request(server, query("surface:get"))[0], 200)
+                status, headers, raw = setup_request(server, query("surface:open-layout"))
+                self.assertEqual((status, headers["X-From-Guest"]), (200, "yes"))
+                self.assertEqual(json.loads(raw)["result"], {"version": int(bool(restored)),
+                                                             "values": json.loads(restored or b"{}")})
+                for invalid in (query(name), body.replace(b",0]", b",false]"), body.replace(b",0]", b",1]"),
+                                body.replace(b"views", b"config"), body.replace(b",0]", b",0,0]"),
+                                body.replace(b"xx", b"xxxx"), body.replace(b"args", b"data"),
+                                body.replace(layout, b'{"antimatter.lambda.views":{}}')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+                self.assertEqual(setup_request(server, body, Origin="http://elsewhere")[0], 403)
+                if not restored:
+                    status, headers, raw = setup_request(server, body)
+                    self.assertEqual((status, headers["X-From-Guest"], raw), (200, "yes", b'{"ok":true,"result":1}'))
+                self.assertEqual(setup_request(server, body)[0], 403)
+                for asset in (SCRIPT, FONT):
+                    self.assertEqual(request(server, "/" + asset)[0], 200)
+                for data in (query("setup:get"), USER_GET):
+                    self.assertEqual(setup_request(server, data)[0], 200)
+            self.assertEqual(server.receipt()["order"].count(name), int(not restored))
+            server.server["layout"] = dict(evidence, sha256="0"*64)
+            with self.assertRaisesRegex(ValueError, "missing live layout evidence"):
+                server.receipt()
 
     def test_wrong_surface_reply_never_reaches_browser(self):
         name = "surface:get"
