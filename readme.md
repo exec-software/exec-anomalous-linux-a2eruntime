@@ -74,8 +74,16 @@ comparison uses two SDK settings.
 * `NIL_SDK` selects the application's CMake build directory. Keep its matching
   source tree available. A2E reads `CMAKE_HOME_DIRECTORY` from the build cache
   and compiles the adapters from `nilcompiler/src`. The interpreter must match
-  the one in the Linux reference. The framework's default branch may lack
-  application APIs even when it can build Djinn.
+  the one in the Linux reference. For example, the framework at `7666887`
+  builds Djinn with qualified imports but lacks versioned file operations
+  and the WebView adapter's `Context::set_minimum_window_size`.
+
+To check a freshly built framework before building the application, run
+`python3 -B tests/check_nilf.py --sdk /path/to/exec-nilf/build` from this
+checkout. It compiles small Ny and Matrix programs and compares both
+binary editions with the SDK interpreter through the ANPG guest. This
+requires the compiler and interpreter, skips the standard library and
+uses temporary, unsigned fixtures. It does not qualify the desktop SDK.
 
 On x86-64 Linux put this checkout, `exec-anomalous` and
 [Antimatter Next](https://github.com/exec-software/exec-anomalous-reliquary-antimatter)
