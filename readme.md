@@ -63,6 +63,20 @@ to check the kernel's behavior and authorization decisions.
 
 ## Build and compare
 
+For the standalone A2E sources, follow the [Djinn package guide](docs/djinn.md).
+The offline suite runs without a NIL Framework checkout. The application
+comparison uses two SDK settings.
+
+* `DJINN_SDK` selects the build tool's SDK. For a new
+  [NIL Framework](https://github.com/exec-software/exec-nilf) source checkout,
+  use `git clone --recurse-submodules https://github.com/exec-software/exec-nilf.git`.
+  Build the compiler under `build/bin` and point `DJINN_SDK` at the checkout.
+* `NIL_SDK` selects the application's CMake build directory. Keep its matching
+  source tree available. A2E reads `CMAKE_HOME_DIRECTORY` from the build cache
+  and compiles the adapters from `nilcompiler/src`. The interpreter must match
+  the one in the Linux reference. The framework's default branch may lack
+  application APIs even when it can build Djinn.
+
 On x86-64 Linux put this checkout, `exec-anomalous` and
 [Antimatter Next](https://github.com/exec-software/exec-anomalous-reliquary-antimatter)
 in the same parent directory. Use the companion comparison with

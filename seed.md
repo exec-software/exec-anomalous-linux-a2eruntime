@@ -35,7 +35,8 @@ experimental ANPG loader and the exact boundary of hosted execution.
 `antimatter-next.re` and its separate A2E verifier. The direct
 [upstream client check](docs/native-program.md) compares Linux execution with
 the booted kernel's program gate receipts. The packaging and loader are in
-this repository. Djinn and the end-to-end comparison live with the app.
+this repository. The app drives the end-to-end comparison with Djinn.
+The [standalone source package](docs/djinn.md) uses a pinned external kit.
 
 [ADR 0004](docs/adr/0004-native-nil-calls.md) covers direct calls in the
 guest interpreter. The desktop address decision is enforced on hosted
