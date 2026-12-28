@@ -76,8 +76,13 @@ def build_loader(stage, scratch, records, *, vm=False):
         # units. The freestanding entry, script and size checks still apply.
         flags.extend(["-DA2E_VM", f"-DVM_RO_BASE={VM_RO_BASE}", f"-DVM_RO_BYTES={VM_RO_BYTES}"])
         guest_flags.append("-flto")
+    # Only the delivery guest uses Dimension. Its driver supplies the
+    # freestanding target flags. The VM needs the host compiler's LTO link.
+    compiler = [cc, *flags, *guest_flags]
+    if not vm and (dimension := os.environ.get("A2E_DIMENSION")):
+        compiler = [Path(dimension).resolve(strict=True), "cc", *flags, "-Os"]
     for unit in units:
-        run(cc, *flags, *guest_flags, "-c", NATIVE / f"{unit}.c", "-o", f"{unit}.o")
+        run(*compiler, "-c", NATIVE / f"{unit}.c", "-o", f"{unit}.o")
     run("as", "--64", "-o", "entry.o", NATIVE / "entry.S")
     if vm:
         run("as", "--64", "-o", "clock.o", NATIVE / "clock.S")

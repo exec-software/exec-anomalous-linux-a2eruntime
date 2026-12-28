@@ -76,6 +76,9 @@ the signed v10 `health` and `health-reopen` probes. Each answers one
 fixed HTTP request and stops at the third wait.
 [ADR 0017](docs/adr/0017-particle-server-locals.md) covers the v11
 local-variable budget needed to finish the same probes with Particle.
+[ADR 0018](docs/adr/0018-dimension-delivery-guest.md) adds an optional
+Dimension build of the C delivery guest. The host and interpreter still
+use the Linux toolchain.
 The next step is to
 compare repeated requests and the renderer's actual startup traffic
 before connecting the guest desktop to the guest server. Keep the

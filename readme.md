@@ -105,6 +105,30 @@ python3 tests/check_native.py "$A2E_BUNDLE"
 A2E_TRACE="$PWD/delivery.jsonl" "$A2E_BUNDLE/antimatter" --serve
 ```
 
+### Compile the C delivery guest with Dimension
+
+To run the [ANPG delivery program](native/guest.c) through Anomalous
+Dimension, set `A2E_DIMENSION` to its trusted `dimension` executable.
+Use a checkout with the `cc` command, Clang 18 or later and a NIL SDK
+containing `nilcc`. Set `NILCC` to that driver if the application's
+`NIL_SDK` selects an older SDK. The guest tests use small local editions
+and require no Antimatter checkout.
+
+```sh
+export A2E_DIMENSION=/path/to/exec-anomalous-dimension/dimension
+export NILCC=/path/to/nil-sdk/bin/nilcc
+python3 -B -m unittest discover -s tests -p test_guest.py -v
+```
+
+Leave the variables set to use the same compiler for the paired build
+or the repackaging commands above. A2E invokes `dimension cc` for the
+freestanding C11 loader. The Linux host and LTO guest interpreter keep
+using `CC`. Unset `A2E_DIMENSION` to restore the default compiler for
+all three. A failed Dimension build stops packaging.
+
+The tests execute Anomalous ABI code on Linux. Kernel admission remains
+separate. See [ADR 0018](docs/adr/0018-dimension-delivery-guest.md).
+
 ## Execute a function without the Linux VM
 
 From the A2E bundle, call the original signed function by its compiled name.
