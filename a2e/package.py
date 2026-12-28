@@ -155,7 +155,7 @@ def signing_key(path, create):
     return Ed25519PrivateKey.from_private_bytes(reliquary.snapshot(path, 32))
 
 
-def install_probe(stage, report, *, wide_locals=False):
+def install_probe(stage, report, *, wide_locals=False, repeat_health=False):
     # The WebView and pattern adapters need the matching SDK source tree. A Linux
     # package alone can still be repackaged for direct calls and state probes.
     libexec = stage / "libexec"
@@ -186,13 +186,13 @@ def install_probe(stage, report, *, wide_locals=False):
                             NATIVE / "probe_webview.cpp", src / "webview_runtime.cpp", "-ldl",
                             "-pthread", "-Wl,-z,relro,-z,now,-z,noexecstack", "-o", output], check=True)
             adapter_hash = sha256(output.read_bytes()).hexdigest()
-    if wide_locals and not pattern_hash:
+    if (wide_locals or repeat_health) and not pattern_hash:
         raise ValueError("wide locals require the matching SDK pattern adapter")
     report["linux_probe"] = reliquary.probe_policy(
         adapter_hash, (stage / "share/antimatter/desktop.anpg").read_bytes(),
         listener=(stage / "share/antimatter/server.anpg").read_bytes(), startup=True, catalog=True,
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
-        health=bool(pattern_hash), wide=wide_locals)
+        health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health)
 
 
 def seal(stage, report, key_path, create):
@@ -226,7 +226,7 @@ def seal(stage, report, key_path, create):
     print(f"Ed25519 verification key SHA-256 {receipt['key_sha256']}")
 
 
-def package(source, destination, key_path=None, *, wide_locals=False):
+def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -289,7 +289,7 @@ def package(source, destination, key_path=None, *, wide_locals=False):
                            check=True, timeout=15, env=dict(os.environ, A2E_TRACE=""))
             if sha256(dest.read_bytes()).hexdigest() != report["roles"][role]["sha256"]:
                 raise ValueError(f"ANPG delivery mismatch for {role}")
-        install_probe(stage, report, wide_locals=wide_locals)
+        install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -302,5 +302,8 @@ if __name__ == "__main__":
     parser.add_argument("--key", type=Path, help="existing owner-only raw Ed25519 private key")
     parser.add_argument("--wide-locals", action="store_true",
                         help="sign v11 movie and health probes for the Particle-enabled server")
+    parser.add_argument("--repeat-health", action="store_true",
+                        help="sign v12 with two sequential private health requests (includes wide locals)")
     args = parser.parse_args()
-    package(args.source, args.destination, args.key, wide_locals=args.wide_locals)
+    package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
+            repeat_health=args.repeat_health)

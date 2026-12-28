@@ -31,7 +31,8 @@ _SETTINGS_LOCK = "settings.lock"
 _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
-_HEALTH_SCENARIOS = ("health", "health-reopen")
+_REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
+_HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS)
 _MOVIE_SCENARIOS = ("movie", "movie-reopen", *_HEALTH_SCENARIOS)
 _ENGINE_SCENARIOS = ("engine", "engine-reopen", *_MOVIE_SCENARIOS)
 _RELAY_SCENARIOS = ("relay", "relay-reopen", *_ENGINE_SCENARIOS)
@@ -83,7 +84,7 @@ _MOVIE_STEPS = _PROFILE_STEPS + (
     ("net.next_ready", ""),
     *(("std_time.now", ""),) * 6,
 )
-_HEALTH_STEPS = _PROFILE_STEPS + tuple((op, "") for op in (
+_HEALTH_EXCHANGE = tuple((op, "") for op in (
     "net.wait", "net.next_ready", "net.accept", "net.set_blocking", "net.set_no_delay",
     "std_time.now", "net.peer_address", "net.watch", "net.accept", "net.next_ready",
     *(("std_time.now",) * 6),
@@ -91,6 +92,8 @@ _HEALTH_STEPS = _PROFILE_STEPS + tuple((op, "") for op in (
     "net.next_ready", "std_time.now", "std_time.now", "net.send_some", "std_time.now",
     "net.unwatch", "net.close", *(("std_time.now",) * 5),
 ))
+_HEALTH_STEPS = _PROFILE_STEPS + _HEALTH_EXCHANGE
+_REPEAT_STEPS = _HEALTH_STEPS + _HEALTH_EXCHANGE
 _AFTER_SEARCH = len(_RELAY_STEPS) + 3
 _CATALOG_SCENARIOS = ("catalog", "catalog-seeded", *_SETTINGS_SCENARIOS)
 _STARTUP_SCENARIOS = ("startup", *_CATALOG_SCENARIOS)
@@ -666,6 +669,8 @@ class StateGrant:
         self._relay_step = 0
 
     def _engine_steps(self):
+        if self._scenario in _REPEAT_SCENARIOS:
+            return _REPEAT_STEPS
         if self._scenario in _HEALTH_SCENARIOS:
             return _HEALTH_STEPS
         return _MOVIE_STEPS if self._scenario in _MOVIE_SCENARIOS else _ENGINE_STEPS

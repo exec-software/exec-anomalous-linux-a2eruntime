@@ -12,7 +12,7 @@
 #include <stddef.h>
 
 enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, LOCALS = 192, MOVIE_LOCALS = 256, WIDE_LOCALS = 288,
-       STACK = 128, FUEL = 250000, CALL_LIMIT = 4096 };
+       STACK = 128, FUEL = 250000, CALL_LIMIT = 4096, REPEAT_FUEL = 327680, REPEAT_CALL_LIMIT = 10240 };
 /* Preserve decimal literals as spans until use. Only the exact integer
  * subset has arithmetic, comparison and conversion support. */
 enum { DECIMAL_LITERAL = NIL_NONE + 1, RECORD, VARIANT, ARRAY };
@@ -101,7 +101,8 @@ static int push_boolean(Machine *m, int n) { return push(m, boolean(n)); }
 static int push_string(Machine *m, Span s) { return push(m, string(s)); }
 static int enter(Machine *m, Span name, uint32_t argc) {
     Function fn;
-    uint32_t call_limit = PROBE_ACTIVE >= PROBE_MOVIE ? 8192 : CALL_LIMIT;
+    uint32_t call_limit = PROBE_ACTIVE == PROBE_REPEAT ? REPEAT_CALL_LIMIT :
+                          PROBE_ACTIVE >= PROBE_MOVIE ? 8192 : CALL_LIMIT;
     if (m->depth >= DEPTH || m->sp < argc || NIL_RESULT->calls >= call_limit ||
         !nil_function(&m->db, name, &fn) || fn.params != argc || !fn.count || fn.count > CODE) return 0;
     Frame *f = &m->frames[m->depth];
@@ -444,7 +445,8 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
     switch (step->reply) {
     case NEW_TOKEN:
         /* The SDK encodes readable handles as 8 * token + 1. */
-        if (n || value <= 0 || value > INT64_MAX / 8 || value == m->listener) return 0;
+        /* Retain the closed peer's token until the next accept. */
+        if (n || value <= 0 || value > INT64_MAX / 8 || value == m->listener || value == m->peer) return 0;
         if (step->op == PROBE_LISTEN) m->listener = value;
         else m->peer = value;
         return 1;
@@ -570,10 +572,17 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     Span text = {0};
     int64_t first = 0, second = 0, third = 0;
     const SocketStep *step = NULL;
-    if (PROBE_ACTIVE == PROBE_HEALTH && (op >= PROBE_WAIT || op == PROBE_LISTEN ||
-                                        op == PROBE_BLOCKING || op == PROBE_WATCH)) {
-        if (m->network_step >= sizeof health_steps / sizeof *health_steps) return 0;
-        step = &health_steps[m->network_step];
+    if ((PROBE_ACTIVE == PROBE_HEALTH || PROBE_ACTIVE == PROBE_REPEAT) &&
+        (op >= PROBE_WAIT || op == PROBE_LISTEN || op == PROBE_BLOCKING || op == PROBE_WATCH)) {
+        /* Only the repeat probe reuses the exchange after close. Never replay
+         * listen, set_blocking or watch on the original listener. Keep the
+         * task cursor monotonic so a third connection cannot be dispatched. */
+        enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
+        uint32_t cursor = m->network_step;
+        if (cursor >= TOTAL_STEPS && PROBE_ACTIVE == PROBE_REPEAT)
+            cursor -= TOTAL_STEPS - SETUP_STEPS;
+        if (cursor >= TOTAL_STEPS) return 0;
+        step = &health_steps[cursor];
         if (op != step->op) return 0;
         if (step->token) {
             first = step->token == LISTENER ? m->listener : m->peer;
@@ -1016,7 +1025,8 @@ static int finish(Value value) {
 }
 
 static __attribute__((noinline)) int interpret(Machine *m) {
-    while (NIL_RESULT->steps < FUEL) {
+    uint32_t fuel = PROBE_ACTIVE == PROBE_REPEAT ? REPEAT_FUEL : FUEL;
+    while (NIL_RESULT->steps < fuel) {
         ++NIL_RESULT->steps;
         Frame *f = &m->frames[m->depth - 1];
         if (f->pc >= f->count || m->sp < f->base) return 13;

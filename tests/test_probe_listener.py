@@ -1,6 +1,6 @@
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Test idle listeners and the separate single-request health exchange."""
+"""Test idle listeners and the bounded health exchanges."""
 
 import os
 from hashlib import sha256
@@ -126,18 +126,18 @@ class ListenerTests(unittest.TestCase):
 class HealthListenerTests(unittest.TestCase):
     RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nantimatter-next"
 
-    def new_listener(self):
+    def new_listener(self, clients=1):
         sock = self.enterContext(socket.socket())
         sock.bind((HOST, 0))
-        listener = HealthListener(sock)
+        listener = HealthListener(sock, clients=clients)
         self.addCleanup(listener.close)
         handle, _ = listener.listen(*sock.getsockname(), 512)
         listener.set_blocking(handle, False)
         listener.watch(handle, 1)
         return sock, listener, handle
 
-    def receive(self):
-        sock, listener, handle = self.new_listener()
+    def receive(self, reservation=None):
+        sock, listener, handle = reservation or self.new_listener()
         def call(name, first=0, second=0):
             value, error = listener.exchange("net." + name, first, second, b"")
             self.assertEqual(error, "")
@@ -164,6 +164,51 @@ class HealthListenerTests(unittest.TestCase):
         self.assertEqual(call("received"), expected)
         self.assertEqual(call("next_ready"), 0)
         return sock, listener, peer
+
+    def test_repeat_uses_fresh_peers_on_one_listener_and_stops_after_two(self):
+        reservation = self.new_listener(2)
+        old_peer = None
+        for exchange in (1, 2):
+            sock, listener, peer = self.receive(reservation)
+            self.assertIsNone(listener.response)
+            self.assertFalse(listener.complete)
+            if old_peer is not None:
+                self.assertNotEqual(peer, old_peer)
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.send_some", old_peer, 0, self.RESPONSE)
+            self.assertEqual(listener.exchange("net.send_some", peer, 0, self.RESPONSE),
+                             (len(self.RESPONSE), ""))
+            self.assertEqual(listener.response["sha256"], sha256(self.RESPONSE).hexdigest())
+            self.assertEqual(listener.exchange("net.unwatch", peer, 0, b""), (1, ""))
+            with self.assertRaises(ValueError):
+                listener.exchange("net.wait", 100, 0, b"")
+            self.assertEqual(listener.exchange("net.close", peer, 0, b""), (1, ""))
+            self.assertEqual((listener._peer.fileno(), listener._client.fileno()), (-1, -1))
+            self.assertTrue(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertEqual(listener.complete, exchange == 2)
+            with self.assertRaises(ValueError):
+                listener.exchange("net.close", peer, 0, b"")
+            old_peer = peer
+        for op, first, payload in (("net.wait", 100, b""), ("net.accept", listener.handle, b""),
+                                   ("net.send_some", peer, self.RESPONSE)):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                listener.exchange(op, first, 0, payload)
+
+    def test_repeat_cannot_rearm_after_failed_first_eof(self):
+        _, listener, peer = self.receive(self.new_listener(2))
+        listener.exchange("net.send_some", peer, 0, self.RESPONSE)
+        listener._peer.sendall(b"x")
+        listener.exchange("net.unwatch", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+        self.assertFalse(listener.complete)
+
+    def test_client_count_is_bounded(self):
+        for clients in (0, 3, True, 2.0):
+            with self.subTest(clients=clients), self.assertRaises(ValueError):
+                self.new_listener(clients)
 
     def test_health_reads_real_response_and_requires_eof(self):
         sock, listener, peer = self.receive()

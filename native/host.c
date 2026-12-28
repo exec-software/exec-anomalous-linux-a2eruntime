@@ -81,7 +81,7 @@ static void publish(const char *path, const byte *buf, size_t n, int append) {
 /* Retain authority and receipts outside all guest mappings. A rewritten
  * descriptor or probe page cannot grant a read or advance its sequence. */
 static volatile sig_atomic_t timed_probe, clock_granted, clock_count, clock_limit;
-static _Atomic int64_t clock_samples[HEALTH_SAMPLES];
+static _Atomic int64_t clock_samples[REPEAT_SAMPLES];
 _Static_assert(__atomic_always_lock_free(sizeof(int64_t), 0), "signal-safe clock samples");
 
 static void clock_reply(greg_t *r) {
@@ -222,7 +222,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int wide_health = argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd");
+    int repeat = argc > 2 && !strcmp(argv[1], "--repeat-probe-fd");
+    int wide_health = repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
     int wide_movie = argc > 2 && !strcmp(argv[1], "--wide-movie-probe-fd");
     int health = wide_health || (argc > 2 && !strcmp(argv[1], "--health-probe-fd"));
     int movie = wide_movie || health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
@@ -311,7 +312,7 @@ int main(int argc, char **argv) {
             (timed_probe && PROBE_PAGE->clock_count)) refuse("bad Linux probe channel");
         close(probe_fd);
         clock_granted = (launch[6] & 4) != 0;
-        PROBE_ACTIVE = health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
+        PROBE_ACTIVE = repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
                        engine ? PROBE_ENGINE : pattern ? PROBE_RELAY_PATTERN :
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :

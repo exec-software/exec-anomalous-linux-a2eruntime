@@ -76,9 +76,14 @@ the signed v10 `health` and `health-reopen` probes. Each answers one
 fixed HTTP request and stops at the third wait.
 [ADR 0017](docs/adr/0017-particle-server-locals.md) covers the v11
 local-variable budget needed to finish the same probes with Particle.
-The next step is to
-compare repeated requests and the renderer's actual startup traffic
-before connecting the guest desktop to the guest server. Keep the
+[ADR 0019](docs/adr/0019-repeat-health.md) covers the opt-in v12
+`repeat` and `repeat-reopen` probes. One guest listener accepts two
+successive clients across four waits. On first launch and restart,
+the complete HTTP responses matched the paired Linux interpreter.
+Next compare a real renderer request before connecting the guest desktop
+to the guest server. The signed index page exceeds the current 1024-byte
+message limit. Check the rooted file snapshot and multi-part delivery
+requirements before extending that interface. Keep the
 standalone smoke test, mixed run and fully hosted workflow separate.
 
 ## What remains

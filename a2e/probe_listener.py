@@ -97,10 +97,13 @@ class Listener:
 
 
 class HealthListener(Listener):
-    """Serve one fixed request from our own client in the private network namespace."""
+    """Serve one or two sequential fixed requests on the same private listener."""
 
-    def __init__(self, reservation):
+    def __init__(self, reservation, *, clients=1):
         super().__init__(reservation)
+        if type(clients) is not int or clients not in (1, 2):
+            raise ValueError("invalid health client count")
+        self._remaining = clients
         self._client = self._peer = self._token = self._received = None
         self._step = 0
         self.response = None
@@ -123,6 +126,7 @@ class HealthListener(Listener):
         return 1
 
     def _connect(self):
+        self._received = self.response = None
         self._client = socket.create_connection(self._endpoint, timeout=2)
         return self._poll_one(self._socket)
 
@@ -162,7 +166,7 @@ class HealthListener(Listener):
         except BlockingIOError:
             return 0
         extra.close()
-        raise ValueError("unexpected second health client")
+        raise ValueError("unexpected concurrent health client")
 
     def _send_request(self):
         self._client.sendall(self._request)
@@ -205,7 +209,9 @@ class HealthListener(Listener):
         self._peer.close()
         if self._client.recv(1) != b"" or self._watch.poll(0):
             raise ValueError("health client did not reach a clean close")
-        self.complete = True
+        self._client.close()
+        self._remaining -= 1
+        self.complete = self._remaining == 0
         return 1
 
     def exchange(self, op, first, second, payload):
@@ -243,5 +249,7 @@ class HealthListener(Listener):
         # A failed operation is terminal. Never retry a partial transfer.
         self._step = len(steps)
         value = steps[index][3]()
-        self._step = index + 1
+        # Only a verified close and EOF can rearm the same listener. The
+        # next accept assigns a new token even when Linux reuses the fd.
+        self._step = 0 if op == "net.close" and not self.complete else index + 1
         return value, ""

@@ -28,6 +28,8 @@ the event loop on a private Linux listener. They stop at the next wait.
 The v10 and v11 health probes exercise one readable connection on first launch
 and restart. The guest server parses `GET /healthz`, generates the full
 HTTP response and closes the client. It stops at its third wait.
+The opt-in v12 repeat probe also serves a second client on that same
+listener before stopping at the fifth wait.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -43,9 +45,10 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [settings migration and restart](docs/adr/0010-durable-settings.md),
 [relay startup and SDK pattern matching](docs/adr/0012-relay-startup.md),
 [engine discovery with the keyring disabled](docs/adr/0013-engine-startup.md),
-[the first idle wait](docs/adr/0014-movie-idle-turn.md)
-[the signed health exchange](docs/adr/0016-signed-health-exchange.md)
-and [the Particle server's local limit](docs/adr/0017-particle-server-locals.md).
+[the first idle wait](docs/adr/0014-movie-idle-turn.md),
+[the signed health exchange](docs/adr/0016-signed-health-exchange.md),
+[the Particle server's local limit](docs/adr/0017-particle-server-locals.md)
+and [two sequential HTTP exchanges](docs/adr/0019-repeat-health.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -104,6 +107,34 @@ python3 tests/check_native.py "$A2E_BUNDLE"
 "$A2E_BUNDLE/a2e" inspect "$A2E_BUNDLE/antimatter-next.re"
 A2E_TRACE="$PWD/delivery.jsonl" "$A2E_BUNDLE/antimatter" --serve
 ```
+
+## Compare two requests per server launch
+
+Use a separate empty directory for `PAIR`. Set `NIL_SDK` to the CMake build
+that produced the Linux release. This optional v12 check uses the same
+compiled server edition as the Linux reference. The standard Djinn pair
+continues to use v11.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --repeat-health
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+The checker runs the guest and Linux interpreter in separate private
+network namespaces. Both receive two `GET /healthz` requests on distinct
+connections to the same port. The second request starts after the first
+client observes EOF. Both processes then restart with their respective
+settings stores. Look for `matches_linux` and four HTTP 200 responses.
+The checker verifies the request bytes, complete response digests, peer
+handles, close order and the saved settings across launches.
+
+To inspect the guest alone, use `./a2e probe antimatter-next.re server repeat`
+or `repeat-reopen` in the new bundle. Exit 1 with a complete receipt blocked
+at the fifth `net.wait` is expected. The comparison command above returns
+zero only after validating both launches. The test grants no additional
+ANPG services and accepts no outside clients.
 
 ## Execute a function without the Linux VM
 
