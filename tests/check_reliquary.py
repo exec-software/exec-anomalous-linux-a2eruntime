@@ -5,9 +5,11 @@
 
 import argparse
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
@@ -27,6 +29,113 @@ def require(condition, message):
 
 def file_digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def check_assets(renderer, policy, index):
+    """Derive the allowlist from the projected HTML independently of the launcher."""
+    names = set()
+
+    class References(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if tag == "script" and (fields.get("type") or "").lower() == "module" and "src" in fields:
+                path, ext = fields["src"], ".js"
+            elif tag == "link" and (fields.get("rel") or "").lower() in ("modulepreload", "stylesheet"):
+                path = fields.get("href")
+                ext = ".js" if fields["rel"].lower() == "modulepreload" else ".css"
+            else:
+                return
+            require(len(fields) == len(attrs) and path and len(path) <= 69 and path.endswith(ext)
+                    and re.fullmatch(r"/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(js|css)", path),
+                    "unexpected renderer URL")
+            names.add(path[1:])
+
+    parser = References()
+    parser.feed((renderer / "index.html").read_text(encoding="utf-8"))
+    parser.close()
+    require(1 <= len(names) <= 32, "invalid renderer asset count")
+    for name in names:
+        path = renderer / name
+        require(path.is_file() and 0 < path.stat().st_size <= 2097152, f"invalid renderer asset: {name}")
+    expected = dict(index, fixtures=["asset", "asset-reopen"], members=sorted(names),
+                    text_limit=6291456, request={"method": "GET", "max_bytes": 128},
+                    snapshot={"max_bytes": 2097152, "read_limit": 2097152, "modified_ms": 1700000000000},
+                    response={"status": 200, "max_bytes": 2098176})
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer asset policy")
+
+
+def check_session(renderer, policy, asset):
+    """Apply the session bounds to the independently checked asset inventory."""
+    paths = ["index.html", *asset["members"]]
+    require(2 <= len(paths) <= 20, "invalid renderer session client count")
+    require(sum((renderer / name).stat().st_size for name in paths) <= 4194304,
+            "renderer session exceeds total byte limit")
+    expected = dict(asset, fixtures=["session", "session-reopen"], clients=len(paths),
+                    wait={"timeout_ms": 100, "count": 2 * len(paths), "ready": 1},
+                    step_limit=3276800, call_limit=51200, clock_limit=1920, service_limit=1024,
+                    total_bytes=4194304, text_limit=9437184, cell_limit=32768)
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer session policy")
+
+
+def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False):
+    """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
+    members = set(session["members"])
+    for name in session["members"]:
+        if not name.endswith(".css"):
+            continue
+        css = (renderer / name).read_text(encoding="utf-8")
+        # Skip quoted content and comments, keeping the url(...) tokens intact.
+        tokens = re.finditer(r'''(?<![\w-])url\([^)]*(?:\)|\Z)|/\*.*?(?:\*/|\Z)|\\.|'''
+                             r'''"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*' ''', css,
+                             re.IGNORECASE | re.DOTALL | re.VERBOSE)
+        for token in tokens:
+            text = token[0]
+            if text[:4].lower() != "url(" or ".ttf" not in text.lower():
+                continue
+            match = re.fullmatch(r'''(?i:url)\(\s*(["']?)/(assets/[a-zA-Z0-9_-]+-[a-zA-Z0-9_-]{8}\.ttf)\1\s*\)''',
+                                 text)
+            require(match and len(match[2]) <= 68, "invalid renderer font URL")
+            path = renderer / match[2]
+            require(path.is_file() and 0 < path.stat().st_size <= 2097152, "invalid renderer font")
+            members.add(match[2])
+    clients = len(members) + 1
+    require(2 <= clients <= 20, "invalid live renderer client count")
+    require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
+            "live renderer exceeds total byte limit")
+    if lambda_desktop:
+        clients += 2
+    expected = dict(session, fixtures=["live"], members=sorted(members), clients=clients,
+                    wait={"timeout_ms": 100, "count": 2 * clients, "ready": 1},
+                    order="index-then-browser", bridge=["setup:get"], ready="ready")
+    if first_run_profile or lambda_desktop:
+        expected.update(bridge=["setup:get", "user:get"],
+                        profile_function="antimatter__preferences__default_profile")
+    if lambda_desktop:
+        expected["guest_bridge"] = {
+            "method": "POST", "path": "/api/bridge", "max_bytes": 256, "response_limit": 1024,
+            "channels": ["surface:get", "surface:open-layout"],
+            "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+        }
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong live renderer policy")
+
+
+def check_profile(reply, receipt):
+    """Check the direct guest result without the live bridge or a host provider."""
+    require(reply["event"] == "nil.executed" and reply["execution"] == "anpg-native-nil"
+            and reply["role"] == "server" and reply["function"] == "antimatter__preferences__default_profile"
+            and reply["reliquary_sha256"] == receipt["sha256"] and reply["sha256"] == receipt["roles"]["server"]
+            and isinstance(reply["value"], str), "wrong first-run profile call")
+
+    def fields(pairs):
+        require(len(pairs) == 4 and len(dict(pairs)) == 4, "wrong first-run profile fields")
+        return dict(pairs)
+
+    profile = json.loads(reply["value"], object_pairs_hook=fields)
+    require(json.dumps(profile, sort_keys=True) == '{"about": "", "name": "", "pronouns": "", "updatedAt": 0}',
+            "wrong first-run profile defaults")
 
 
 def check_resources(root):
@@ -97,13 +206,21 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 12)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 19)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
         require(("engine" in policy) == (revision >= 8), "wrong engine scope")
         require(("movie" in policy) == (revision >= 9), "wrong movie scope")
         require(("health" in policy) == (revision >= 10), "wrong health scope")
+        require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
+        require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
+        require(("asset" in policy) == (revision >= 14), "wrong renderer asset scope")
+        require(("session" in policy) == (revision >= 15), "wrong renderer session scope")
+        require(("live" in policy) == (revision >= 16), "wrong live renderer scope")
+        if revision >= 16:
+            require(adapter, "live renderer requires a WebView adapter")
+            support_files.add("probe_live.py")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -185,7 +302,7 @@ def check(bundle, scratch):
                 expected["server"] += ["net.wait", "net.next_ready"]
                 movie = {
                     "fixtures": ["movie", "movie-reopen"], "call_limit": 8192,
-                    "clock_limit": 96, "local_limit": 288 if revision == 11 else 256,
+                    "clock_limit": 96, "local_limit": 288 if revision >= 11 else 256,
                     "missing": ["/state/movie-generator-binding.json", "/state/movie-comfy-binding.json",
                                 "/state/movie-video-endpoint-binding.json"],
                     "rooted_missing": ["/state/universes", "/state/node-agent"],
@@ -200,13 +317,30 @@ def check(bundle, scratch):
                                        "net.received", "net.send_some", "net.unwatch", "net.close"]
                 health = {
                     "fixtures": ["health", "health-reopen"], "call_limit": 8192,
-                    "clock_limit": 128, "local_limit": 288 if revision == 11 else 256, "clients": 1,
+                    "clock_limit": 128, "local_limit": 288 if revision >= 11 else 256, "clients": 1,
                     "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
                     "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
                     "response": {"status": 200, "max_bytes": 1024},
                 }
                 require(json.dumps(policy["health"], sort_keys=True) == json.dumps(health, sort_keys=True),
                         "wrong health policy")
+            if revision >= 12:
+                repeat = dict(health, fixtures=["repeat", "repeat-reopen"], clients=2,
+                              step_limit=327680, call_limit=10240, clock_limit=192,
+                              wait={"timeout_ms": 100, "count": 4, "ready": 1})
+                require(json.dumps(policy["repeat"], sort_keys=True) == json.dumps(repeat, sort_keys=True),
+                        "wrong repeat policy")
+            if revision >= 13:
+                expected["server"].append("file.read_rooted_snapshot")
+                index = dict(health, fixtures=["index", "index-reopen"], step_limit=327680, cell_limit=10240,
+                             call_limit=10240, clock_limit=192,
+                             request={"method": "GET", "path": "/", "max_bytes": 128},
+                             setup={"path": "/state/setup.json", "function": "antimatter__setup__default_setup"},
+                             snapshot={"path": "/renderer/index.html", "max_bytes": 2048,
+                                       "read_limit": 2097152, "modified_ms": 1700000000000},
+                             response={"status": 200, "max_bytes": 2816})
+                require(json.dumps(policy["index"], sort_keys=True) == json.dumps(index, sort_keys=True),
+                        "wrong renderer index policy")
         require(policy["operations"] == expected, "unexpected probe authority")
         for role, operations in expected.items():
             inventory = metadata["report"]["roles"][role]["interop_targets"]
@@ -264,6 +398,26 @@ def check(bundle, scratch):
     for source, dest in ((image, extracted), (renamed, second)):
         require(json.loads(invoke(cli, "unpack", source, dest)) == receipt, "unpack receipt differs")
     first = check_resources(extracted)
+    if policy and revision >= 13:
+        require(0 < (extracted / "share/antimatter/renderer/index.html").stat().st_size <= 2048,
+                "renderer index outside signed probe limit")
+    if policy and revision >= 14:
+        check_assets(extracted / "share/antimatter/renderer", policy["asset"], index)
+        member = policy["asset"]["members"][0]
+        for args in (("server", "asset"), ("desktop", "asset", member),
+                     ("server", "asset-reopen", "index.html"), ("server", "index", member),
+                     ("server", "asset", member, member)):
+            invoke(cli, "probe", renamed, *args, reject=True)
+    if policy and revision >= 15:
+        check_session(extracted / "share/antimatter/renderer", policy["session"], policy["asset"])
+        for scenario in ("session", "session-reopen"):
+            invoke(cli, "probe", renamed, "desktop", scenario, reject=True)
+            invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
+    if policy and revision >= 16:
+        check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"],
+                   first_run_profile=revision >= 17, lambda_desktop=revision == 18)
+        invoke(cli, "probe", renamed, "server", "live", reject=True)
+        invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -324,6 +478,14 @@ def check(bundle, scratch):
     require(events == ["reliquary.admitted", "nil.executed"] * 2, "wrong direct admission order")
     trace.unlink()
 
+    if policy and revision >= 17:
+        require(receipt["grants"] == ["edition_read"], "profile requires the ordinary edition-only grant")
+        profile = json.loads(invoke(probe, "call", renamed, "server", policy["live"]["profile_function"]))
+        check_profile(profile, receipt)
+        events = [json.loads(line)["event"] for line in trace.read_bytes().splitlines()]
+        require(events == ["reliquary.admitted", "nil.executed"], "wrong profile admission order")
+        trace.unlink()
+
     if policy is not None:
         for name in sorted(f for f in support_files if f.endswith(".py")):
             shutil.copy2(public.parent / name, support / name)
@@ -349,6 +511,7 @@ def check(bundle, scratch):
         trace.unlink()
         require(not reached.exists() and not any(temporary.iterdir()), "probe leaked a launch or projection")
 
+    member = policy["asset"]["members"][0] if policy and revision >= 14 else "assets/main-abcdefgh.js"
     candidate = scratch / "candidate.re"
     destination = scratch / "must not be published"
 
@@ -366,7 +529,12 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "engine"), ("probe", candidate, "server", "engine-reopen"),
                      ("probe", candidate, "server", "movie"), ("probe", candidate, "server", "movie-reopen"),
                      ("probe", candidate, "server", "health"), ("probe", candidate, "server", "health-reopen"),
-                     ("probe", candidate, "desktop", "paired")):
+                     ("probe", candidate, "server", "repeat"), ("probe", candidate, "server", "repeat-reopen"),
+                     ("probe", candidate, "server", "index"), ("probe", candidate, "server", "index-reopen"),
+                     ("probe", candidate, "server", "asset", member),
+                     ("probe", candidate, "server", "asset-reopen", member),
+                     ("probe", candidate, "server", "session"), ("probe", candidate, "server", "session-reopen"),
+                     ("probe", candidate, "desktop", "paired"), ("probe", candidate, "desktop", "live")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")
         print(f"Rejected {case} before publication, trace or launch")

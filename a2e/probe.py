@@ -19,11 +19,11 @@ import tempfile
 import time
 
 if __package__:
-    from .probe_listener import HealthListener, Listener
+    from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
     from .probe_state import StateGrant
 else:
-    from probe_listener import HealthListener, Listener
+    from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
     from probe_state import StateGrant
 
@@ -36,6 +36,15 @@ WIRE = struct.Struct("<IIIqq")  # sequence, operation, length, first, second
 WRITE, REGULAR, READ, HELD = SETTINGS_ONLY = ("file.write_bytes_durable", "file.is_private_regular_file",
                                              "file.read_regular_bytes", "file.file_lock_is_held")
 SEARCH = "regex.search"
+INDEX_READ = "file.read_rooted_snapshot"
+# This region holds the clock extension only after the guest exits.
+BULK = 1208
+ASSET_OFFSET = 4096
+ASSET_LIMIT = 2 << 20
+ASSET_CHANNEL = ASSET_OFFSET + ASSET_LIMIT + 4096
+SESSION_NAME_BYTES = 69
+SESSION_CLIENTS = 20
+LIVE_SLOT = 2600
 HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                "net.received", "net.send_some", "net.unwatch", "net.close")
 OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
@@ -48,7 +57,7 @@ OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_priva
               "file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory",
               "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
               "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex", *SETTINGS_ONLY, SEARCH,
-              "net.wait", "net.next_ready", *HEALTH_ONLY)
+              "net.wait", "net.next_ready", *HEALTH_ONLY, INDEX_READ)
 CATALOG = ("file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory")
 STARTUP_ONLY = ("random.hex", "file.is_executable", "file.inspect_rooted_directory", *CATALOG)
 LIST, INSPECT, SNAPSHOT = ("file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
@@ -86,11 +95,11 @@ def private_loopback():
 
 
 @contextmanager
-def memory_file(name, data=None):
+def memory_file(name, data=None, *, asset=False):
     fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         if data is None:
-            os.ftruncate(fd, 4096)
+            os.ftruncate(fd, ASSET_CHANNEL if asset else 4096)
         else:
             require(os.write(fd, data) == len(data), "short provider copy")
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS | (fcntl.F_SEAL_WRITE if data is not None else 0))
@@ -307,20 +316,44 @@ def pattern_search(fd, raw, split, start, full):
 def serve(channel, controller, allowed, events, reservation=None, listener=None, pattern_fd=None):
     number, code, size, first, second = WIRE.unpack_from(channel, 4)
     limit = 256 if "TIME_SLEEP" in allowed or "random.hex" in allowed else 32 if "webview.v1.poll" in allowed else 16
-    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS)
-            and size <= 1024, "bad probe request or sequence")
+    session = isinstance(listener, HealthListener) and listener.session
+    if session:
+        limit = 1024
+    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS),
+            "bad probe request or sequence")
     op = OPERATIONS[code]
     require(op in allowed, "probe operation denied")
-    raw = bytes(channel[32:32+size])
+    index = isinstance(listener, HealthListener) and listener.index is not None and INDEX_READ in allowed
+    asset = listener.asset if index else None
+    bulk_start = ASSET_OFFSET if asset or session else BULK
+    if asset or session:
+        require(len(channel) == ASSET_CHANNEL, "invalid asset channel size")
+    bulk = index and op == "net.send_some"
+    maximum = ASSET_LIMIT + 1024 if asset else 2816
+    require(size <= (maximum if bulk else 1024), "bad probe request or sequence")
+    offset = bulk_start if bulk else 32
+    raw = bytes(channel[offset:offset+size])
     text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some") else raw.decode()
     third, = struct.unpack_from("<q", channel, 1192)
     if isinstance(controller, StateGrant):
         require((not third or op in (LIST, SNAPSHOT, SEARCH)) and
-                (op.startswith("net.") or op in ("random.hex", SEARCH) or op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
-                (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
+                (op.startswith("net.") or op in ("random.hex", SEARCH, INDEX_READ) or
+                 op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
+                 (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
         if isinstance(listener, HealthListener) and listener.watching and op.startswith("net."):
             controller.movie_event(op)
             value, error = listener.exchange(op, first, second, raw)
+            if listener.live and op == "net.received":
+                if listener.bridge_call:
+                    controller.surface_request(listener.bridge_call)
+                channel[LIVE_SLOT] = listener.slot
+        elif op == INDEX_READ:
+            require(index and listener.watching and not (listener.live and listener.bridge_call)
+                    and not second and text == (asset or "index.html"),
+                    "no admitted renderer index or asset")
+            controller.index_snapshot(text, first)
+            digest = sha256(listener.index).hexdigest()
+            value, error = 1700000000000, ""
         elif op in HEALTH_ONLY:
             raise ValueError("health operation requires a watched test listener")
         elif op == "net.listen":
@@ -441,7 +474,10 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     if op in ("file.inspect_rooted_directory", "file.create_verified_rooted_private_directory", INSPECT) and not error:
         path = text.encode()
         reply, data = len(path), path + data
-    require(len(data) <= 1024, "excessive service reply")
+    if op == INDEX_READ:
+        data = listener.index + digest.encode("ascii")
+    require(len(data) <= ((ASSET_LIMIT if asset else 2048) + 64 if op == INDEX_READ else 1024),
+            "excessive service reply")
     row = {"operation": op, "value": value, "error": error}
     if op == SEARCH:
         row = {"operation": op, "pattern_bytes": first, "input_bytes": size - first,
@@ -458,6 +494,9 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row = {"operation": op, "path": text, "limit": first, "error": error}
         if not error:
             row.update(bytes=len(data), sha256=sha256(data).hexdigest())
+    elif op == INDEX_READ:
+        row = dict(operation=op, path="/renderer/" + text, limit=first,
+                   modified_ms=value, bytes=len(listener.index), sha256=digest, error="")
     elif op == "net.wait":
         row["timeout_ms"] = first
     elif op == "net.send_some":
@@ -486,18 +525,23 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row["field"] = text
     events.append(row)
     WIRE.pack_into(channel, 4, number, code, len(data), reply, 0)
-    channel[32:32+len(data)] = data
+    offset = bulk_start if op == INDEX_READ else 32
+    channel[offset:offset+len(data)] = data
     channel[0] = 3 if error else 2
 
 
-def guest_setup(command, report, root, env):
+def guest_setup(command, report, root, env, *, index=False, profile=False):
     # Use the untouched server edition's own fresh-state default. This function
     # has neither a service channel nor a clock grant. Bind it to the same image.
-    function = report["linux_probe"]["smoke"]["setup_function"]
+    policy = report["linux_probe"]
+    if profile:
+        function = policy["live"]["profile_function"]
+    else:
+        function = policy["index"]["setup"]["function"] if index else policy["smoke"]["setup_function"]
     data = command[3].parent
     result = subprocess.run([*command[:2], "server", data / "server.nil.lz4", data / "server.anpg", function],
                             cwd=root, env=env, capture_output=True, timeout=15)
-    require(result.returncode == 0 and not result.stderr, "guest setup failed")
+    require(result.returncode == 0 and not result.stderr, f"guest default failed for {function}")
     reply = json.loads(result.stdout)
     require(reply["execution"] == "anpg-native-nil" and reply["role"] == "server"
             and reply["function"] == function and reply["sha256"] == report["roles"]["server"]["sha256"]
@@ -524,18 +568,21 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
     return second
 
 
-REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 12)}
+REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
+          "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 19)}
 
 
 def _check_fixture(policy, family, scenario):
-    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10}[family]
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12,
+               "index": 13, "asset": 14, "session": 15, "live": 16}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
 
 
-def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, state=None):
+def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, state=None,
+            *, live_listener=None):
     policy = report["linux_probe"]
     allowed = policy["operations"][role]
     require(allowed, "no Linux probe authorized for this role")
@@ -545,7 +592,53 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "execution": "anpg-native-nil", "reliquary_sha256": receipt["sha256"],
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
-    health = role == "server" and scenario in ("health", "health-reopen")
+    repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
+    live = scenario == "live"
+    live_server = live_listener is not None
+    fresh_profile = live and version >= 17
+    lambda_desktop = live and version == 18
+    require((not live and not live_server) or (live and role == ("server" if live_server else "desktop")),
+            "live renderer must start from the desktop")
+    session = live_server or (role == "server" and scenario in ("session", "session-reopen"))
+    if session or live:
+        family = "live" if live else "session"
+        _check_fixture(policy, family, scenario)
+        limits = policy[family]
+        members = limits.get("members")
+        session_members(members, live=live)
+        if live:
+            guest_bridge = {
+                "channels": ["surface:get", "surface:open-layout"], "method": "POST",
+                "path": "/api/bridge", "max_bytes": 256, "response_limit": 1024,
+                "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+            } if lambda_desktop else None
+            require(limits.get("guest_bridge") == guest_bridge, "invalid live guest bridge")
+            bridge = ["setup:get", "user:get"] if fresh_profile else ["setup:get"]
+            profile_function = "antimatter__preferences__default_profile" if fresh_profile else None
+            require(limits.get("order") == "index-then-browser" and limits.get("bridge") == bridge
+                    and limits.get("profile_function") == profile_function and limits.get("ready") == "ready",
+                    "invalid live renderer contract")
+        require([name for name in members if not name.endswith(".ttf")] == policy.get("asset", {}).get("members")
+                and files and
+                set(files) == {"index.html", *members} and 0 < len(files["index.html"]) <= 2048 and
+                all(0 < len(files[name]) <= ASSET_LIMIT for name in members) and
+                sum(map(len, files.values())) <= 4 << 20, "invalid renderer session projection")
+        require(limits.get("total_bytes") == 4 << 20 and limits.get("service_limit") == 1024,
+                "wrong session size or service limit")
+        if session:
+            output.update(members=members, service_limit=limits["service_limit"])
+    asset = None
+    if role == "server" and scenario in ("asset", "asset-reopen"):
+        _check_fixture(policy, "asset", scenario)
+        require(files and len(files) == 1, "expected one renderer asset")
+        asset = next(iter(files))
+        require(asset in policy["asset"]["members"] and 0 < len(files[asset]) <= ASSET_LIMIT,
+                "missing signed renderer asset")
+        output["asset"] = asset
+    index = session or asset is not None or (role == "server" and scenario in ("index", "index-reopen"))
+    if not index:
+        allowed = [op for op in allowed if op != INDEX_READ]
+    health = index or repeat or (role == "server" and scenario in ("health", "health-reopen"))
     movie = health or (role == "server" and scenario in ("movie", "movie-reopen"))
     engine = movie or (role == "server" and scenario in ("engine", "engine-reopen"))
     relay = engine or (role == "server" and scenario in ("relay", "relay-reopen"))
@@ -560,7 +653,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     catalog = settings or (role == "server" and scenario in ("catalog", "catalog-seeded"))
     startup = catalog or (role == "server" and scenario == "startup")
     paired = role == "desktop" and scenario == "paired"
-    loopback = startup or paired or (role, scenario) in (("server", "listener"), ("desktop", "smoke"))
+    loopback = startup or paired or live or (role, scenario) in (("server", "listener"), ("desktop", "smoke"))
     if startup or paired:
         require(version >= 4 and
                 ("startup" if startup else "paired_server") in policy, "no signed startup or paired scenario")
@@ -573,8 +666,29 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             require("net.wait" in allowed and "net.next_ready" in allowed, "missing signed wait operations")
             if health:
                 require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
-            limits = policy["health" if health else "movie"]
-            require(limits["local_limit"] == (288 if version == 11 else 256), "unexpected local limit")
+            limits = policy[scenario.removesuffix("-reopen")]
+            require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
+            if index:
+                require(INDEX_READ in allowed and limits.get("cell_limit") == (32768 if session else 10240),
+                        "missing signed renderer index policy")
+                if session:
+                    output["cell_limit"] = limits["cell_limit"]
+                if session or asset is not None:
+                    require(limits.get("text_limit") == (9 << 20 if session else 6 << 20), "wrong asset text limit")
+                    output["text_limit"] = limits["text_limit"]
+                else:
+                    require(files and set(files) == {"index.html"} and 0 < len(files["index.html"]) <= 2048,
+                            "missing signed renderer index")
+            if repeat or index:
+                clients = 1 + len(members) if session else 2 if repeat else 1
+                if lambda_desktop:
+                    clients += 2
+                budgets = (3276800, 51200, 1920) if session else (327680, 10240, 192)
+                actual = tuple(limits.get(k) for k in ("step_limit", "call_limit", "clock_limit"))
+                require(limits.get("clients") == clients and
+                        limits.get("wait") == {"timeout_ms": 100, "count": 2 * clients, "ready": 1}
+                        and actual == budgets, f"unexpected {scenario} limits")
+                output["step_limit"] = limits["step_limit"]
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
@@ -591,7 +705,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     if loopback:
         require(version >= 3,
                 "no signed loopback scenario")
-        if not reopen:
+        if not reopen and not live_server:
             private_loopback()
         output["network"] = "private-loopback"
     with ExitStack() as resources:
@@ -602,20 +716,37 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "pattern adapter identity mismatch")
             pattern_fd = resources.enter_context(memory_file("a2e-pattern", helper))
         if role == "server":
-            if scenario == "occupied" or loopback:
+            if live_server:
+                require("net.listen" in allowed and live_listener.live, "missing live listener")
+                listener = live_listener
+                env["ANTIMATTER_PORT"] = str(listener.port)
+            elif scenario == "occupied" or loopback:
                 require("net.listen" in allowed, "no signed occupied port scenario")
                 reservation = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
                 reservation.bind(("127.0.0.1", 0))
                 if health:
-                    listener = HealthListener(reservation)
+                    listener = HealthListener(reservation, clients=2 if repeat else 1,
+                                              index=bytes(files[asset or "index.html"]) if index else None,
+                                              asset=asset, session={name: bytes(files[name]) for name in members}
+                                              if session else None)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
                 env["ANTIMATTER_PORT"] = str(reservation.getsockname()[1])
             controller = resources.enter_context(state or StateGrant(root, "fresh" if scenario == "occupied" else scenario))
+            if index:
+                default = guest_setup(command, report, root, env, index=True)
+                setup = (default["value"] + "\n").encode()
+                if fresh_profile:
+                    controller.prepare_index(setup, session=members, fresh_profile=True, lambda_desktop=lambda_desktop)
+                elif session:
+                    controller.prepare_index(setup, session=members)
+                else:
+                    controller.prepare_index(setup, asset=asset)
+                output["setup"] = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
             env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
         else:
-            require(scenario in ("window", "smoke", "paired"), "expected desktop window, smoke or paired probe")
+            require(scenario in ("window", "smoke", "paired", "live"), "unexpected desktop probe")
             if loopback:
                 require(files and policy.get("smoke"), "no signed renderer smoke test")
                 if paired:
@@ -626,17 +757,54 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     renderer = resources.enter_context(HostedServer(bundle, root, report, files, snapshot))
                 else:
                     output["setup"] = guest_setup(command, report, root, env)
-                    renderer = resources.enter_context(Renderer(files, json.loads(output["setup"]["value"])))
+                    setup = json.loads(output["setup"]["value"])
+                    if live:
+                        if __package__:
+                            from .probe_live import LiveRenderer
+                        else:
+                            from probe_live import LiveRenderer
+                        server_root = root / "live-server"
+                        server_root.mkdir(mode=0o700)
+                        data = command[3].parent
+                        server_command = [*command[:2], "server", data / "server.nil.lz4",
+                                          data / "server-listener.anpg", "main"]
+
+                        def launch(listener):
+                            return _launch(bundle, server_root, receipt, report, "server", scenario,
+                                           server_command, snapshot, files, live_listener=listener)
+
+                        profile = None
+                        if fresh_profile:
+                            output["profile"] = guest_setup(command, report, root, env, profile=True)
+                            profile = output["profile"]["value"]
+                        renderer = resources.enter_context(
+                            LiveRenderer(files, setup, members, launch, profile=profile, lambda_desktop=lambda_desktop))
+                    else:
+                        renderer = resources.enter_context(Renderer(files, setup))
                 allowed = [*allowed, "TIME_SLEEP"]
             process = resources.enter_context(webview(bundle, report, root, snapshot))
             controller = Desktop(process, renderer.address, policy["smoke"]) if renderer else Desktop(process)
             command.extend([PROVIDER, renderer.address if renderer else ADDRESS, "--smoke"])
-        fd = resources.enter_context(memory_file("a2e-probe"))
-        channel = resources.enter_context(mmap.mmap(fd, 4096))
+        transfer = session or asset is not None
+        fd = resources.enter_context(memory_file("a2e-probe", asset=transfer))
+        channel = resources.enter_context(mmap.mmap(fd, ASSET_CHANNEL if transfer else 4096))
+        if session:
+            for i, name in enumerate(("index.html", *members)):
+                start = BULK + i * SESSION_NAME_BYTES
+                channel[start:start+len(name)] = name.encode("ascii")
+            channel[BULK + SESSION_CLIENTS * SESSION_NAME_BYTES] = 1 + len(members)
+        elif asset:
+            channel[BULK:BULK+len(asset)] = asset.encode("ascii")
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if movie:
-            width = "wide-" if version == 11 else ""
+        if session:
+            switch = "--lambda-probe-fd" if lambda_desktop else "--live-probe-fd" if live_server else "--session-probe-fd"
+        elif index:
+            switch = "--asset-probe-fd" if asset else "--index-probe-fd"
+        elif repeat:
+            switch = "--repeat-probe-fd"
+        elif movie:
+            width = "wide-" if version >= 11 else ""
             family = "health" if health else "movie"
             switch = f"--{width}{family}-probe-fd"
         elif engine:
@@ -671,11 +839,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if timed:
             count, reserved = struct.unpack_from("<II", channel, 1056)
             clock = role == "desktop" or loopback
-            limit = 128 if health else 96 if movie else 16
+            limit = 1920 if session else 192 if repeat or index else 128 if health else 96 if movie else 16
             require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
             samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
             if count > 16:
-                samples.extend(struct.unpack_from(f"<{count-16}q", channel, 1208))
+                samples.extend(struct.unpack_from(f"<{count-16}q", channel, ASSET_OFFSET if session else BULK))
             require(all(t >= 0 for t in samples) and samples == sorted(samples), "bad monotonic time")
             output["anpg"] = {"grants": ["edition_read"] + (["clock_read"] if clock else []),
                               "monotonic_ms": samples}
@@ -697,9 +865,25 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         # event loop for its completion witness.
         if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
             output["settings"] = controller.settings_evidence()
+            if fresh_profile:
+                # settings_evidence rechecks absence under the state lock.
+                output["user_json_absent"] = True
+                if lambda_desktop:
+                    output["surface_files_absent"] = guest_bridge["missing"]
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
-                    "incomplete health exchange or unexpected stop")
+                    "incomplete HTTP exchange or unexpected stop")
+        if repeat or index:
+            require(0 < output["steps"] <= output["step_limit"] and 0 < output["calls"] <= output["call_limit"],
+                    "HTTP probe exceeded execution limits")
+        if session:
+            cells, used = struct.unpack_from("<II", channel, 2592)
+            require(0 < cells <= output["cell_limit"] and 0 < used <= output["text_limit"],
+                    "invalid session memory accounting")
+            output.update(cells_used=cells, text_bytes=used)
+        if repeat:
+            replies = [event for event in events if event["operation"] == "net.send_some"]
+            require(len(replies) == 2 and replies[0] == replies[1], "missing or differing health responses")
     if paired:
         output["paired_server"] = renderer.receipt()
         if output.get("value") == 0:
@@ -709,6 +893,15 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "missing paired desktop completion")
     elif renderer:
         output["renderer"] = renderer.receipt()
+        if live:
+            output["live_server"] = renderer.server
+            default = (output["setup"]["value"] + "\n").encode()
+            require(renderer.server["setup"] == dict(bytes=len(default), sha256=sha256(default).hexdigest()),
+                    "live server and setup bridge disagree")
+            require(output.get("value") == 0 and controller.window is None and controller.phase == "retry"
+                    and json.loads(controller.fields["payload_json"]) == policy["live"]["ready"]
+                    and events[-1]["operation"] == "webview.v1.close" and not events[-1]["error"],
+                    "missing live desktop completion")
         if output.get("value") == 0:
             require(output["renderer"]["setup_requests"] and "index.html" in output["renderer"]["files"]
                     and any(row["operation"] == "webview.v1.evaluate_function" for row in events),

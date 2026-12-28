@@ -35,7 +35,8 @@ experimental ANPG loader and the exact boundary of hosted execution.
 `antimatter-next.re` and its separate A2E verifier. The direct
 [upstream client check](docs/native-program.md) compares Linux execution with
 the booted kernel's program gate receipts. The packaging and loader are in
-this repository. Djinn and the end-to-end comparison live with the app.
+this repository. The app drives the end-to-end comparison with Djinn.
+The [standalone source package](docs/djinn.md) uses a pinned external kit.
 
 [ADR 0004](docs/adr/0004-native-nil-calls.md) covers direct calls in the
 guest interpreter. The desktop address decision is enforced on hosted
@@ -76,10 +77,37 @@ the signed v10 `health` and `health-reopen` probes. Each answers one
 fixed HTTP request and stops at the third wait.
 [ADR 0017](docs/adr/0017-particle-server-locals.md) covers the v11
 local-variable budget needed to finish the same probes with Particle.
-The next step is to
-compare repeated requests and the renderer's actual startup traffic
-before connecting the guest desktop to the guest server. Keep the
-standalone smoke test, mixed run and fully hosted workflow separate.
+[ADR 0019](docs/adr/0019-repeat-health.md) covers the opt-in v12
+`repeat` and `repeat-reopen` probes. One guest listener accepts two
+successive clients across four waits. On first launch and restart,
+the complete HTTP responses matched the paired Linux interpreter.
+[ADR 0020](docs/adr/0020-signed-renderer-index.md) covers the v13
+`index` and `index-reopen` probes. With a private setup file seeded by
+the signed server, the complete response to `GET /` matched Linux on
+both launches. [ADR 0022](docs/adr/0022-signed-renderer-assets.md) adds
+the v14 `asset` and `asset-reopen` probes. Each direct script and
+stylesheet gets its own comparison with Linux.
+[ADR 0023](docs/adr/0023-renderer-session.md) covers the v15
+`session` and `session-reopen` probes. One guest listener serves the
+index and all its direct dependencies with one setup decision per
+launch. The desktop also reaches ready when the setup controller replays
+those captured bodies.
+[ADR 0024](docs/adr/0024-live-renderer.md) covers v16 `desktop live`.
+The WebView requests all 19 signed static files, including the CSS font,
+from one running guest server. Both roles run without the Linux NIL
+interpreter. All complete HTTP responses matched the Linux reference.
+The v16 setup-only controller still refuses `user:get`.
+[ADR 0025](docs/adr/0025-first-run-profile.md) adds the v17 opt-in for
+a server edition with a callable empty profile. Both first-run reads
+matched fresh Linux, and the About you form loaded. The surrounding
+desktop still takes its fallback path in v17.
+[ADR 0026](docs/adr/0026-lambda-desktop.md) adds the v18 Lambda desktop.
+The running guest handles both surface reads. All 21 complete HTTP
+responses matched a fresh Linux server. The automatic layout save still
+produces a refusal. Compare the first `surface:commit-layout` and the
+result of reopening that layout next. Keep setup creation, event streaming
+and existing-profile access separate. Retain the smoke test, mixed run
+and hosted workflow.
 
 ## What remains
 

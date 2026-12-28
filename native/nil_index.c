@@ -197,7 +197,7 @@ static int instruction(Span *s, Instruction *ins) {
 }
 
 int nil_decode(Function fn, Instruction *out, uint32_t capacity) {
-    if (!fn.code.p || !out || fn.count > capacity || fn.count > NIL_MAX_FRAME_OPS) return 0;
+    if (!fn.code.p || !out || fn.count > capacity || fn.count > NIL_LAMBDA_FRAME_OPS) return 0;
     for (uint32_t i = 0; i < fn.count; ++i) {
         if (!instruction(&fn.code, &out[i])) return 0;
         for (uint32_t j = out[i].argc; j < 5; ++j) out[i].args[j] = (Span){0};

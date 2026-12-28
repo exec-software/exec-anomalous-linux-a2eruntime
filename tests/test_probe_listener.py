@@ -1,6 +1,6 @@
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Test idle listeners and the separate single-request health exchange."""
+"""Test idle listeners and the bounded health and renderer exchanges."""
 
 import os
 from hashlib import sha256
@@ -126,18 +126,18 @@ class ListenerTests(unittest.TestCase):
 class HealthListenerTests(unittest.TestCase):
     RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nantimatter-next"
 
-    def new_listener(self):
+    def new_listener(self, clients=1, **options):
         sock = self.enterContext(socket.socket())
         sock.bind((HOST, 0))
-        listener = HealthListener(sock)
+        listener = HealthListener(sock, clients=clients, **options)
         self.addCleanup(listener.close)
         handle, _ = listener.listen(*sock.getsockname(), 512)
         listener.set_blocking(handle, False)
         listener.watch(handle, 1)
         return sock, listener, handle
 
-    def receive(self):
-        sock, listener, handle = self.new_listener()
+    def receive(self, reservation=None, *, path="/healthz"):
+        sock, listener, handle = reservation or self.new_listener()
         def call(name, first=0, second=0):
             value, error = listener.exchange("net." + name, first, second, b"")
             self.assertEqual(error, "")
@@ -156,14 +156,185 @@ class HealthListenerTests(unittest.TestCase):
         self.assertEqual(call("next_ready"), 0)
         self.assertEqual(call("wait", 100), 1)
         self.assertEqual(call("next_ready"), peer * 8 + 1)
-        expected = ("GET /healthz HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n"
-                    % sock.getsockname())
+        host, port = sock.getsockname()
+        expected = f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
         with self.assertRaises(ValueError):
             call("receive", peer, 128)
         self.assertEqual(call("receive", peer, 65536), len(expected))
         self.assertEqual(call("received"), expected)
         self.assertEqual(call("next_ready"), 0)
         return sock, listener, peer
+
+    def test_repeat_uses_fresh_peers_on_one_listener_and_stops_after_two(self):
+        reservation = self.new_listener(2)
+        old_peer = None
+        for exchange in (1, 2):
+            sock, listener, peer = self.receive(reservation)
+            self.assertIsNone(listener.response)
+            self.assertFalse(listener.complete)
+            if old_peer is not None:
+                self.assertNotEqual(peer, old_peer)
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.send_some", old_peer, 0, self.RESPONSE)
+            self.assertEqual(listener.exchange("net.send_some", peer, 0, self.RESPONSE),
+                             (len(self.RESPONSE), ""))
+            self.assertEqual(listener.response["sha256"], sha256(self.RESPONSE).hexdigest())
+            self.assertEqual(listener.exchange("net.unwatch", peer, 0, b""), (1, ""))
+            with self.assertRaises(ValueError):
+                listener.exchange("net.wait", 100, 0, b"")
+            self.assertEqual(listener.exchange("net.close", peer, 0, b""), (1, ""))
+            self.assertEqual((listener._peer.fileno(), listener._client.fileno()), (-1, -1))
+            self.assertTrue(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertEqual(listener.complete, exchange == 2)
+            with self.assertRaises(ValueError):
+                listener.exchange("net.close", peer, 0, b"")
+            old_peer = peer
+        for op, first, payload in (("net.wait", 100, b""), ("net.accept", listener.handle, b""),
+                                   ("net.send_some", peer, self.RESPONSE)):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                listener.exchange(op, first, 0, payload)
+
+    def test_repeat_cannot_rearm_after_failed_first_eof(self):
+        _, listener, peer = self.receive(self.new_listener(2))
+        listener.exchange("net.send_some", peer, 0, self.RESPONSE)
+        listener._peer.sendall(b"x")
+        listener.exchange("net.unwatch", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+        self.assertFalse(listener.complete)
+
+    def test_client_count_is_bounded(self):
+        for clients in (0, 3, True, 2.0):
+            with self.subTest(clients=clients), self.assertRaises(ValueError):
+                self.new_listener(clients)
+
+    def test_index_requires_one_client_and_bounded_immutable_bytes(self):
+        for clients, index in ((2, b"x"), (1, b""), (1, b"x" * 2049), (1, "x"), (1, bytearray(b"x"))):
+            with self.subTest(clients=clients, kind=type(index), size=len(index)), self.assertRaises(ValueError):
+                self.new_listener(clients, index=index)
+
+    @staticmethod
+    def padded_reply(body, size):
+        header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nX-Pad: ".encode()
+        return header.ljust(size - len(body) - 4, b"x") + b"\r\n\r\n" + body
+
+    def test_asset_response_crosses_socket_buffers_and_closes_at_eof(self):
+        name = "assets/main-A3b57_1Z.js"
+        body = bytes(range(256)) * 8192
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n"
+                b"Content-Length: 2097152\r\nX-Pad: ")
+        reply = head.ljust(1020, b"x") + b"\r\n\r\n" + body
+        _, listener, peer = self.receive(self.new_listener(index=body, asset=name), path="/" + name)
+        listener._peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (len(reply), ""))
+        self.assertEqual(listener.response["sha256"], sha256(reply).hexdigest())
+        self.assertEqual(listener.response["body_sha256"], sha256(body).hexdigest())
+        listener.exchange("net.unwatch", peer, 0, b"")
+        listener.exchange("net.close", peer, 0, b"")
+        self.assertTrue(listener.complete)
+
+    def test_asset_selection_and_mime_are_exact(self):
+        name = "assets/main-A3b57_1Z.css"
+        for target in ("../" + name, "/" + name, name + "?v=2", "assets/x.js", "assets/" + "x" * 50 + name[7:]):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.new_listener(index=b"x", asset=target)
+        for body in (None, b"", b"x" * (2097152 + 1)):
+            with self.assertRaises(ValueError):
+                self.new_listener(index=body, asset=name)
+        _, listener, peer = self.receive(self.new_listener(index=b"x", asset=name), path="/" + name)
+        bad = (b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n"
+               b"Content-Length: 1\r\n\r\nx")
+        with self.assertRaisesRegex(ValueError, "content type"):
+            listener.exchange("net.send_some", peer, 0, bad)
+        with self.assertRaises(ValueError):
+            listener.exchange("net.send_some", peer, 0, bad.replace(b"javascript", b"css"))
+
+    def test_session_serves_frozen_index_and_assets_on_distinct_peers(self):
+        files = {"assets/a-AbCd_123.js": b"script", "assets/b-DefGh_12.css": b"style"}
+        targets = [(None, b"index"), *files.items()]
+        reservation = self.new_listener(index=b"index", session=files)
+        files.clear()
+        peers = set()
+        for position, (asset, body) in enumerate(targets):
+            sock, listener, peer = self.receive(reservation, path="/" + (asset or ""))
+            self.assertNotIn(peer, peers)
+            self.assertTrue(listener.session)
+            self.assertIsNone(listener.response)
+            self.assertEqual((listener.asset, listener.index), (asset, body))
+            mime = "html" if not asset else "javascript" if asset.endswith(".js") else "css"
+            reply = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                     f"Content-Type: text/{mime}; charset=utf-8\r\n\r\n").encode() + body
+            for previous in peers:
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.send_some", previous, 0, reply)
+            peers.add(peer)
+            self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (len(reply), ""))
+            self.assertEqual(listener.response["sha256"], sha256(reply).hexdigest())
+            listener.exchange("net.unwatch", peer, 0, b"")
+            self.assertEqual((listener.asset, listener.index), (asset, body))
+            listener.exchange("net.close", peer, 0, b"")
+            self.assertTrue(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertEqual(listener.complete, position + 1 == len(targets))
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+
+    def test_session_only_advances_after_verified_eof(self):
+        files = {"assets/a-AbCd_123.js": b"script"}
+        _, listener, peer = self.receive(self.new_listener(index=b"index", session=files), path="/")
+        listener.exchange("net.send_some", peer, 0, self.padded_reply(b"index", 128))
+        listener._peer.sendall(b"x")
+        listener.exchange("net.unwatch", peer, 0, b"")
+        with self.assertRaises(ValueError):
+            listener.exchange("net.close", peer, 0, b"")
+        self.assertEqual((listener.asset, listener.index), (None, b"index"))
+        with self.assertRaises(ValueError):
+            listener.exchange("net.wait", 100, 0, b"")
+
+    def test_session_checks_count_order_and_aggregate_before_listen(self):
+        a, b = "assets/a-AbCd_123.js", "assets/b-AbCd_123.js"
+        full = b"x" * (2 << 20)
+        largest = {f"assets/a{i:02d}-AbCd_123.js": b"x" for i in range(19)}
+        self.new_listener(index=b"x", session=largest)
+        self.new_listener(index=b"x", session={a: full, b: full[:-1]})
+        bad = ({}, {a: b""}, {a: bytearray(b"x")}, {a: full + b"x"}, {a: full, b: full},
+               {b: b"x", a: b"x"}, {"index.html": b"x"}, {"../" + a: b"x"}, {**largest, b: b"x"})
+        for i, session in enumerate(bad):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.new_listener(index=b"x", session=session)
+        for options in ({}, {"index": b"x", "asset": a}, {"index": b"x", "clients": 2}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.new_listener(session={a: b"x"}, **options)
+
+    def test_index_inclusive_limits_and_close_after_one_client(self):
+        for index, size in ((b"x", 128), (b"y" * 2048, 2816)):
+            with self.subTest(size=size):
+                _, listener, peer = self.receive(self.new_listener(index=index), path="/")
+                reply = self.padded_reply(index, size)
+                self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (size, ""))
+                self.assertEqual(listener.response, dict(status=200, sha256=sha256(reply).hexdigest(),
+                                                         body_sha256=sha256(index).hexdigest(), body_bytes=len(index)))
+                self.assertFalse(listener.complete)
+                self.assertEqual(listener.exchange("net.unwatch", peer, 0, b""), (1, ""))
+                self.assertEqual(listener.exchange("net.close", peer, 0, b""), (1, ""))
+                self.assertTrue(listener.complete)
+                with self.assertRaises(ValueError):
+                    listener.exchange("net.wait", 100, 0, b"")
+
+    def test_index_refuses_wrong_body_framing_and_oversize_without_retry(self):
+        index = b"x" * 1577
+        reply = self.padded_reply(index, 2035)
+        for bad in (self.RESPONSE, reply[:-1] + b"y", reply.replace(b"200", b"404"),
+                    reply.replace(b"1577", b"1576"), reply.replace(b"X-Pad: ", b"Transfer-Encoding: "),
+                    reply.replace(b"X-Pad:", b"Content-Length: 1577\r\nX-Pad:"), self.padded_reply(index, 2817)):
+            with self.subTest(size=len(bad), header=bad[:60]):
+                _, listener, peer = self.receive(self.new_listener(index=index), path="/")
+                for attempt in (bad, reply):
+                    with self.assertRaises(ValueError):
+                        listener.exchange("net.send_some", peer, 0, attempt)
+                self.assertIsNone(listener.response)
+                self.assertFalse(listener.complete)
 
     def test_health_reads_real_response_and_requires_eof(self):
         sock, listener, peer = self.receive()
@@ -183,7 +354,8 @@ class HealthListenerTests(unittest.TestCase):
         self.assertNotEqual(sock.fileno(), -1)
 
     def test_bad_responses_are_terminal(self):
-        for body in (b"", b"x" * 1025, self.RESPONSE[:-1], self.RESPONSE.replace(b"200", b"500"),
+        for body in (b"", b"x" * 1025, self.padded_reply(b"antimatter-next", 1025),
+                     self.RESPONSE[:-1], self.RESPONSE.replace(b"200", b"500"),
                      self.RESPONSE.replace(b"15", b"14"),
                      self.RESPONSE.replace(b"15", b"15\r\nContent-Length: 15"),
                      self.RESPONSE.replace(b"15", b"15\r\nTransfer-Encoding: chunked")):

@@ -16,6 +16,7 @@ trap 'exit 1' HUP INT TERM
 cd "$tmp"
 "$runtime/a2e" unpack "$runtime/antimatter-next.re" verified >/dev/null
 python3 - "$runtime" <<'PY'
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -30,41 +31,70 @@ env = {"PATH": os.environ["PATH"], "HOME": str(Path.cwd()), "ANTIMATTER_INSTANCE
        "ANTIMATTER_STATE_DIR": "/test/state"}
 
 
-def capture(role, descriptor, fd=None, mode=""):
+def capture(role, descriptor, fd=None, mode="", *, default=None):
     label = f"{mode}-{role}" if mode else role
+    function = "main"
+    if default:
+        label = f"{default}-{role}"
+        function = policy["live"]["profile_function"] if default == "profile" else policy["smoke"]["setup_function"]
     command = [runtime / "bin/a2e-nil"]
     if fd is not None:
         command.extend([f"--{mode}-probe-fd", str(fd)])
-    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, "main"])
+    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, function])
     if role == "desktop":
         command.extend(["/test/provider", "http://127.0.0.1:47156/", "--smoke"])
     subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
-                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a8",
+                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000ac",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
-             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11}
-    expected = modes[mode.removeprefix("wide-")] | (int(mode.startswith("wide-")) << 32)
+             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
+             "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15}
+    wide = mode.startswith("wide-") or mode in ("repeat", "index", "asset", "session", "live", "lambda")
+    live = {"live": 1, "lambda": 2}.get(mode, 0)
+    expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
 
+@contextmanager
+def channel(asset=None, *, session=None):
+    fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    try:
+        os.ftruncate(fd, 4096 + (2097152 + 4096 if asset or session else 0))
+        if session:
+            table = b"".join(name.encode("ascii").ljust(69, b"\0") for name in ("index.html", *session))
+            table = table.ljust(20 * 69, b"\0") + bytes([1 + len(session)])
+            if os.pwrite(fd, table, 1208) != len(table):
+                raise ValueError("incomplete renderer session names")
+        elif asset:
+            name = asset.encode("ascii") + b"\0"
+            if os.pwrite(fd, name, 1208) != len(name):
+                raise ValueError("incomplete renderer asset name")
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 12)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 19)}.get(policy.get("schema"), 0)
+if policy and not revision:
+    raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
-    if not revision or not policy["operations"][role]:
+    if revision >= 17 and role == "server":
+        for default in ("setup", "profile"):
+            capture(role, base, default=default)
+    if revision < 2 or not policy["operations"][role]:
         continue
     if role == "desktop":
         base = Path("timed-desktop.anpg")
         base.write_bytes(bytes.fromhex(policy["desktop_anpg"]))
-    fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
-    try:
-        os.ftruncate(fd, 4096)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+    with channel() as fd:
         capture(role, base, fd, "timed")
         if revision >= 3:
             if role == "server":
@@ -92,6 +122,8 @@ for role in ("server", "desktop"):
                     if revision >= 10:
                         suffix += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"]
+                    if revision >= 13:
+                        suffix.append("file.read_rooted_snapshot")
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
                     capture(role, base, fd, "movie")
@@ -99,11 +131,41 @@ for role in ("server", "desktop"):
                         if "health" not in policy:
                             raise ValueError("missing health policy")
                         capture(role, base, fd, "health")
-                    if revision == 11:
+                    if revision >= 11:
                         capture(role, base, fd, "wide-movie")
                         capture(role, base, fd, "wide-health")
-    finally:
-        os.close(fd)
+                    if revision >= 12:
+                        if "repeat" not in policy:
+                            raise ValueError("missing repeat policy")
+                        capture(role, base, fd, "repeat")
+                    if revision >= 13:
+                        if "index" not in policy:
+                            raise ValueError("missing renderer index policy")
+                        capture(role, base, fd, "index")
+                    if revision >= 14:
+                        members = policy.get("asset", {}).get("members")
+                        if not members:
+                            raise ValueError("missing renderer asset policy")
+                        with channel(members[0]) as asset_fd:
+                            capture(role, base, asset_fd, "asset")
+                    if revision >= 15:
+                        if policy.get("session", {}).get("members") != members:
+                            raise ValueError("wrong renderer session members")
+                        with channel(session=members) as session_fd:
+                            capture(role, base, session_fd, "session")
+                    if revision >= 16:
+                        live = policy.get("live", {}).get("members")
+                        posts = policy["live"].get("guest_bridge", {}).get("channels", [])
+                        if posts != (["surface:get", "surface:open-layout"] if revision >= 18 else []):
+                            raise ValueError("wrong live guest bridge operations")
+                        if (not live or live != sorted(set(live)) or not set(members).issubset(live)
+                                or policy["live"].get("clients") != len(live) + 1 + len(posts)):
+                            raise ValueError("wrong live renderer members")
+                        with channel(session=live) as live_fd:
+                            capture(role, base, live_fd, "live")
+                        if posts:
+                            with channel(session=live) as lambda_fd:
+                                capture(role, base, lambda_fd, "lambda")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -113,21 +175,28 @@ use anomalous_native_runtime::{program_descriptor, service};
 fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
-                  "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server"] {
+                  "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
+                  "repeat-server", "index-server", "asset-server", "session-server", "live-server",
+                  "setup-server", "profile-server", "lambda-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
         let bytes = std::fs::read(&path).unwrap();
         let desc = program_descriptor::decode(&bytes).unwrap();
         let packed = std::fs::metadata(format!("verified/share/antimatter/{role}.nil.lz4")).unwrap().len();
-        let mut args = format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes();
+        let mut args = match label {
+            "setup-server" => b"server\0trace\0antimatter__setup__default_setup\0".to_vec(),
+            "profile-server" => b"server\0trace\0antimatter__preferences__default_profile\0".to_vec(),
+            _ => format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes(),
+        };
         if role == "desktop" {
             args.extend_from_slice(b"/test/provider\0http://127.0.0.1:47156/\0--smoke\0");
         }
         let grants = if matches!(label, "timed-desktop" | "loopback-desktop" | "loopback-server" |
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
-                                  "wide-movie-server" | "wide-health-server") {
+                                  "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
+                                  "asset-server" | "session-server" | "live-server" | "lambda-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

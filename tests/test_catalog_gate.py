@@ -34,6 +34,14 @@ MANIFEST = b"/state/vendor/beholdd/manifest.json"
 BINARY = b"ADKS1\0\xff/\x80\x00"
 BOOL_RESULT = "nil::std::core::Result<bool,text>"
 BYTES_RESULT = "nil::std::core::Result<array<u8>,text>"
+SNAPSHOT = "nil::std::io::FileSnapshot"
+SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
+INDEX = bytes(range(256)) * 8
+HEADER = b"h" * 768
+ASSET_NAME = b"assets/main-AbCd_123.js"
+FONT_NAME = b"assets/z-12345678.ttf"
+MAX_ASSETS = {f"name{i}": f"assets/file-{i:08d}.js".encode() for i in range(19)}
+ASSET = bytes(range(256)) * 8192
 
 
 @dataclass(frozen=True)
@@ -69,7 +77,7 @@ def net_call(target, *args, result=INT_RESULT):
     return [*body, service("net." + target, len(args), result)]
 
 
-def health_turn():
+def health_turn(peer=PEER):
     """A complete socket transcript, at the request and response byte limits."""
     return [
         (net_call("listen", "host", 34567, 512), Exchange("net.listen", b"127.0.0.1", 34567, 512, value=LISTENER)),
@@ -77,23 +85,41 @@ def health_turn():
         (net_call("watch", LISTENER, 1), Exchange("net.watch", first=LISTENER, second=1, value=1)),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
         (net_call("next_ready"), Exchange("net.next_ready", value=LISTENER * 8 + 1)),
-        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=PEER)),
-        (net_call("set_blocking", PEER, False), Exchange("net.set_blocking", first=PEER)),
-        (net_call("set_no_delay", PEER, True), Exchange("net.set_no_delay", first=PEER, second=1, value=1)),
-        (net_call("peer_address", PEER, result=TEXT_RESULT),
-         Exchange("net.peer_address", first=PEER, data=b"127.0.0.1:65535")),
-        (net_call("watch", PEER, 1), Exchange("net.watch", first=PEER, second=1, value=2)),
+        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=peer)),
+        (net_call("set_blocking", peer, False), Exchange("net.set_blocking", first=peer)),
+        (net_call("set_no_delay", peer, True), Exchange("net.set_no_delay", first=peer, second=1, value=1)),
+        (net_call("peer_address", peer, result=TEXT_RESULT),
+         Exchange("net.peer_address", first=peer, data=b"127.0.0.1:65535")),
+        (net_call("watch", peer, 1), Exchange("net.watch", first=peer, second=1, value=2)),
         (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER)),
         (net_call("next_ready"), Exchange("net.next_ready")),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
-        (net_call("next_ready"), Exchange("net.next_ready", value=PEER * 8 + 1)),
-        (net_call("receive", PEER, 65536), Exchange("net.receive", first=PEER, second=65536, value=128)),
+        (net_call("next_ready"), Exchange("net.next_ready", value=peer * 8 + 1)),
+        (net_call("receive", peer, 65536), Exchange("net.receive", first=peer, second=65536, value=128)),
         (net_call("received", result=TEXT_RESULT), Exchange("net.received", data=b"r" * 128)),
         (net_call("next_ready"), Exchange("net.next_ready")),
-        (net_call("send_some", PEER, "large", 0), Exchange("net.send_some", b"x" * 1024, first=PEER, value=1024)),
-        (net_call("unwatch", PEER), Exchange("net.unwatch", first=PEER, value=1)),
-        (net_call("close", PEER), Exchange("net.close", first=PEER, value=1)),
+        (net_call("send_some", peer, "large", 0), Exchange("net.send_some", b"x" * 1024, first=peer, value=1024)),
+        (net_call("unwatch", peer), Exchange("net.unwatch", first=peer, value=1)),
+        (net_call("close", peer), Exchange("net.close", first=peer, value=1)),
     ]
+
+
+def browser_turn(turn, request, snapshot=None):
+    """One guest peer, optionally reading a single signed static file."""
+    events = health_turn(PEER - turn)
+    events[14] = events[14][0], replace(events[14][1], value=len(request))
+    events[15] = events[15][0], replace(events[15][1], data=request)
+    if snapshot:
+        key, name = snapshot
+        events.insert(17, (index_read(name=key), replace(index_reply(), payload=name)))
+    return events[3:] if turn else events
+
+
+def bridge_post(name="surface:get", size=256):
+    body = json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+    header = b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nX-Test: "
+    tail = f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    return header.ljust(size-len(tail), b"x") + tail
 
 
 def health_program(turn):
@@ -106,6 +132,32 @@ def health_program(turn):
             body.append(op("POP"))
         replies.append(exchange)
     return body, replies
+
+
+def index_read(root="renderer", name="index", limit=2097152, result=SNAPSHOT_RESULT):
+    return [op("PUSH_CONST_STR", root), op("PUSH_CONST_STR", name), op("PUSH_CONST", str(limit)),
+            service(probe.INDEX_READ, 3, result)]
+
+
+def index_reply():
+    return Exchange(probe.INDEX_READ, b"index.html", first=2097152, value=1700000000000,
+                    data=INDEX + sha256(INDEX).hexdigest().encode())
+
+
+def asset_reply():
+    return Exchange(probe.INDEX_READ, ASSET_NAME, first=2097152, value=1700000000000,
+                    data=ASSET + sha256(ASSET).hexdigest().encode())
+
+
+def choose_slots(*slots):
+    """Only the selector accompanying net.received may affect this turn."""
+    choices = iter(slots)
+
+    def select(page):
+        code = probe.WIRE.unpack_from(page, 4)[1]
+        page[2600] = next(choices) if probe.OPERATIONS[code] == "net.received" else 255
+
+    return select
 
 
 def entropy(size):
@@ -142,7 +194,8 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
-              "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+              "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
+              **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
     if types is not None:
@@ -165,7 +218,8 @@ class CatalogGateTests(unittest.TestCase):
         build_loader(root, root, bytes(160), vm=True)
 
     def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
-               denied=None, corrupt=None, types=None, helpers=()):
+               denied=None, corrupt=None, types=None, helpers=(), clocks=None, asset_name=ASSET_NAME,
+               session_names=(b"index.html", ASSET_NAME)):
         root = self.root
         raw = edition(body, kind, types=types, helpers=helpers)
         packed = compress(raw)
@@ -176,14 +230,25 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        with probe.memory_file("catalog-test") as fd, mmap.mmap(fd, 4096) as page:
+        session = mode in ("session", "live", "lambda")
+        asset = (mode == "asset" or session) and asset_name is not None
+        length = probe.ASSET_CHANNEL if asset else 4096
+        bulk = probe.ASSET_OFFSET if asset else probe.BULK
+        with probe.memory_file("catalog-test", asset=asset) as fd, mmap.mmap(fd, length) as page:
+            if asset and session:
+                for i, name in enumerate(session_names[:20]):
+                    start = 1208 + i * 69
+                    page[start:start+len(name)] = name
+                page[2588] = len(session_names)
+            elif asset:
+                page[probe.BULK:probe.BULK + len(asset_name) + 1] = asset_name + b"\0"
             cmd = [root / "bin/a2e-nil"]
             if mode:
                 cmd.extend(("--probe-fd" if mode == "basic" else f"--{mode}-probe-fd", str(fd)))
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health"):
+            if session or mode in ("health", "wide-health", "repeat", "index", "asset"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -202,12 +267,14 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        self.assertEqual(page[32:32+size], exchange.payload)
+                        start = bulk if (asset or mode == "index") and exchange.target == "net.send_some" else 32
+                        self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
-                        self.assertLessEqual(len(data), 1024)
+                        start = bulk if exchange.target == probe.INDEX_READ else 32
+                        self.assertLessEqual(len(data), length - bulk if start == bulk else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
-                        page[32:32+len(data)] = data
+                        page[start:start+len(data)] = data
                         if corrupt:
                             corrupt(page)
                         page[0] = exchange.status
@@ -216,6 +283,12 @@ class CatalogGateTests(unittest.TestCase):
                     if task.poll() is None:
                         task.kill()
                 self.assertEqual(seen, len(replies), stderr)
+                if clocks is not None:
+                    self.assertEqual(struct.unpack_from("<II", page, 1056), (clocks, 0))
+                    samples = struct.unpack_from("<16q", page, 1064)
+                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 4096 if session else 1208)
+                    self.assertGreater(samples[0], 0)
+                    self.assertEqual(samples, tuple(sorted(samples)))
                 if denied:
                     self.assertEqual((task.returncode, stdout, page[0]), (1, "", 0), stderr)
                     self.assertIn(denied, stderr)
@@ -265,6 +338,309 @@ class CatalogGateTests(unittest.TestCase):
             if response.target in ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"):
                 self.invoke(call, mode="movie", failure=15)
+
+    def test_repeat_serves_two_distinct_peers_without_rebinding(self):
+        first = health_turn()
+        second = health_turn(PEER - 1)[3:]  # Same listener, new connected socket.
+        body, replies = health_program(first + second)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *replies,
+                                     mode="repeat", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="repeat", failure=15)
+        self.invoke(body, mode="repeat", role="desktop", denied="startup requires server role")
+        before, replies = health_program(first)
+        for mode in ("health", "wide-health"):
+            self.invoke([*before, *second[0][0]], *replies, mode=mode, failure=15)
+        for wrong in (first[0][0], net_call("accept", LISTENER), net_call("close", PEER)):
+            self.invoke([*before, *wrong], *replies, mode="repeat", failure=15)
+
+    def test_repeat_rejects_closed_peer_token_and_stale_readiness(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        # A completed close cannot authorize the old handle again, whether
+        # it comes from the controller at accept or from the guest later.
+        body, replies = health_program(first + second[3:6])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("set_blocking", PEER, False)], *replies, mode="repeat", failure=15)
+        body, replies = health_program(first + second[3:14])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER * 8 + 1), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("receive", PEER, 65536)], *replies, mode="repeat", failure=15)
+
+    def test_index_copies_snapshot_before_reusing_bulk_storage_for_send_and_clocks(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # The outgoing message consumes all 2816 bytes, overwriting the original
+        # snapshot and digest. Clock samples are published here only on exit.
+        body = [clock, op("POP")] * 192 + [
+            *before, *index_read(), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+            op("STORE_LOCAL", "snapshot"), op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+            op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64"),
+            op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT), op("POP"), *after]
+        sent = Exchange("net.send_some", HEADER + INDEX, first=PEER, value=2816)
+        transcript = [*replies, index_reply(), sent, *closed]
+        for field, extra, expected in (("sha256", [], sha256(INDEX).hexdigest()),
+                                       ("modified_ms", [], 1700000000000),
+                                       ("content", [op("PUSH_CONST", "1"), op("GET_INDEX")], 1)):
+            with self.subTest(field=field):
+                check = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", field), *extra]
+                self.assertEqual(self.invoke([*body, *check], *transcript, mode="index", clocks=192,
+                                             kind="text" if field == "sha256" else "i64"), expected)
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="index", failure=15)
+        self.invoke(body, *replies, index_reply(), replace(sent, value=2815), mode="index", failure=15)
+
+    def test_asset_copies_full_snapshot_before_reusing_transfer_area_for_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # A full 2 MiB snapshot includes all byte values. The outgoing header
+        # overwrites its first 1024 bytes, and body bytes overwrite the digest.
+        read = [*before, *index_read(name="asset"), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+                op("STORE_LOCAL", "snapshot")]
+        content = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64")]
+        send = [*content, op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        body = [clock, op("POP")] * 192 + [
+            *read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "large"), *send, op("POP"), *after]
+        sent = Exchange("net.send_some", b"x" * 1024 + ASSET, first=PEER, value=2098176)
+        transcript = [*replies, asset_reply(), sent, *closed]
+        self.assertEqual(self.invoke([*body, *content, op("PUSH_CONST", "255"), service("text.byte_at", 2, "i64")],
+                                     *transcript, mode="asset", clocks=192), 255)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "sha256")],
+                                     *transcript, mode="asset", kind="text"), sha256(ASSET).hexdigest())
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="asset", failure=15)
+        self.invoke(body, *replies, asset_reply(), replace(sent, value=sent.value - 1), mode="asset", failure=15)
+        self.invoke([*read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "oversize"), *send],
+                    *replies, asset_reply(), mode="asset", failure=15)
+
+    def test_session_each_turn_requires_its_bound_snapshot_and_another_peer(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        before, replies = health_program(first[:17])
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="session", failure=15)
+        self.invoke([*before, *index_read()], *replies, replace(index_reply(), data=b"x" + index_reply().data),
+                    mode="session", failure=15)
+        turn = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, responses = health_program(turn)
+        for wrong in (index_read(), second[17][0], net_call("close", PEER)):
+            self.invoke([*body, *wrong], *responses, mode="session", failure=15)
+        turn += [(index_read(name="asset"), asset_reply())] + second[17:]
+        body, responses = health_program(turn)
+        # The VM refuses the first wait after the signed client count.
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *responses,
+                                     mode="session", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *responses, mode="session", failure=15)
+
+    def test_session_rejects_a_peer_from_two_turns_ago(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, b"assets/z-12345678.js")
+        turns = (first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17] +
+                 [(index_read(name="asset"), asset_reply())] + second[17:] + third[3:6])
+        body, replies = health_program(turns)
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="session",
+                    session_names=names, failure=15)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="session",
+                                     session_names=names), 1)
+
+    def test_live_pins_one_slot_per_request_in_browser_order(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, replies = health_program(turns)
+        # The selected font is required even if the request for the first
+        # asset would have succeeded in the ordered session.
+        for wrong in (index_read(), index_read(name="asset"), second[17][0]):
+            self.invoke([*body, *wrong], *replies, mode="live", session_names=names,
+                        corrupt=choose_slots(0, 2), failure=15)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="session", session_names=names,
+                    corrupt=choose_slots(0, 2), failure=15)
+        font = (index_read(name="font"), replace(index_reply(), payload=FONT_NAME))
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        turns += [font] + second[17:] + third[3:17] + [asset] + third[17:]
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 2, 1)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="live", session_names=names,
+                    corrupt=choose_slots(0, 2, 1), failure=15)
+        names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(18)), FONT_NAME)
+        body, replies = health_program(first[:17] + [(index_read(), index_reply())] + first[17:] +
+                                       second[3:17] + [font] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 19)), 1)
+
+    def test_live_cannot_retarget_a_bound_name_through_the_shared_page(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+
+        def retarget():
+            select = choose_slots(0, 1)
+
+            def change(page):
+                select(page)
+                page[1208 + 69:1208 + 138] = FONT_NAME.ljust(69, b"\0")
+
+            return change
+
+        body, replies = health_program(turns)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="live", corrupt=retarget(), failure=15)
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        body, replies = health_program(turns + [asset] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live", corrupt=retarget()), 1)
+
+    def test_live_rejects_out_of_order_index_reuse_and_invalid_slots_on_receipt(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        index = first[:17] + [(index_read(), index_reply())] + first[17:]
+        font = second[3:17] + [(index_read(name="font"), replace(index_reply(), payload=FONT_NAME))] + second[17:]
+        for events, slots in ((first[:16], (1,)), (index + second[3:16], (0, 0)),
+                              (index + second[3:16], (0, 3)), (index + second[3:16], (0, 255)),
+                              (index + font + third[3:16], (0, 2, 2))):
+            with self.subTest(slots=slots):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="live", session_names=names,
+                            corrupt=choose_slots(*slots), failure=15)
+
+    def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
+        padding = op("LABEL", "pad")
+        for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240)):
+            with self.subTest(mode=mode):
+                # The return instruction is appended by edition().
+                body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
+                self.assertEqual(self.invoke(body, mode=mode), 1)
+                self.invoke([padding, *body], mode=mode, failure=12)
+        main = [padding] * 10237 + [op("CALL", "helper", "0"), op("PUSH_CONST", "1")]
+        for total in (16384, 16385):
+            helper = function("helper", *([padding] * (total - 10240 - 1)), op("RET"))
+            with self.subTest(total=total):
+                if total == 16384:
+                    self.assertEqual(self.invoke(main, helpers=(helper,), mode="lambda"), 1)
+                else:
+                    self.invoke(main, helpers=(helper,), mode="lambda", failure=12)
+
+    def test_lambda_surface_reads_interleave_with_static_files_at_full_capacity(self):
+        # The table contains 20 static slots. The two POSTs have no filename
+        # and use the last two bits without weakening the live GET order.
+        names = (b"index.html", *MAX_ASSETS.values())
+        turns = browser_turn(0, b"GET /".ljust(128), ("index", names[0]))
+        turns += browser_turn(1, bridge_post())
+        slots = [0, 20]
+        for slot in range(19, 0, -1):
+            turns += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+            slots.append(slot)
+        turns += browser_turn(len(slots), bridge_post("surface:open-layout"))
+        slots.append(21)
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="lambda",
+                                     session_names=names, corrupt=choose_slots(*slots)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="lambda",
+                    session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_lambda_post_slots_are_ordered_one_use_and_method_bound(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        # End at the invalid net.received reply. Oversized POSTs must
+        # already have failed one step earlier at net.receive.
+        for events, slots in ((browser_turn(0, bridge_post())[:16], (2,)),
+                              (first + second[:13], (0, 3)),
+                              (first + second[:13], (0, 4)),
+                              (first + second + browser_turn(2, bridge_post())[:13], (0, 2, 2)),
+                              (first + browser_turn(1, bridge_post(size=257))[:12], (0,)),
+                              (first + browser_turn(1, b"GET /".ljust(129))[:13], (0, 1)),
+                              (first + browser_turn(1, b"POST /api/bridge HTTP/1.1")[:13], (0, 1)),
+                              (first + browser_turn(1, b"GET /")[:13], (0, 2)),
+                              (first + browser_turn(1, b"POST /wrong HTTP/1.1")[:13], (0, 2))):
+            with self.subTest(slots=slots, reply=events[-1][1].data[:24]):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="lambda", corrupt=choose_slots(*slots), failure=15)
+        for mode in ("live", "session"):
+            body, replies = health_program(first + second[:12])
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0), failure=15)
+
+    def test_lambda_only_a_post_can_send_without_reading_the_matching_snapshot(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        body, replies = health_program(first + second[:14])
+        for wrong in (index_read(), index_read(name="asset"), net_call("send_some", PEER - 1, "oversize", 0)):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2), failure=15)
+        third = browser_turn(2, b"GET /" + ASSET_NAME)
+        body, replies = health_program(first + second + third[:14])
+        for wrong in (index_read(), third[14][0]):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2, 1), failure=15)
+
+    def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
+        body = [op("PUSH_CONST", "1")]
+        for mode in ("session", "live", "lambda"):
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
+            for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
+                self.invoke(body, mode=mode, session_names=names, denied="bad renderer session")
+            for tail in ((ASSET_NAME, ASSET_NAME), (ASSET_NAME, b"assets/a-12345678.js"),
+                         (b"assets/../a.js",), (b"assets/" + b"x" * 62,), (b"index.html",)):
+                self.invoke(body, mode=mode, session_names=(b"index.html", *tail), denied="bad asset transfer")
+            names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(19)))
+            self.assertEqual(self.invoke(body, mode=mode, session_names=names), 1)
+
+    def test_session_service_count_includes_non_network_operations(self):
+        call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
+        replies = [Exchange("std_time.now", value=1)] * 1024
+        for mode in ("session", "live", "lambda"):
+            self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
+            self.invoke(call * 1025, *replies, mode=mode, failure=15)
+
+    def test_asset_requires_a_bound_name_and_an_exact_transfer_channel(self):
+        self.invoke(index_read(name="asset"), mode="asset", role="desktop", denied="startup requires server role")
+        self.invoke(index_read(name="asset"), mode="asset", asset_name=None, denied="bad Linux probe channel")
+        for name in (b"", b"assets/", b"index.html", b"assets/../x.js", b"assets/a/b.js",
+                     b"assets/a\\b.js", b"assets/" + b"x" * 62):
+            with self.subTest(name=name):
+                self.invoke(index_read(name="asset"), mode="asset", asset_name=name, denied="bad asset transfer")
+        before, replies = health_program(health_turn()[:17])
+        for name in (ASSET_NAME + b"x", ASSET_NAME[:-1], b"assets/main-XbCd_123.js"):
+            with self.subTest(name=name):
+                self.invoke([*before, *index_read(name="asset")], *replies, mode="asset", asset_name=name, failure=15)
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="index", failure=15)
+        self.invoke([*before, *index_read()], *replies, mode="asset", failure=15)
+
+    def test_asset_requires_one_bounded_snapshot_before_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        read = index_read(name="asset")
+        self.invoke(read, mode="asset", failure=15)
+        for call in (index_read(root="root", name="asset"), index_read(name="asset", limit=2048),
+                     index_read(name="asset", result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="asset", failure=15)
+        good = asset_reply()
+        self.invoke([*before, *read, op("POP"), *read], *replies, good, mode="asset", failure=15)
+        for bad in (replace(good, value=0), replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=ASSET + b"g" * 64)):
+            self.invoke([*before, *read], *replies, bad, mode="asset", failure=15)
+
+    def test_index_requires_one_exact_snapshot_between_ready_drain_and_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        self.invoke(index_read(), mode="index", role="desktop", denied="startup requires server role")
+        early, pending = health_program(turn[:16])
+        self.invoke([*early, *index_read()], *pending, mode="index", failure=15)
+        for mode in ("health", "wide-health", "repeat"):
+            with self.subTest(mode=mode):
+                self.invoke([*before, *index_read()], *replies, mode=mode, failure=15)
+                self.invoke([*before, *net_call("send_some", PEER, "oversize", 0)], *replies,
+                            mode=mode, failure=15)
+        for call in (index_read(root="root"), index_read(name="bare"), index_read(limit=2048),
+                     index_read(result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="index", failure=15)
+        read = [*before, *index_read(), op("POP")]
+        self.invoke([*read, *index_read()], *replies, index_reply(), mode="index", failure=15)
+        oversized = [op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+                     op("PUSH_CONST_STR", "large"), op("STR_CONCAT"), op("PUSH_CONST_STR", "oversize"),
+                     op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        self.invoke([*read, *oversized], *replies, index_reply(), mode="index", failure=15)
+
+    def test_index_refuses_invalid_snapshot_metadata_and_sizes(self):
+        before, replies = health_program(health_turn()[:17])
+        good = index_reply()
+        for bad in (replace(good, value=good.value + 1), replace(good, status=3, value=0),
+                    replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=INDEX + b"g" * 64)):
+            self.invoke([*before, *index_read()], *replies, bad, mode="index", failure=15)
 
     def test_health_rejects_skipped_or_repeated_socket_steps(self):
         turn = health_turn()
@@ -323,11 +699,15 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("wide-health", 128, 288), ("wide-movie", 96, 288),
+        for mode, count, limit in (("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
+                                   ("asset", 192, 288),
+                                   ("index", 192, 288), ("repeat", 192, 288),
+                                   ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
-                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock], mode=mode), 0)
-                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15)
+                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock],
+                                                    mode=mode, clocks=count), 0)
+                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15, clocks=count)
                 body = [ins for i in range(limit) for ins in (op("PUSH_CONST", str(i)), op("STORE_LOCAL", str(i)))]
                 self.assertEqual(self.invoke(body + [op("LOAD_LOCAL", str(limit - 1))], mode=mode), limit - 1)
                 self.invoke(body + [op("PUSH_CONST", "0"), op("STORE_LOCAL", "extra")], mode=mode, failure=13)
@@ -538,7 +918,7 @@ class CatalogGateTests(unittest.TestCase):
                 self.assertEqual(self.invoke(body, mode=mode, types=types), 30)
                 self.invoke(body, mode=mode, failure=15)  # No Result schema.
 
-    def test_movie_and_health_double_call_limit(self):
+    def test_server_call_limits(self):
         helper = function("helper", op("RET"))
 
         def calls(total):
@@ -549,10 +929,39 @@ class CatalogGateTests(unittest.TestCase):
                     op("PUSH_CONST", "1"), op("SUB", "i64"), op("STORE_LOCAL", "left"),
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192)):
+        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
+                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
+                            ("session", 51200), ("live", 51200), ("lambda", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
+
+    def test_extended_server_instruction_budgets(self):
+        def steps(total):
+            # Three setup instructions, six per iteration, then LOAD_LOCAL
+            # and the implicit RET. Jump targets skip the label itself.
+            turns, padding = divmod(total - 5, 6)
+            return [op("PUSH_CONST", str(turns)), op("STORE_LOCAL", "left"), op("LABEL", "loop"),
+                    op("LOAD_LOCAL", "left"), op("PUSH_CONST", "1"), op("SUB", "i64"),
+                    op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
+                    *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
+
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
+                            ("session", 3276800), ("live", 3276800), ("lambda", 3276800)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
+                self.invoke(steps(limit + 1), mode=mode, failure=17)
+
+    def test_only_renderer_probes_reserve_extra_cells(self):
+        def array(size):
+            return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
+                    op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
+                            ("session", 32768), ("live", 32768), ("lambda", 32768)):
+            with self.subTest(mode=mode):
+                # One aggregate header precedes the contiguous byte cells.
+                self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
+                self.invoke(array(cells), mode=mode, failure=15)
 
     def test_engine_paths_keep_literal_dots_and_empty_filenames(self):
         for key, parent, name in (

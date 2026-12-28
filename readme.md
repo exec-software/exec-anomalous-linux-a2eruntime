@@ -9,7 +9,9 @@ programs feed two launch paths.
 | Load server and desktop | Read the packaged NIL files | Run a freestanding x86-64 ELF using ANPG startup, edition reads and exit |
 | Prepare programs | Already uncompressed | Expand the LZ4 blocks in the guest arena, check the NIL directory and verify SHA-256 |
 | Check the desktop address | In the Linux application | Execute the signed desktop predicate in ANPG before hosted startup |
-| Run both main functions and display the UI | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
+| Load the renderer in the v16 test | Linux server provides the comparison responses | Both guest entry points run in A2E with a Linux WebView and a setup-only bridge |
+| Select Lambda in the v18 test | A fresh server handles both desktop reads | The guest server dispatches both POSTs and the controller provides setup and profile defaults |
+| Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
 the Linux NIL interpreter. The complete application still uses that interpreter
@@ -28,6 +30,18 @@ the event loop on a private Linux listener. They stop at the next wait.
 The v10 and v11 health probes exercise one readable connection on first launch
 and restart. The guest server parses `GET /healthz`, generates the full
 HTTP response and closes the client. It stops at its third wait.
+The opt-in v12 repeat probe also serves a second client on that same
+listener before stopping at the fifth wait. The opt-in v13 probe serves
+the signed renderer index on first launch and restart. The v14 probe
+checks individual JavaScript and CSS dependencies named by that page.
+The v15 session serves the page and those dependencies from a single
+guest server, then repeats the sequence after restart. The v16 live
+probe connects the guest desktop's WebView to the guest server. It
+includes CSS-linked TrueType fonts and uses the browser's request order.
+With a compatible application build, v17 also loads the first page of
+the setup wizard using the server edition's own empty profile.
+The v18 probe selects Lambda and opens its fresh layout through the
+running guest server. The first automatic layout save is refused.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -43,9 +57,16 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [settings migration and restart](docs/adr/0010-durable-settings.md),
 [relay startup and SDK pattern matching](docs/adr/0012-relay-startup.md),
 [engine discovery with the keyring disabled](docs/adr/0013-engine-startup.md),
-[the first idle wait](docs/adr/0014-movie-idle-turn.md)
-[the signed health exchange](docs/adr/0016-signed-health-exchange.md)
-and [the Particle server's local limit](docs/adr/0017-particle-server-locals.md).
+[the first idle wait](docs/adr/0014-movie-idle-turn.md),
+[the signed health exchange](docs/adr/0016-signed-health-exchange.md),
+[the Particle server's local limit](docs/adr/0017-particle-server-locals.md),
+[two sequential HTTP exchanges](docs/adr/0019-repeat-health.md),
+[the signed renderer index](docs/adr/0020-signed-renderer-index.md),
+[its direct dependencies](docs/adr/0022-signed-renderer-assets.md),
+[one persistent renderer session](docs/adr/0023-renderer-session.md),
+[live WebView requests](docs/adr/0024-live-renderer.md),
+[the first-run profile](docs/adr/0025-first-run-profile.md)
+and [the Lambda desktop](docs/adr/0026-lambda-desktop.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -62,6 +83,28 @@ the Linux calls behind the request and replay the same case on Anomalous
 to check the kernel's behavior and authorization decisions.
 
 ## Build and compare
+
+For the standalone A2E sources, follow the [Djinn package guide](docs/djinn.md).
+The offline suite runs without a NIL Framework checkout. The application
+comparison uses two SDK settings.
+
+* `DJINN_SDK` selects the build tool's SDK. For a new
+  [NIL Framework](https://github.com/exec-software/exec-nilf) source checkout,
+  use `git clone --recurse-submodules https://github.com/exec-software/exec-nilf.git`.
+  Build the compiler under `build/bin` and point `DJINN_SDK` at the checkout.
+* `NIL_SDK` selects the application's CMake build directory. Keep its matching
+  source tree available. A2E reads `CMAKE_HOME_DIRECTORY` from the build cache
+  and compiles the adapters from `nilcompiler/src`. The interpreter must match
+  the one in the Linux reference. For example, the framework at `7666887`
+  builds Djinn with qualified imports but lacks versioned file operations
+  and the WebView adapter's `Context::set_minimum_window_size`.
+
+To check a freshly built framework before building the application, run
+`python3 -B tests/check_nilf.py --sdk /path/to/exec-nilf/build` from this
+checkout. It compiles small Ny and Matrix programs and compares both
+binary editions with the SDK interpreter through the ANPG guest. This
+requires the compiler and interpreter, skips the standard library and
+uses temporary, unsigned fixtures. It does not qualify the desktop SDK.
 
 On x86-64 Linux put this checkout, `exec-anomalous` and
 [Antimatter Next](https://github.com/exec-software/exec-anomalous-reliquary-antimatter)
@@ -109,6 +152,202 @@ python3 tests/check_native.py "$A2E_BUNDLE"
 "$A2E_BUNDLE/a2e" inspect "$A2E_BUNDLE/antimatter-next.re"
 A2E_TRACE="$PWD/delivery.jsonl" "$A2E_BUNDLE/antimatter" --serve
 ```
+
+## Compare two requests per server launch
+
+Use a separate empty directory for `PAIR`. Set `NIL_SDK` to the CMake build
+that produced the Linux release. This optional v12 check uses the same
+compiled server edition as the Linux reference. The standard Djinn pair
+continues to use v11.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --repeat-health
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+The checker runs the guest and Linux interpreter in separate private
+network namespaces. Both receive two `GET /healthz` requests on distinct
+connections to the same port. The second request starts after the first
+client observes EOF. Both processes then restart with their respective
+settings stores. Look for `matches_linux` and four HTTP 200 responses.
+The checker verifies the request bytes, complete response digests, peer
+handles, close order and the saved settings across launches.
+
+To inspect the guest alone, use `./a2e probe antimatter-next.re server repeat`
+or `repeat-reopen` in the new bundle. Exit 1 with a complete receipt blocked
+at the fifth `net.wait` is expected. The comparison command above returns
+zero only after validating both launches. The test grants no additional
+ANPG services and accepts no outside clients.
+
+## Compare the renderer index
+
+Use a fresh pair and the SDK that built the Linux release. The v13
+checker exercises one `GET /` on each launch. It compares all response
+bytes through EOF, the signed HTML body, the rooted snapshot and the
+settings migration. Both sides use a disposable profile seeded with
+the signed server's default setup and a fixed index modification time.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-index
+python3 -B tests/check_repeat.py --renderer-index "$PAIR" > "$PAIR/index.json"
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+Look for `matches_linux` in both reports. In the bundle, the standalone
+`./a2e probe antimatter-next.re server index-reopen` returns 1 with a
+receipt blocked at the third `net.wait`. The checker requires that exact
+stop on each launch. Only the signed index is available to this read.
+A page over 2,048 bytes or a complete reply over 2,816 bytes fails the
+check. Use the following comparison to exercise direct dependencies.
+Both tests start with an existing setup file.
+
+## Compare renderer dependencies
+
+Use the SDK that built the reference ELF. The opt-in v14 package
+includes the v13 index and v12 health probes. It also binds an explicit
+list of the JavaScript modules and stylesheets named in the signed HTML.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-assets
+python3 -B tests/check_repeat.py --renderer-assets "$PAIR" > "$PAIR/assets.json"
+python3 -B tests/check_repeat.py --renderer-index "$PAIR" > "$PAIR/index.json"
+python3 -B tests/check_repeat.py "$PAIR" > "$PAIR/repeat.json"
+```
+
+Look for `matches_linux` in each report. The asset checker compares one
+complete response per file on first launch and again after restart. It
+uses up to four independent pairs at once. Check a single dependency
+with the relative name from the `assets` object in the report.
+
+```sh
+MEMBER=$(python3 -c 'import json,sys; print(next(iter(json.load(open(sys.argv[1]))["assets"])))' "$PAIR/assets.json")
+python3 -B tests/check_repeat.py --asset "$MEMBER" "$PAIR"
+```
+
+To inspect only the guest, run `./a2e probe antimatter-next.re server
+asset-reopen "$MEMBER"` from the bundle. A complete receipt stops at
+the third wait with exit 1. The comparison returns zero on success.
+Each process receives one fixed request, a private setup file and a
+single signed member. This test does not load a browser session or
+follow dependencies imported by a module.
+
+## Compare a renderer session
+
+With the SDK that built the Linux reference, opt in to v15 to exercise
+one server per launch. Each session serves the index followed by its
+directly linked modules and stylesheets in sorted order. Up to 19 assets
+and 4 MiB of total body content are allowed. The v14, index and health
+comparisons remain available on this image.
+
+```sh
+PAIR=$(mktemp -d)
+cp -a "$LINUX_BUNDLE" "$PAIR/linux"
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-session
+python3 -B tests/check_repeat.py --renderer-session "$PAIR" > "$PAIR/session.json"
+```
+
+A successful comparison exits zero with `matches_linux` set to true.
+Check the complete response digests, EOF, settings migration, clock
+samples, `cells_used` and `text_bytes` on both launches. The guest-only
+command `./a2e probe antimatter-next.re server session-reopen` exits 1
+at the first `net.wait` after the final close. The comparison requires
+this stop along with every expected exchange.
+
+To test page loading, replay the guest's response bodies in a new
+guest desktop on a private display. Run this from the runtime checkout.
+
+```sh
+env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a \
+  python3 -B tests/check_session_desktop.py "$PAIR/anomalous"
+```
+
+The WebView check requires every captured file, a successful setup read,
+page readiness and exit 0. It reports requested signed files outside the
+capture in `requested_uncaptured_members`. The server has already exited
+when the desktop starts. The setup-only controller supplies headers and
+the setup response. This test does not exercise live browser connections
+to the guest server or the full application bridge.
+
+## Compare a live guest desktop and server
+
+Use a fresh output directory and the application SDK that built the Linux
+reference. The v16 comparison needs Python 3.12+, user and network
+namespaces, the WebView provider's Linux dependencies, Xvfb, xauth and
+D-Bus. Set `X11_TEST_BIN` if the X11 tools are outside the system path.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --live-renderer
+python3 -B tests/check_live.py "$PAIR" > "$PAIR/live.json"
+```
+
+The checker stages the guest without the Linux NIL interpreter, hosted
+launcher or loose renderer files. It runs `./a2e probe antimatter-next.re
+desktop live` on a private display. WebView requests the page, scripts,
+styles and font from one guest server. The controller forwards a bounded
+GET per file and sends the guest's complete HTTP reply on the requesting
+socket. A separate Linux server then receives the same GETs in the observed
+order. The check compares all response bytes including headers, the setup
+decision and the migrated settings store. The guest server stops at the
+first wait after the final close.
+
+A successful comparison means the guest desktop observed `ready` and
+exited 0. In v16 the controller answers only `setup:get` with the guest's fresh
+default. The first-run wizard still shows a settings error because
+`user:get` is unavailable. Event streaming, other bridge calls and saving
+a workspace remain outside this probe. Use the hosted comparison for the
+complete application workflow.
+
+## Compare the first-run wizard
+
+Use a matching pair of editions whose server exposes the pure function
+`antimatter__preferences__default_profile`. Select a fresh output
+directory. These commands require the same SDK and test environment as
+the live comparison.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --first-run-profile
+python3 -B tests/check_live.py --first-run-profile "$PAIR" > "$PAIR/first-run.json"
+```
+
+Packaging checks the signed function before publishing the v17 bundle.
+With an earlier application, use `--live-renderer` for v16 instead.
+The v17 test requires WebView to read both `setup:get` and `user:get`.
+It compares the delivered JSON bytes with two real Linux bridge replies
+from an initially empty state directory. The A2E controller still seeds
+setup and answers these reads from the guest defaults. Both tests check
+that no user file appears. The first wizard page can now display the
+empty fields. Saving, existing profiles and the surrounding workspace
+are outside this check.
+
+## Compare the Lambda desktop
+
+Use the same compatible application as the first-run comparison and a
+fresh output directory. This opts into v18.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --lambda-desktop
+python3 -B tests/check_live.py --lambda-desktop "$PAIR" > "$PAIR/lambda.json"
+```
+
+The desktop and server both run in A2E without the Linux NIL interpreter.
+WebView asks the server for the signed static files, selects the desktop
+with `surface:get` and opens it with `surface:open-layout`.
+The two reads may interleave with the static files. The checker replays
+that order on a separate Linux server and compares the complete HTTP
+responses. It also checks the original lock and missing files, both
+first-run defaults and the settings store. On the reference build this
+covers 19 files and two JSON responses.
+
+The setup wizard now opens over Lambda. Expect a save notice when Lambda
+tries to persist its initial layout. The probe still refuses writes to
+the layout, event streams and other bridge channels. Use the separate
+hosted workflow to test saving and reopening a workspace.
 
 ## Execute a function without the Linux VM
 

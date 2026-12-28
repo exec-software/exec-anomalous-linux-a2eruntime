@@ -16,6 +16,11 @@ import os
 from pathlib import Path
 import stat
 
+if __package__:
+    from .probe_listener import session_members
+else:
+    from probe_listener import session_members
+
 
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _LOCK = ".server.lock"
@@ -31,7 +36,11 @@ _SETTINGS_LOCK = "settings.lock"
 _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
-_HEALTH_SCENARIOS = ("health", "health-reopen")
+_ASSET_SCENARIOS = ("asset", "asset-reopen")
+_SESSION_SCENARIOS = ("session", "session-reopen", "live")
+_INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS, *_SESSION_SCENARIOS)
+_REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
+_HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS, *_INDEX_SCENARIOS)
 _MOVIE_SCENARIOS = ("movie", "movie-reopen", *_HEALTH_SCENARIOS)
 _ENGINE_SCENARIOS = ("engine", "engine-reopen", *_MOVIE_SCENARIOS)
 _RELAY_SCENARIOS = ("relay", "relay-reopen", *_ENGINE_SCENARIOS)
@@ -83,14 +92,27 @@ _MOVIE_STEPS = _PROFILE_STEPS + (
     ("net.next_ready", ""),
     *(("std_time.now", ""),) * 6,
 )
-_HEALTH_STEPS = _PROFILE_STEPS + tuple((op, "") for op in (
+_HTTP_REQUEST = tuple((op, "") for op in (
     "net.wait", "net.next_ready", "net.accept", "net.set_blocking", "net.set_no_delay",
     "std_time.now", "net.peer_address", "net.watch", "net.accept", "net.next_ready",
     *(("std_time.now",) * 6),
     "net.wait", "net.next_ready", "net.receive", "net.received", "std_time.now",
-    "net.next_ready", "std_time.now", "std_time.now", "net.send_some", "std_time.now",
+    "net.next_ready", "std_time.now",
+))
+_HTTP_RESPONSE = tuple((op, "") for op in (
+    "std_time.now", "net.send_some", "std_time.now",
     "net.unwatch", "net.close", *(("std_time.now",) * 5),
 ))
+_SURFACE_FILES = {"surface:get": "desktop-surface.json", "surface:open-layout": "lambda-layout.json"}
+_HEALTH_EXCHANGE = _HTTP_REQUEST + _HTTP_RESPONSE
+_HEALTH_STEPS = _PROFILE_STEPS + _HEALTH_EXCHANGE
+_REPEAT_STEPS = _HEALTH_STEPS + _HEALTH_EXCHANGE
+# The first renderer request checks setup under the existing lock. Subsequent
+# requests on that server reuse the cached decision.
+_RENDERER_SETUP = (
+    ("file.inspect_rooted_directory", "/state"),
+    ("file.probe_verified_rooted_path", "/state/setup.json"),
+)
 _AFTER_SEARCH = len(_RELAY_STEPS) + 3
 _CATALOG_SCENARIOS = ("catalog", "catalog-seeded", *_SETTINGS_SCENARIOS)
 _STARTUP_SCENARIOS = ("startup", *_CATALOG_SCENARIOS)
@@ -262,6 +284,12 @@ class StateGrant:
         self._relay_dirs = {}
         self._relay_step = None
         self._final_queries = 0
+        self._setup = None
+        self._members = None
+        self._pending_reads = set()
+        self._fresh_profile = False
+        self._surface = None
+        self._renderer_steps = None
 
     @property
     def locked(self):
@@ -332,11 +360,89 @@ class StateGrant:
     def reopen(self):
         """Transfer only a completed migration witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
-                or self._scenario.endswith("-reopen")):
+                or self._scenario == "live" or self._scenario.endswith("-reopen")):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario + "-reopen")
         child._restart, self._handoff = self._handoff, None
+        child._setup = self._setup
+        child._members = self._members
         return child
+
+    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False, lambda_desktop=False):
+        """Seed the signed default once. The guest can only test its existence."""
+        if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
+                type(setup) is not bytes or not 0 < len(setup) <= 32768):
+            raise ValueError("unexpected index setup")
+        if fresh_profile and self._scenario != "live":
+            raise ValueError("fresh profile requires a live session")
+        if lambda_desktop and not fresh_profile:
+            raise ValueError("Lambda requires a fresh profile")
+        self._fresh_profile = fresh_profile
+        self._surface = list(_SURFACE_FILES) if lambda_desktop else None
+        if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
+            raise ValueError("unexpected renderer asset")
+        if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
+            raise ValueError("unexpected renderer session")
+        members = ("index.html",)
+        if asset is not None:
+            members = session_members([asset])
+        elif session is not None:
+            members += session_members(session, live=self._scenario == "live")
+        if self._restart is not None and self._members != members:
+            raise ValueError("changed renderer selection")
+        if self._restart is None:
+            self._mkdir(self._resources)
+            fd = os.open("setup.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                         0o600, dir_fd=self._state)
+            try:
+                if os.write(fd, setup) != len(setup):
+                    raise ValueError("incomplete index setup")
+                self._setup = _generation(os.fstat(fd)), setup
+            finally:
+                os.close(fd)
+        if self._setup is None or self._setup[1] != setup:
+            raise ValueError("wrong setup fixture")
+        self._verify_setup()
+        self._members = members
+        if self._scenario == "live":
+            self._pending_reads = set(members)
+        steps = list(_PROFILE_STEPS)
+        # The two POSTs can arrive between static files. Bind their
+        # settings reads to the actual turns at net.received.
+        for i, name in enumerate((*members, *(self._surface or ()))):
+            steps.extend(_HTTP_REQUEST)
+            if i == 0:
+                steps.extend(_RENDERER_SETUP)
+            # In live mode WebView chooses the order after the index. The
+            # grant still requires one unused signed member at each step.
+            target = "/renderer/" if i and self._scenario == "live" else "/renderer/" + name
+            steps.append(("file.read_rooted_snapshot", target))
+            steps.extend(_HTTP_RESPONSE)
+        self._renderer_steps = tuple(steps)
+
+    def _verify_setup(self):
+        if not self._setup:
+            raise ValueError("missing setup fixture")
+        if self._fresh_profile:
+            # A link, a directory or an inaccessible entry cannot stand in
+            # for the missing regular file required by the fresh fallback.
+            names = ("user.json",) if self._surface is None else ("user.json", *_SURFACE_FILES.values())
+            for name in names:
+                try:
+                    os.stat(name, dir_fd=self._state, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError(f"unexpected user profile in fresh state at {name}")
+        witness, expected = self._setup
+        fd = os.open("setup.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
+        try:
+            held = os.fstat(fd)
+            if (not _private_file(held) or _generation(held) != witness or
+                    os.read(fd, len(expected) + 1) != expected or
+                    _generation(os.stat("setup.json", dir_fd=self._state, follow_symlinks=False)) != witness):
+                raise ValueError("setup fixture changed")
+        finally:
+            os.close(fd)
 
     def _generations(self):
         return tuple(_generation(os.fstat(fd)) for fd in
@@ -418,6 +524,8 @@ class StateGrant:
         if root != "/state" or identity != self._startup_identity():
             raise ValueError("outside verified catalog grant")
         if self._relay_step is not None and self._scenario in _MOVIE_SCENARIOS:
+            if self._scenario in _INDEX_SCENARIOS and child == "setup.json" and op == "file.probe_verified_rooted_path":
+                return self._relay_request(op, "/state/setup.json")[0]
             if op != "file.probe_verified_rooted_path" or child not in ("universes", "node-agent"):
                 raise ValueError("unexpected movie rooted operation")
             return self._relay_request(op, root + "/" + child)[0]
@@ -636,6 +744,11 @@ class StateGrant:
             raise ValueError("outside locked settings grant")
 
     def settings_lock_held(self, token: int) -> tuple[int, str]:
+        if self._surface is not None and self.engine_active:
+            if type(token) is not int or token != self._settings_token:
+                raise ValueError("wrong surface settings lock")
+            self._relay_request("file.file_lock_is_held", "")
+            return 1, ""
         if (self._relay_step is not None or type(token) is not int or token != self._settings_token
                 or self._catalog_phase not in ("encode-migration", "migrated", "reopened")):
             raise ValueError("unexpected settings lock query")
@@ -666,6 +779,12 @@ class StateGrant:
         self._relay_step = 0
 
     def _engine_steps(self):
+        if self._scenario in _INDEX_SCENARIOS:
+            if self._renderer_steps is None:
+                raise ValueError("missing renderer setup")
+            return self._renderer_steps
+        if self._scenario in _REPEAT_SCENARIOS:
+            return _REPEAT_STEPS
         if self._scenario in _HEALTH_SCENARIOS:
             return _HEALTH_STEPS
         return _MOVIE_STEPS if self._scenario in _MOVIE_SCENARIOS else _ENGINE_STEPS
@@ -688,6 +807,10 @@ class StateGrant:
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
+        elif path == "/state/setup.json" or op == "file.read_rooted_snapshot":
+            self._startup_identity()
+            self._verify_setup()
+            value = 0
         elif path == "/runtime":
             fd, _ = self._relay_dirs["runtime"]
             value = 1 if op == "file.is_private_directory" else _identity(os.fstat(fd))
@@ -717,9 +840,38 @@ class StateGrant:
                 raise ValueError("unexpected relay fixture entry")
         if op == "file.probe_verified_rooted_path":
             self._startup_identity()
-            value = "missing"
+            value = "file" if path == "/state/setup.json" else "missing"
         self._relay_step += 1
         return value, ""
+
+    def surface_request(self, channel):
+        """Bind this turn to a single ordered guest read instead of a file snapshot."""
+        if (not self._surface or channel != self._surface[0] or not self.engine_active
+                or "index.html" in self._pending_reads):
+            raise ValueError("unexpected live surface request")
+        self._require_relay()
+        self._verify_setup()
+        steps = self._renderer_steps
+        cursor = self._relay_step - _AFTER_SEARCH
+        target = cursor + len(_HTTP_REQUEST) - _HTTP_REQUEST.index(("net.received", "")) - 1
+        if (steps[cursor - 1:cursor] != (("net.received", ""),)
+                or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
+            raise ValueError("surface read outside guest request")
+        reads = (("file.file_lock_is_held", ""), ("file.exists", "/state/" + _SURFACE_FILES[channel]))
+        self._renderer_steps = steps[:target] + reads + steps[target+1:]
+        self._surface.pop(0)
+
+    def index_snapshot(self, child, limit):
+        if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
+                type(limit) is not int or limit != 2097152):
+            raise ValueError("unexpected renderer snapshot")
+        if self._scenario == "live":
+            if child not in self._pending_reads or ("index.html" in self._pending_reads) != (child == "index.html"):
+                raise ValueError("unexpected live renderer snapshot")
+            self._relay_request("file.read_rooted_snapshot", "/renderer/" + (child if child == "index.html" else ""))
+            self._pending_reads.remove(child)
+        else:
+            self._relay_request("file.read_rooted_snapshot", "/renderer/" + child)
 
     def movie_event(self, op):
         if self._scenario not in _MOVIE_SCENARIOS or (op != "std_time.now" and not op.startswith("net.")):
@@ -805,6 +957,10 @@ class StateGrant:
         data = self._read_store()
         if data[-64:] != sha256(data[:-64]).hexdigest().encode():
             raise ValueError("settings checksum mismatch")
+        if self._scenario in _INDEX_SCENARIOS:
+            self._verify_setup()
+            if self._scenario == "live" and (self._pending_reads or self._surface):
+                raise ValueError("incomplete live renderer session")
         if self._scenario in _RELAY_SCENARIOS:
             self._require_relay()
             if self._scenario in _ENGINE_SCENARIOS:
@@ -894,7 +1050,8 @@ class StateGrant:
         if self._resources is None or type(create) is not bool or not _private_dir(os.fstat(self._root)):
             raise ValueError("inactive or invalid state grant")
         if self._relay_step is not None:
-            if create or not path or op in ("checksum.sha256_hex", "file.read_regular_bytes", "file.probe_verified_rooted_path"):
+            if create or not path or op in ("checksum.sha256_hex", "file.read_regular_bytes",
+                                           "file.probe_verified_rooted_path", "file.read_rooted_snapshot"):
                 raise ValueError("invalid relay file request")
             return self._relay_request(op, path)
         if self._restart is not None:

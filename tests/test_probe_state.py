@@ -38,6 +38,8 @@ SETTINGS = "dimension-settings"
 SETTINGS_PATH = "/state/dimension-settings"
 SETTINGS_LOCK = SETTINGS_PATH + "/settings.lock"
 STORE_PATH = SETTINGS_PATH + "/settings.bin"
+INDEX_SETUP = b'{"showOnStartup":true}\n'
+SESSION = ("assets/a-abcdefgh.js", "assets/b-abcdefgh.css")
 CREATE_ERROR = (0, "file.write_bytes_durable: destination already exists")
 UNCERTAIN = (0, "file.write_bytes_durable: publication durability uncertain")
 INSPECT_CHILD = "file.inspect_verified_rooted_directory"
@@ -56,6 +58,7 @@ class StateGrantTests(unittest.TestCase):
         self.first_launch = self.enterContext(ExitStack())
         self.state = self.parent / "state"
         self.lock = self.state / ".server.lock"
+        self.lambda_desktop = False
 
     def test_fresh_state_and_task_lock_lifetime(self):
         grant = StateGrant(self.parent, "fresh")
@@ -207,6 +210,17 @@ class StateGrantTests(unittest.TestCase):
     def lock_startup(self, scenario="startup"):
         grant = self.first_launch.enter_context(StateGrant(self.parent, scenario))
         self.assertFalse(grant.starting)
+        if scenario == "index":
+            grant.prepare_index(INDEX_SETUP)
+        if scenario == "asset":
+            grant.prepare_index(INDEX_SETUP, asset="assets/main-abcdefgh.js")
+        if scenario in ("session", "live"):
+            members = list(SESSION)
+            if scenario == "live":
+                members.append("assets/font-abcdefgh.ttf")
+            grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live",
+                                lambda_desktop=self.lambda_desktop)
+            members.clear()
         grant.request(MKDIR, "/state")
         grant.request(PRIVATE, "/state")
         for op, name in ((INSPECT, "/state"), (EXECUTABLE, "/bin/git")):
@@ -214,7 +228,8 @@ class StateGrantTests(unittest.TestCase):
                 grant.request(op, name)
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
-                                                     "relay", "engine", "movie", "health"))
+                                                     "relay", "engine", "movie", "health", "repeat",
+                                                     "index", "asset", "session", "live"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1127,20 +1142,324 @@ class StateGrantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grant.movie_event("net.wait")
 
-    def test_health_requires_ordered_socket_work_and_live_locks(self):
-        grant = self.profile_grant("health")
-        now = "std_time.now"
-        for op in ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
-                   "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
-                   "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
-                   "net.received", now, "net.next_ready", now, now, "net.send_some", now,
-                   "net.unwatch", "net.close", *([now] * 5)):
+    def http_events(self, grant, events):
+        for op in events:
             with self.assertRaises(ValueError):
                 grant.settings_evidence()
             with self.assertRaises(ValueError):
                 grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
             grant.movie_event(op)
+
+    def http_request(self, grant, surface=None):
+        now = "std_time.now"
+        self.http_events(grant, ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
+                                 "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
+                                 "net.next_ready", *([now] * 6), "net.wait", "net.next_ready", "net.receive",
+                                 "net.received"))
+        if surface:
+            grant.surface_request(surface)
+        self.http_events(grant, (now, "net.next_ready", now))
+
+    def http_response(self, grant):
+        now = "std_time.now"
+        self.http_events(grant, (now, "net.send_some", now, "net.unwatch", "net.close", *([now] * 5)))
+
+    def health_exchange(self, grant):
+        self.http_request(grant)
+        self.http_response(grant)
+
+    def index_grant(self, scenario="index"):
+        grant = self.profile_grant(scenario)
+        self.http_request(grant)
+        root = identity(self.state)
+        with self.assertRaises(ValueError):
+            grant.catalog(PROBE, "/state", root, "setup.json")
+        self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        for guessed, name in (("0:0", "setup.json"), (root, "../setup.json"), (root, "other.json")):
+            with self.subTest(guessed=guessed, name=name), self.assertRaises(ValueError):
+                grant.catalog(PROBE, "/state", guessed, name)
+        self.assertEqual(grant.catalog(PROBE, "/state", root, "setup.json"), "file")
+        return grant
+
+    def test_index_snapshot_requires_ordered_single_use_and_preserves_setup_on_restart(self):
+        grant = self.index_grant()
+        setup = self.state / "setup.json"
+        self.assertEqual(setup.read_bytes(), INDEX_SETUP)
+        self.assertEqual(stat.S_IMODE(setup.stat().st_mode), 0o600)
+        with self.assertRaises(ValueError):
+            grant.movie_event("std_time.now")
+        with self.assertRaises(ValueError):
+            grant.request("file.read_rooted_snapshot", "/renderer/index.html")
+        for name, limit in (("../index.html", 2097152), ("assets/app.js", 2097152),
+                            ("index.html", 2048), ("index.html", 2097152.0)):
+            with self.subTest(name=name, limit=limit), self.assertRaises(ValueError):
+                grant.index_snapshot(name, limit)
+        grant.index_snapshot("index.html", 2097152)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with patch("os.write", side_effect=AssertionError("unexpected setup rewrite")), grant.reopen() as second:
+            with self.assertRaises(ValueError):
+                second.prepare_index(INDEX_SETUP + b" ")
+            second.prepare_index(INDEX_SETUP)
+            self.assertEqual(setup.read_bytes(), INDEX_SETUP)
+            with self.assertRaises(ValueError):
+                second.index_snapshot("index.html", 2097152)
+
+    def test_asset_selected_once_and_pinned_across_profile_restart(self):
+        name = "assets/main-abcdefgh.js"
+        grant = self.index_grant("asset")
+        for wrong in ("index.html", "assets/other-abcdefgh.js", "assets/../" + name, "/" + name):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                grant.index_snapshot(wrong, 2097152)
+        grant.index_snapshot(name, 2097152)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot(name, 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with grant.reopen() as restarted:
+            with self.assertRaises(ValueError):
+                restarted.prepare_index(INDEX_SETUP, asset="assets/other-abcdefgh.js")
+            restarted.prepare_index(INDEX_SETUP, asset=name)
+
+    def test_fresh_live_session_refuses_a_profile_appearing_under_lock(self):
+        grant = self.index_grant("live")
+        user = self.state / "user.json"
+        for kind in ("file", "link", "directory"):
+            if kind == "file":
+                user.write_text("{}")
+            elif kind == "link":
+                user.symlink_to("missing")
+            else:
+                user.mkdir()
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "unexpected user profile"):
+                grant.index_snapshot("index.html", 2097152)
+            if kind == "directory":
+                user.rmdir()
+            else:
+                user.unlink()
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        for name in (*SESSION, "assets/font-abcdefgh.ttf"):
+            self.http_request(grant)
+            grant.index_snapshot(name, 2097152)
+            self.http_response(grant)
+        user.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "unexpected user profile"):
+            grant.settings_evidence()
+
+    def test_live_surface_reads_require_order_lock_and_absence(self):
+        self.lambda_desktop = True
+        grant = self.index_grant("live")
+        with self.assertRaises(ValueError):
+            grant.surface_request("surface:get")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        for channel, name, asset in (("surface:get", "desktop-surface.json", SESSION[1]),
+                                     ("surface:open-layout", "lambda-layout.json", SESSION[0])):
+            path = "/state/" + name
+            with self.assertRaises(ValueError):
+                grant.surface_request(channel)
+            self.http_request(grant, channel)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(asset, 2097152)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token + 1)
+            self.assertEqual(grant.settings_lock_held(self.settings_token), (1, ""))
+            with self.assertRaises(ValueError):
+                grant.settings_lock_held(self.settings_token)
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, "/state/user.json")
+            (self.state / name).symlink_to("missing")
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            (self.state / name).unlink()
+            self.assertEqual(grant.request(EXISTS, path), (0, ""))
+            with self.assertRaises(ValueError):
+                grant.request(EXISTS, path)
+            self.http_response(grant)
+            self.http_request(grant)
+            grant.index_snapshot(asset, 2097152)
+            self.http_response(grant)
+        self.http_request(grant)
+        grant.index_snapshot("assets/font-abcdefgh.ttf", 2097152)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        for name in ("desktop-surface.json", "lambda-layout.json"):
+            entry = self.state / name
+            entry.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, name):
+                grant.settings_evidence()
+            entry.unlink()
+
+    def test_lambda_requires_fresh_profile_and_get_before_layout(self):
+        with TemporaryDirectory() as tmp, StateGrant(Path(tmp), "live") as grant, self.assertRaises(ValueError):
+            grant.prepare_index(INDEX_SETUP, session=SESSION, lambda_desktop=True)
+        self.lambda_desktop = True
+        grant = self.index_grant("live")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        with self.assertRaisesRegex(ValueError, "unexpected live surface request"):
+            self.http_request(grant, "surface:open-layout")
+        grant.surface_request("surface:get")
+        for name in ("surface:get", "surface:open-layout", "surface:commit-layout"):
+            with self.assertRaises(ValueError):
+                grant.surface_request(name)
+
+    def test_profile_precondition_cannot_be_added_to_a_server_session(self):
+        with StateGrant(self.parent, "session") as grant, self.assertRaises(ValueError):
+            grant.prepare_index(INDEX_SETUP, session=SESSION, fresh_profile=True)
+        self.assertFalse(self.state.exists())
+
+    def test_live_snapshots_require_index_then_every_member_once(self):
+        font = "assets/font-abcdefgh.ttf"
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "live").index_snapshot("index.html", 2097152)
+        grant = self.index_grant("live")
+        for name in (*SESSION, font):
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097152)
+        seen = []
+        for name in ("index.html", font, *reversed(SESSION)):
+            if seen:
+                self.http_request(grant)
+            for wrong in (*seen, "assets/z-abcdefgh.ttf", "../" + name):
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    grant.index_snapshot(wrong, 2097152)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097153)
+            grant.index_snapshot(name, 2097152)
+            seen.append(name)
+            self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        self.first_launch.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_session_pins_member_order_and_checks_setup_only_on_first_request(self):
+        grant = self.index_grant("session")
+        for name in ("index.html", *SESSION):
+            if name != "index.html":
+                self.http_request(grant)
+                with self.assertRaises(ValueError):
+                    grant.request(INSPECT, "/state")
+                with self.assertRaises(ValueError):
+                    grant.catalog(PROBE, "/state", identity(self.state), "setup.json")
+            for other in ("index.html", *SESSION):
+                if other != name:
+                    with self.assertRaises(ValueError):
+                        grant.index_snapshot(other, 2097152)
+            grant.index_snapshot(name, 2097152)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot(name, 2097152)
+            self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], len(MIGRATION_STORE))
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+        self.first_launch.close()
+        with patch("os.write", side_effect=AssertionError("unexpected setup rewrite")), grant.reopen() as restarted:
+            for changed in (None, SESSION[:1], SESSION[::-1], (SESSION[0], "assets/c-abcdefgh.js")):
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    restarted.prepare_index(INDEX_SETUP, session=changed)
+            restarted.prepare_index(INDEX_SETUP, session=SESSION)
+            with self.assertRaises(ValueError):
+                restarted.prepare_index(INDEX_SETUP, session=SESSION)
+
+    def test_session_rechecks_setup_before_later_snapshots(self):
+        grant = self.index_grant("session")
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        self.http_request(grant)
+        (self.state / "setup.json").write_bytes(INDEX_SETUP + b" ")
+        with self.assertRaisesRegex(ValueError, "setup fixture changed"):
+            grant.index_snapshot(SESSION[0], 2097152)
+        self.first_launch.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_session_requires_an_ordered_nonempty_set_of_assets(self):
+        with StateGrant(self.parent, "session") as grant:
+            for names in (None, [], SESSION[::-1], SESSION * 2, ("index.html",), (None,), SESSION[0]):
+                with self.subTest(names=names), self.assertRaises(ValueError):
+                    grant.prepare_index(INDEX_SETUP, session=names)
+            with self.assertRaises(ValueError):
+                grant.prepare_index(INDEX_SETUP, session=SESSION, asset=SESSION[0])
+            self.assertFalse(self.state.exists())
+
+    def test_index_rechecks_setup_bytes_and_identity_after_probe(self):
+        grant = self.index_grant()
+        with patch("os.read", return_value=b"different"), self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+        setup = self.state / "setup.json"
+        setup.rename(self.parent / "original")
+        setup.touch(mode=0o600)
+        setup.write_bytes(INDEX_SETUP)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+
+    def test_index_requires_live_settings_lock_during_snapshot(self):
+        grant = self.index_grant()
+        lock = self.state / SETTINGS / "settings.lock"
+        lock.unlink()
+        lock.touch(mode=0o600)
+        with self.assertRaises(ValueError):
+            grant.index_snapshot("index.html", 2097152)
+
+    def test_index_verifies_setup_again_before_completion(self):
+        grant = self.index_grant()
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        (self.state / "setup.json").write_bytes(b"{}\n")
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+
+    def test_index_setup_rejects_invalid_inputs_and_other_scenarios(self):
+        with StateGrant(self.parent, "index") as grant:
+            for setup in (b"", b"x" * 32769, bytearray(INDEX_SETUP), "text"):
+                with self.subTest(kind=type(setup), size=len(setup)), self.assertRaises(ValueError):
+                    grant.prepare_index(setup)
+            self.assertFalse(self.state.exists())
+        with StateGrant(self.parent, "private") as grant:
+            with self.assertRaises(ValueError):
+                grant.prepare_index(INDEX_SETUP)
+            with self.assertRaises(ValueError):
+                grant.index_snapshot("index.html", 2097152)
+
+    def test_health_requires_ordered_socket_work_and_live_locks(self):
+        grant = self.profile_grant("health")
+        self.health_exchange(grant)
         self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+
+    def test_repeat_requires_two_ordered_exchanges_before_restart(self):
+        grant = self.profile_grant("repeat")
+        self.health_exchange(grant)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        self.health_exchange(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+        self.first_launch.close()
+        with grant.reopen() as reopened:
+            self.assertEqual(reopened._scenario, "repeat-reopen")
+            with self.assertRaises(ValueError):
+                reopened.movie_event("net.wait")
+
+    def test_repeat_refuses_lock_replacement_between_clients(self):
+        grant = self.profile_grant("repeat")
+        self.health_exchange(grant)
+        lock = self.state / SETTINGS / "settings.lock"
+        lock.unlink()
+        lock.touch(mode=0o600)
         with self.assertRaises(ValueError):
             grant.movie_event("net.wait")
 

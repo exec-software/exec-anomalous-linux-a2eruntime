@@ -10,11 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import re
+import select
 import socket
 from threading import Event, Lock, Thread
 from time import monotonic
 
 
+_PROFILE = object()
 _HEADER = 8192
 _BODY = 512
 _CLIENTS = 24
@@ -41,7 +43,7 @@ def _unique(pairs):
     return obj
 
 
-def _read(client, host, setup):
+def _read(client, host, setup, profile=None, guest_reads=()):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
 
@@ -92,10 +94,17 @@ def _read(client, host, setup):
         raise ValueError("unavailable operation")
     while len(body) < int(length):
         body += receive()
-    if len(body) != int(length) or json.loads(body.decode("utf-8"), object_pairs_hook=_unique) != {
-            "channel": "setup:get", "args": []}:
+    if len(body) != int(length):
         raise ValueError("unavailable bridge request")
-    return None
+    query = json.loads(body.decode("utf-8"), object_pairs_hook=_unique)
+    if query == {"channel": "setup:get", "args": []}:
+        return None
+    if profile is not None and query == {"channel": "user:get", "args": []}:
+        return _PROFILE
+    for channel in guest_reads:
+        if query == {"channel": channel, "args": []}:
+            return channel
+    raise ValueError("unavailable bridge request")
 
 
 class Renderer:
@@ -118,7 +127,10 @@ class Renderer:
             self._files[name] = mime, body, sha256(body).hexdigest()
         if "index.html" not in self._files or not self._files["index.html"][1]:
             raise ValueError("missing renderer entry")
-        self._setup = None
+        self._setup = self._profile = None
+        self._guest_reads = ()
+        self._profile_requests = 0
+        self._bridge_sha256 = {}
         if setup is not None:
             if not isinstance(setup, dict) or type(setup.get("showOnStartup")) is not bool:
                 raise ValueError("invalid guest setup")
@@ -143,13 +155,16 @@ class Renderer:
             self.address = "http://" + self._host + "/"
             listener.listen(_CLIENTS)
             listener.settimeout(0.05)
-            self._pool = ThreadPoolExecutor(max_workers=_CLIENTS, thread_name_prefix="renderer")
-            self._thread = Thread(target=self._accept, name="renderer-listener")
-            self._thread.start()
+            self._start()
         except BaseException:
             listener.close()
             raise
         return self
+
+    def _start(self):
+        self._pool = ThreadPoolExecutor(max_workers=_CLIENTS, thread_name_prefix="renderer")
+        self._thread = Thread(target=self._accept, name="renderer-listener")
+        self._thread.start()
 
     def __exit__(self, *exc):
         self._stop.set()
@@ -169,6 +184,9 @@ class Renderer:
                 try:
                     client, _ = self._listener.accept()
                     break
+                except BlockingIOError:
+                    # A guest listener must remain nonblocking.
+                    select.select([self._listener], [], [], 0.05)
                 except TimeoutError:
                     pass
             else:
@@ -183,14 +201,23 @@ class Renderer:
             self._pool.submit(self._serve, client)
         self._listener.close()
 
+    def _dispatch(self, client, name):
+        return self._files[name]
+
     def _serve(self, client):
+        status = None
         try:
             try:
-                name = _read(client, self._host, self._setup)
+                name = _read(client, self._host, self._setup, self._profile, self._guest_reads)
                 if name is None:
                     mime, data = "application/json", self._setup
+                elif name is _PROFILE:
+                    mime, data = "application/json", self._profile
                 else:
-                    mime, data, digest = self._files[name]
+                    resource = self._dispatch(client, name)
+                    if resource is None:  # The live guest owned this response.
+                        return
+                    mime, data, digest = resource
                 with self._lock:
                     if len(data) > self._budget:
                         raise ValueError("renderer transfer limit")
@@ -207,12 +234,21 @@ class Renderer:
             if status == "200 OK":
                 with self._lock:
                     self._bytes += len(data)
+                    if self._profile is not None and (name is None or name is _PROFILE):
+                        channel = "user:get" if name is _PROFILE else "setup:get"
+                        self._bridge_sha256[channel] = sha256(data).hexdigest()
                     if name is None:
                         self._setup_requests += 1
+                    elif name is _PROFILE:
+                        self._profile_requests += 1
                     else:
                         self._served[name] = digest
         except OSError:
-            pass  # a disconnected or timed-out client has no delivery receipt
+            # Count abandoned connections without double-counting a 403
+            # whose peer closed before reading the refusal.
+            if status != "403 Forbidden":
+                with self._lock:
+                    self._rejected += 1
         finally:
             with self._lock:
                 self._clients.remove(client)

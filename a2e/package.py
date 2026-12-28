@@ -4,6 +4,7 @@
 import argparse
 import ctypes as c
 from hashlib import sha256
+import json
 import stat
 import os
 from pathlib import Path
@@ -76,6 +77,11 @@ def build_loader(stage, scratch, records, *, vm=False):
         # units. The freestanding entry, script and size checks still apply.
         flags.extend(["-DA2E_VM", f"-DVM_RO_BASE={VM_RO_BASE}", f"-DVM_RO_BYTES={VM_RO_BYTES}"])
         guest_flags.append("-flto")
+        # On GCC these passes enlarge the freestanding VM past eight pages.
+        # Keep other drivers and the delivery guest on their normal options.
+        macros = subprocess.check_output([cc, "-dM", "-E", "-x", "c", "-"], input=b"")
+        if b"__GNUC__" in macros and b"__clang__" not in macros:
+            guest_flags.extend(["-fno-tree-dominator-opts", "-fno-tree-forwprop", "-fno-tree-fre"])
     for unit in units:
         run(cc, *flags, *guest_flags, "-c", NATIVE / f"{unit}.c", "-o", f"{unit}.o")
     run("as", "--64", "-o", "entry.o", NATIVE / "entry.S")
@@ -155,7 +161,13 @@ def signing_key(path, create):
     return Ed25519PrivateKey.from_private_bytes(reliquary.snapshot(path, 32))
 
 
-def install_probe(stage, report, *, wide_locals=False):
+def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
+                  renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
+                  lambda_desktop=False):
+    first_run_profile = first_run_profile or lambda_desktop
+    live_renderer = live_renderer or first_run_profile
+    renderer_session = renderer_session or live_renderer
+    renderer_assets = renderer_assets or renderer_session
     # The WebView and pattern adapters need the matching SDK source tree. A Linux
     # package alone can still be repackaged for direct calls and state probes.
     libexec = stage / "libexec"
@@ -189,13 +201,58 @@ def install_probe(stage, report, *, wide_locals=False):
                             "-ldl", "-pthread", "-Wl,--gc-sections,--no-undefined,-z,relro,-z,now,-z,noexecstack",
                             "-o", output], check=True)
             adapter_hash = sha256(output.read_bytes()).hexdigest()
-    if wide_locals and not pattern_hash:
+    renderer_index = renderer_index or renderer_assets
+    repeat_health = repeat_health or renderer_index
+    if (wide_locals or repeat_health) and not pattern_hash:
         raise ValueError("wide locals require the matching SDK pattern adapter")
+    members = None
+    fonts = None
+    if renderer_assets:
+        index = stage / "share/antimatter/renderer/index.html"
+        members = reliquary.asset_members(reliquary.snapshot(index, reliquary.INDEX_POLICY["snapshot"]["max_bytes"]))
+        if live_renderer:
+            if not adapter_hash:
+                raise ValueError("live renderer requires the matching SDK WebView adapter")
+            fonts = reliquary.linked_fonts(
+                reliquary.snapshot(index.parent / name, reliquary.ASSET_POLICY["snapshot"]["max_bytes"])
+                for name in members if name.endswith(".css"))
+            shutil.copyfile(ROOT / "a2e/probe_live.py", libexec / "probe_live.py")
     report["linux_probe"] = reliquary.probe_policy(
         adapter_hash, (stage / "share/antimatter/desktop.anpg").read_bytes(),
         listener=(stage / "share/antimatter/server.anpg").read_bytes(), startup=True, catalog=True,
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
-        health=bool(pattern_hash), wide=wide_locals)
+        health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
+        renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
+        first_run_profile=first_run_profile, lambda_desktop=lambda_desktop)
+
+
+def verify_first_run_profile(stage, report, receipt):
+    # Call the packaged image itself. The direct entry path projects only
+    # server.anpg (edition_read), with no service channel or clock descriptor.
+    function = report["linux_probe"]["live"]["profile_function"]
+    env = {"HOME": str(stage.parent), "TMPDIR": str(stage.parent), "PATH": os.environ.get("PATH", os.defpath),
+           "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([stage / "a2e", "call", stage / "antimatter-next.re", "server", function],
+                            cwd=stage.parent, env=env, capture_output=True, timeout=30)
+    if result.returncode or result.stderr:
+        raise ValueError(f"first-run profile requires an edition-only server call to {function}")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate first-run profile field")
+        return obj
+
+    reply = json.loads(result.stdout, object_pairs_hook=unique)
+    if (type(reply) is not dict or reply.get("event") != "nil.executed"
+            or reply.get("execution") != "anpg-native-nil" or reply.get("role") != "server"
+            or reply.get("function") != function or reply.get("sha256") != report["roles"]["server"]["sha256"]
+            or reply.get("reliquary_sha256") != receipt["sha256"] or type(reply.get("value")) is not str):
+        raise ValueError("wrong first-run profile function, edition or return type")
+    profile = json.loads(reply["value"], object_pairs_hook=unique)
+    if (profile != {"name": "", "pronouns": "", "about": "", "updatedAt": 0}
+            or type(profile["updatedAt"]) is not int):
+        raise ValueError("server did not return the fresh first-run profile")
 
 
 def seal(stage, report, key_path, create):
@@ -222,6 +279,8 @@ def seal(stage, report, key_path, create):
     artifact = stage / "antimatter-next.re"
     artifact.write_bytes(image)
     artifact.chmod(0o444)
+    if "profile_function" in report.get("linux_probe", {}).get("live", {}):
+        verify_first_run_profile(stage, report, receipt)
     for name in reliquary.FIXED:
         (stage / name).unlink()
     shutil.rmtree(stage / reliquary.DATA / "renderer")
@@ -229,7 +288,9 @@ def seal(stage, report, key_path, create):
     print(f"Ed25519 verification key SHA-256 {receipt['key_sha256']}")
 
 
-def package(source, destination, key_path=None, *, wide_locals=False):
+def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
+            renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
+            lambda_desktop=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -292,7 +353,10 @@ def package(source, destination, key_path=None, *, wide_locals=False):
                            check=True, timeout=15, env=dict(os.environ, A2E_TRACE=""))
             if sha256(dest.read_bytes()).hexdigest() != report["roles"][role]["sha256"]:
                 raise ValueError(f"ANPG delivery mismatch for {role}")
-        install_probe(stage, report, wide_locals=wide_locals)
+        install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
+                      renderer_index=renderer_index, renderer_assets=renderer_assets,
+                      renderer_session=renderer_session, live_renderer=live_renderer,
+                      first_run_profile=first_run_profile, lambda_desktop=lambda_desktop)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -305,5 +369,23 @@ if __name__ == "__main__":
     parser.add_argument("--key", type=Path, help="existing owner-only raw Ed25519 private key")
     parser.add_argument("--wide-locals", action="store_true",
                         help="sign v11 movie and health probes for the Particle-enabled server")
+    parser.add_argument("--repeat-health", action="store_true",
+                        help="sign v12 with two sequential private health requests (includes wide locals)")
+    parser.add_argument("--renderer-index", action="store_true",
+                        help="sign v13 with one private renderer index request (includes repeat health)")
+    parser.add_argument("--renderer-assets", action="store_true",
+                        help="sign v14 for individual module and stylesheet requests (includes renderer index)")
+    parser.add_argument("--renderer-session", action="store_true",
+                        help="sign v15 for one server serving the index and all direct assets (includes v14)")
+    parser.add_argument("--live-renderer", action="store_true",
+                        help="sign v16 for the desktop WebView and guest renderer server (includes v15)")
+    parser.add_argument("--first-run-profile", action="store_true",
+                        help="verify the guest's fresh profile before publishing v17 for desktop live (includes v16)")
+    parser.add_argument("--lambda-desktop", action="store_true",
+                        help="sign v18 for the guest's Lambda surface and layout requests (includes v17)")
     args = parser.parse_args()
-    package(args.source, args.destination, args.key, wide_locals=args.wide_locals)
+    package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
+            repeat_health=args.repeat_health, renderer_index=args.renderer_index,
+            renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
+            live_renderer=args.live_renderer, first_run_profile=args.first_run_profile,
+            lambda_desktop=args.lambda_desktop)
