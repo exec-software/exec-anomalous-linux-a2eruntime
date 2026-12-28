@@ -286,6 +286,7 @@ class StateGrant:
         self._setup = None
         self._members = None
         self._pending_reads = set()
+        self._fresh_profile = False
         self._renderer_steps = None
 
     @property
@@ -365,11 +366,14 @@ class StateGrant:
         child._members = self._members
         return child
 
-    def prepare_index(self, setup, *, asset=None, session=None):
+    def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False):
         """Seed the signed default once. The guest can only test its existence."""
         if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
+        if fresh_profile and self._scenario != "live":
+            raise ValueError("fresh profile requires a live session")
+        self._fresh_profile = fresh_profile
         if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
             raise ValueError("unexpected renderer asset")
         if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
@@ -412,6 +416,15 @@ class StateGrant:
     def _verify_setup(self):
         if not self._setup:
             raise ValueError("missing setup fixture")
+        if self._fresh_profile:
+            # A link, a directory or an inaccessible entry cannot stand in
+            # for the missing regular file required by the fresh fallback.
+            try:
+                os.stat("user.json", dir_fd=self._state, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("unexpected user profile in fresh state")
         witness, expected = self._setup
         fd = os.open("setup.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
         try:

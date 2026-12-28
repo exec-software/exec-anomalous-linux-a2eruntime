@@ -184,16 +184,21 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None):
     return root["value"]
 
 
-def setup_bytes(bundle, image, report, folder):
-    function = report["linux_probe"]["index"]["setup"]["function"]
+def default_bytes(bundle, image, report, folder, function):
+    """Reference a server default via ordinary edition-only execution."""
     result = subprocess.run([bundle / "a2e", "call", image, "server", function],
                             cwd=folder, env={"HOME": folder, "PATH": os.defpath}, capture_output=True,
                             check=True, timeout=30)
     reply = json.loads(result.stdout)
-    require(not result.stderr and reply["role"] == "server" and reply["function"] == function
-            and reply["execution"] == "anpg-native-nil" and reply["sha256"] == report["roles"]["server"]["sha256"]
-            and isinstance(reply["value"], str), "wrong signed setup function")
+    require(not result.stderr and reply["event"] == "nil.executed" and reply["role"] == "server"
+            and reply["function"] == function and reply["execution"] == "anpg-native-nil"
+            and reply["sha256"] == report["roles"]["server"]["sha256"]
+            and isinstance(reply["value"], str), "wrong signed default function")
     return (reply["value"] + "\n").encode()
+
+
+def setup_bytes(bundle, image, report, folder):
+    return default_bytes(bundle, image, report, folder, report["linux_probe"]["index"]["setup"]["function"])
 
 
 def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session=False, asset=None):
@@ -202,7 +207,8 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     receipt, report, spans = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
     policy = report["linux_probe"]
     require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13",
-                                 "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16"),
+                                 "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16",
+                                 "a2e.linux.probe.v17"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

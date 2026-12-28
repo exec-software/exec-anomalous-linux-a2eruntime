@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Compare one live guest WebView's static HTTP traffic with a fresh Linux server."""
+"""Compare a live guest WebView with Linux, including v17 first-run bridge reads."""
 
 import argparse
 from hashlib import sha256
@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-from check_repeat import check_launch, check_snapshot, compare_sockets, reliquary, require, setup_bytes
+from check_repeat import check_launch, check_snapshot, compare_sockets, default_bytes, reliquary, require, setup_bytes
 from repeat_linux import check_linux, read_renderer
 
 
@@ -145,7 +145,38 @@ def check_window(guest, address, smoke):
     require(next(rows, None) is None, "unexpected services after WebView close")
 
 
-def check_desktop(guest, receipt, report, files, setup, port):
+def bridge_body(value):
+    return json.dumps({"ok": True, "result": value}, separators=(",", ":"), allow_nan=False).encode()
+
+
+def check_default(decision, report, function, expected):
+    def fields(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate field in guest default")
+        return obj
+
+    require(set(decision) == {"event", "execution", "role", "sha256", "function", "value", "steps", "reads", "calls"}
+            and decision["event"] == "nil.executed" and decision["execution"] == "anpg-native-nil"
+            and decision["role"] == "server" and decision["sha256"] == report["roles"]["server"]["sha256"]
+            and decision["function"] == function and type(decision["value"]) is str
+            and all(type(decision[k]) is int and decision[k] > 0 for k in ("steps", "reads", "calls"))
+            and (decision["value"] + "\n").encode() == expected, f"wrong live result for {function}")
+    return json.loads(expected, object_pairs_hook=fields)
+
+
+def compare_bridge(control, setup, profile):
+    """Bind each fresh Linux POST to both the decoded value and the exact guest reply body."""
+    require(control.get("user_json_absent") is True, "Linux did not preserve the missing profile")
+    expected = {}
+    for channel, default in (("setup:get", setup), ("user:get", profile)):
+        value = json.loads(default)
+        body = bridge_body(value)
+        expected[channel] = dict(status=200, value=value, body_bytes=len(body), body_sha256=sha256(body).hexdigest())
+    require(reliquary.canonical(control.get("bridge")) == reliquary.canonical(expected),
+            "first-run bridge replies differ from Linux")
+
+
+def check_desktop(guest, receipt, report, files, setup, port, *, profile=None):
     policy = report["linux_probe"]
     require(guest["event"] == "linux.probe" and guest["scenario"] == "live" and guest["role"] == "desktop"
             and guest["network"] == "private-loopback" and guest["execution"] == "anpg-native-nil"
@@ -155,26 +186,42 @@ def check_desktop(guest, receipt, report, files, setup, port):
             and guest["stdout"] == "Antimatter WebView loaded the renderer and read application setup.\n"
             and all(type(guest[k]) is int and guest[k] > 0 for k in ("steps", "calls", "globals", "patterns")),
             "wrong live desktop identity or exit")
-    decision = guest["setup"]
-    require(decision["event"] == "nil.executed" and decision["execution"] == "anpg-native-nil"
-            and decision["role"] == "server" and decision["sha256"] == report["roles"]["server"]["sha256"]
-            and decision["function"] == policy["smoke"]["setup_function"] == policy["live"]["setup"]["function"]
-            and all(type(decision[k]) is int and decision[k] > 0 for k in ("steps", "reads", "calls"))
-            and (decision["value"] + "\n").encode() == setup, "wrong live setup result")
-    value = json.loads(setup)
+    signed = policy["live"]
+    require(policy["smoke"]["setup_function"] == signed["setup"]["function"], "wrong live setup function")
+    value = check_default(guest["setup"], report, signed["setup"]["function"], setup)
     require(value["showOnStartup"] is True, "expected fresh setup")
-    reply = json.dumps({"ok": True, "result": value}, separators=(",", ":"), allow_nan=False).encode()
     renderer = guest["renderer"]
+    setup_body = bridge_body(value)
+    profile_requests = profile_bytes = 0
+    if policy.get("schema") == "a2e.linux.probe.v17":
+        require(signed["bridge"] == ["setup:get", "user:get"]
+                and signed.get("profile_function") == "antimatter__preferences__default_profile"
+                and profile is not None and "profile" in guest and guest["live_server"].get("user_json_absent") is True,
+                "missing first-run profile evidence")
+        person = check_default(guest["profile"], report, signed["profile_function"], profile)
+        fresh = dict(name="", pronouns="", about="", updatedAt=0)
+        require(reliquary.canonical(person) == reliquary.canonical(fresh), "expected an empty first-run profile")
+        profile_requests = renderer.get("profile_requests")
+        require(type(profile_requests) is int and profile_requests > 0, "missing live profile read")
+        profile_body = bridge_body(person)
+        profile_bytes = len(profile_body) * profile_requests
+        expected = {"setup:get": sha256(setup_body).hexdigest(), "user:get": sha256(profile_body).hexdigest()}
+        require(renderer.get("bridge_sha256") == expected, "wrong delivered first-run bridge digests")
+    else:
+        require(signed["bridge"] == ["setup:get"] and "profile_function" not in signed and profile is None
+                and "profile" not in guest and "profile_requests" not in renderer and "bridge_sha256" not in renderer,
+                "unexpected profile read in v16")
     order = renderer["order"]
     require(type(order) is list and order[:1] == ["index.html"] and sorted(order[1:]) == policy["live"]["members"]
             and len(order) == policy["live"]["clients"] and set(order) == set(files)
             and renderer["files"] == {name: sha256(body).hexdigest() for name, body in files.items()},
             "wrong live renderer order or body digests")
     require(all(type(renderer[k]) is int for k in ("bytes", "requests", "setup_requests", "rejected"))
-            and renderer["setup_requests"] > 0 and renderer["rejected"] >= 0
-            and renderer["requests"] == len(order) + renderer["setup_requests"] + renderer["rejected"] <= 512
-            and renderer["bytes"] == sum(map(len, files.values())) + len(reply) * renderer["setup_requests"],
-            "wrong live renderer transfer counts")
+            and renderer["setup_requests"] > 0 and renderer["rejected"] >= 0, "invalid renderer counters")
+    replies = renderer["setup_requests"] + profile_requests
+    delivered = sum(map(len, files.values())) + len(setup_body) * renderer["setup_requests"] + profile_bytes
+    require(renderer["requests"] == len(order) + replies + renderer["rejected"] <= 512
+            and renderer["bytes"] == delivered, "wrong live renderer transfer counts")
     address = f"http://127.0.0.1:{port}/"
     require(type(port) is int and 1 <= port <= 65535 and renderer["address"] == address,
             "WebView and guest server used different listeners")
@@ -187,13 +234,15 @@ def check_desktop(guest, receipt, report, files, setup, port):
     return {name: files[name] for name in order[1:]}
 
 
-def check(pair):
+def check(pair, *, first_run_profile=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
-    require(policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
+    v17 = policy.get("schema") == "a2e.linux.probe.v17"
+    require(v17 or policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
+    require(v17 or not first_run_profile, "package with --first-run-profile first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -211,23 +260,32 @@ def check(pair):
         minimal = Path(folder) / "guest"
         stage_guest(bundle, minimal)
         setup = setup_bytes(minimal, minimal / image.name, report, folder)
+        profile = None
+        if v17:
+            profile = default_bytes(minimal, minimal / image.name, report, folder, policy["live"]["profile_function"])
         guest = run_webview(minimal, minimal / image.name)
     server = guest["live_server"]
     require(server["event"] == "linux.probe" and "first_launch" not in server, "expected one live guest launch")
     rows = check_launch(server, "live", receipt, report)
     port = rows[0]["port"]
-    assets = check_desktop(guest, receipt, report, files, setup, port)
+    assets = check_desktop(guest, receipt, report, files, setup, port, profile=profile)
     index = files["index.html"]
     check_snapshot(server, policy["live"], index, setup, assets=assets)
-    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True)
+    control, = check_linux(linux, ports=[port], setup=setup, members=list(assets), live=True, first_run_profile=v17)
     require(control["phase"] == "fresh" and server["settings"]["published_sha256"] == control["settings_sha256"]
             and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
     compare_sockets(rows, control, index=index, assets=assets)
-    return {"matches_linux": True, "scope": "live renderer static HTTP responses",
+    scope = "live renderer static HTTP responses"
+    if v17:
+        compare_bridge(control, setup, profile)
+        scope += " and first-run setup:get and user:get replies"
+    return {"matches_linux": True, "scope": scope,
             "guest_bundle_files": list(GUEST_FILES), "reliquary": receipt, "guest": guest, "linux": control}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
-    print(json.dumps(check(parser.parse_args().pair.resolve(strict=True)), indent=2))
+    parser.add_argument("--first-run-profile", action="store_true", help="require signed v17 first-run reads")
+    args = parser.parse_args()
+    print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile), indent=2))

@@ -19,6 +19,8 @@ SCRIPT = "assets/main-12345678.js"
 FONT = "assets/text-abcdefgh.ttf"
 FILES = {"index.html": b"page", SCRIPT: b"alert(1)", FONT: b"\0\xff\x80\0"}
 SETUP = {"showOnStartup": True}
+PROFILE = '{"name":"","pronouns":"","about":"","updatedAt":0}'
+USER_GET = b'{"channel":"user:get","args":[]}'
 
 
 def start(listener):
@@ -115,6 +117,49 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(server._listener.fileno(), -1)
         with self.assertRaises(ValueError):
             server.__enter__()
+
+    def test_profile_requires_exact_fresh_default_and_a_real_read(self):
+        for value in (PROFILE.replace('0}', 'false}'), PROFILE.replace('0}', '0.0}'),
+                      PROFILE.replace('"name":""', '"name":"Max"'),
+                      PROFILE.replace('0}', '0,"extra":null}'), PROFILE.replace('0}', '0,"updatedAt":0}'),
+                      'null', '{}', '[]'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, profile=value)
+        with self.assertRaises(ValueError):
+            LiveRenderer(FILES, {"showOnStartup": False}, [SCRIPT, FONT], None, profile=PROFILE)
+
+        def launch(listener):
+            start(listener)
+            for name in ("index.html", SCRIPT, FONT):
+                exchange(listener, name)
+            return {"status": "blocked", "user_json_absent": True}
+
+        for enabled in (True, False):
+            with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE) as server:
+                for path in ("/", "/" + SCRIPT, "/" + FONT):
+                    self.assertEqual(request(server, path)[0], 200)
+                reply = setup_request(server)
+                self.assertEqual(reply[0], 200)
+                for rejected in (b'{"channel":"user:set","args":[]}', b'{"channel":"user:get","args":[1]}',
+                                 b'{"channel":"user:get","args":[],"extra":true}',
+                                 b'{"channel":"user:get","args":[],"channel":"setup:get"}'):
+                    self.assertEqual(setup_request(server, rejected)[0], 403)
+                self.assertEqual(setup_request(server, USER_GET, Origin="http://elsewhere")[0], 403)
+                if enabled:
+                    for _ in range(2):
+                        status, headers, body = setup_request(server, USER_GET)
+                        self.assertEqual((status, headers.get_content_type()), (200, "application/json"))
+                        self.assertEqual(body, b'{"ok":true,"result":' + PROFILE.encode() + b'}')
+            if enabled:
+                record = server.receipt()
+                self.assertEqual((record["profile_requests"], record["setup_requests"], record["rejected"]),
+                                 (2, 1, 5))
+                self.assertEqual(record["bytes"], sum(map(len, FILES.values())) + len(reply[2]) + 2 * len(body))
+                self.assertEqual(record["bridge_sha256"], {"setup:get": sha256(reply[2]).hexdigest(),
+                                                           "user:get": sha256(body).hexdigest()})
+                server.server["user_json_absent"] = False
+            with self.assertRaisesRegex(ValueError, "missing fresh profile evidence"):
+                server.receipt()
 
     def test_bad_guest_response_is_never_replaced_or_forwarded(self):
         def launch(listener):

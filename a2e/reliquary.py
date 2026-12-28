@@ -142,6 +142,7 @@ SESSION_POLICY = dict(
 )
 PAIRED_SERVER = {"execution": "linux-hosted-nil", "role": "server",
                  "network": "private-loopback", "profile": "disposable"}
+PROFILE_FUNCTION = "antimatter__preferences__default_profile"
 # Pin the actual desktop/main.matrix page-check, including line breaks.
 # A new script needs a reviewed policy change even in a signed image.
 SMOKE = {"script_sha256": "41798892166e2153a710b47882e95d6aafe75a220a681a2ec3b96a370772c192",
@@ -215,7 +216,8 @@ def clock_descriptor(base):
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
-                 renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None):
+                 renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
+                 first_run_profile=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -234,7 +236,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not renderer_session or asset_members, "renderer session requires assets")
     require(live_fonts is None or (renderer_session and is_digest(adapter)),
             "live renderer requires a session and the matching WebView adapter")
-    version = (16 if live_fonts is not None else 15 if renderer_session else 14 if asset_members is not None else
+    require(not first_run_profile or live_fonts is not None, "first-run profile requires live renderer")
+    version = (17 if first_run_profile else 16 if live_fonts is not None else
+               15 if renderer_session else 14 if asset_members is not None else
                13 if renderer_index else 12 if repeat else
                11 if wide else 10 if health else
                9 if movie else 8 if engine else 7 if relay else 6 if settings else
@@ -292,6 +296,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         policy["live"] = dict(policy["session"], fixtures=["live"], members=members, clients=clients,
                               wait=dict(SESSION_POLICY["wait"], count=2 * clients),
                               order="index-then-browser", bridge=["setup:get"], ready="ready")
+        if first_run_profile:
+            policy["live"].update(bridge=["setup:get", "user:get"], profile_function=PROFILE_FUNCTION)
     return policy
 
 
@@ -374,13 +380,14 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
                  "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
-                 "a2e.linux.probe.v16"),
+                 "a2e.linux.probe.v16", "a2e.linux.probe.v17"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            live = probe["schema"] == "a2e.linux.probe.v16"
+            first_run_profile = probe["schema"] == "a2e.linux.probe.v17"
+            live = first_run_profile or probe["schema"] == "a2e.linux.probe.v16"
             renderer_session = live or probe["schema"] == "a2e.linux.probe.v15"
             renderer_assets = renderer_session or probe["schema"] == "a2e.linux.probe.v14"
             renderer_index = renderer_assets or probe["schema"] == "a2e.linux.probe.v13"
@@ -420,7 +427,8 @@ def check_roles(report, spans):
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
-                                  asset_members=members, renderer_session=renderer_session, live_fonts=fonts)
+                                  asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
+                                  first_run_profile=first_run_profile)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

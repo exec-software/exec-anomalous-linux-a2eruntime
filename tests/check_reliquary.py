@@ -79,7 +79,7 @@ def check_session(renderer, policy, asset):
             "wrong renderer session policy")
 
 
-def check_live(renderer, policy, session):
+def check_live(renderer, policy, session, *, first_run_profile=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -107,8 +107,27 @@ def check_live(renderer, policy, session):
     expected = dict(session, fixtures=["live"], members=sorted(members), clients=clients,
                     wait={"timeout_ms": 100, "count": 2 * clients, "ready": 1},
                     order="index-then-browser", bridge=["setup:get"], ready="ready")
+    if first_run_profile:
+        expected.update(bridge=["setup:get", "user:get"],
+                        profile_function="antimatter__preferences__default_profile")
     require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
             "wrong live renderer policy")
+
+
+def check_profile(reply, receipt):
+    """Check the direct guest result without the live bridge or a host provider."""
+    require(reply["event"] == "nil.executed" and reply["execution"] == "anpg-native-nil"
+            and reply["role"] == "server" and reply["function"] == "antimatter__preferences__default_profile"
+            and reply["reliquary_sha256"] == receipt["sha256"] and reply["sha256"] == receipt["roles"]["server"]
+            and isinstance(reply["value"], str), "wrong first-run profile call")
+
+    def fields(pairs):
+        require(len(pairs) == 4 and len(dict(pairs)) == 4, "wrong first-run profile fields")
+        return dict(pairs)
+
+    profile = json.loads(reply["value"], object_pairs_hook=fields)
+    require(json.dumps(profile, sort_keys=True) == '{"about": "", "name": "", "pronouns": "", "updatedAt": 0}',
+            "wrong first-run profile defaults")
 
 
 def check_resources(root):
@@ -179,7 +198,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 17)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 18)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -383,7 +402,8 @@ def check(bundle, scratch):
             invoke(cli, "probe", renamed, "desktop", scenario, reject=True)
             invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
     if policy and revision >= 16:
-        check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"])
+        check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"],
+                   first_run_profile=revision == 17)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
@@ -445,6 +465,14 @@ def check(bundle, scratch):
     events = [json.loads(line)["event"] for line in trace.read_bytes().splitlines()]
     require(events == ["reliquary.admitted", "nil.executed"] * 2, "wrong direct admission order")
     trace.unlink()
+
+    if policy and revision == 17:
+        require(receipt["grants"] == ["edition_read"], "profile requires the ordinary edition-only grant")
+        profile = json.loads(invoke(probe, "call", renamed, "server", policy["live"]["profile_function"]))
+        check_profile(profile, receipt)
+        events = [json.loads(line)["event"] for line in trace.read_bytes().splitlines()]
+        require(events == ["reliquary.admitted", "nil.executed"], "wrong profile admission order")
+        trace.unlink()
 
     if policy is not None:
         for name in sorted(f for f in support_files if f.endswith(".py")):

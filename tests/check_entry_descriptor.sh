@@ -31,12 +31,16 @@ env = {"PATH": os.environ["PATH"], "HOME": str(Path.cwd()), "ANTIMATTER_INSTANCE
        "ANTIMATTER_STATE_DIR": "/test/state"}
 
 
-def capture(role, descriptor, fd=None, mode=""):
+def capture(role, descriptor, fd=None, mode="", *, default=None):
     label = f"{mode}-{role}" if mode else role
+    function = "main"
+    if default:
+        label = f"{default}-{role}"
+        function = policy["live"]["profile_function"] if default == "profile" else policy["smoke"]["setup_function"]
     command = [runtime / "bin/a2e-nil"]
     if fd is not None:
         command.extend([f"--{mode}-probe-fd", str(fd)])
-    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, "main"])
+    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, function])
     if role == "desktop":
         command.extend(["/test/provider", "http://127.0.0.1:47156/", "--smoke"])
     subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
@@ -75,11 +79,16 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 17)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 18)}.get(policy.get("schema"), 0)
+if policy and not revision:
+    raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
-    if not revision or not policy["operations"][role]:
+    if revision == 17 and role == "server":
+        for default in ("setup", "profile"):
+            capture(role, base, default=default)
+    if revision < 2 or not policy["operations"][role]:
         continue
     if role == "desktop":
         base = Path("timed-desktop.anpg")
@@ -160,14 +169,19 @@ fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
-                  "repeat-server", "index-server", "asset-server", "session-server", "live-server"] {
+                  "repeat-server", "index-server", "asset-server", "session-server", "live-server",
+                  "setup-server", "profile-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
         let bytes = std::fs::read(&path).unwrap();
         let desc = program_descriptor::decode(&bytes).unwrap();
         let packed = std::fs::metadata(format!("verified/share/antimatter/{role}.nil.lz4")).unwrap().len();
-        let mut args = format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes();
+        let mut args = match label {
+            "setup-server" => b"server\0trace\0antimatter__setup__default_setup\0".to_vec(),
+            "profile-server" => b"server\0trace\0antimatter__preferences__default_profile\0".to_vec(),
+            _ => format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes(),
+        };
         if role == "desktop" {
             args.extend_from_slice(b"/test/provider\0http://127.0.0.1:47156/\0--smoke\0");
         }

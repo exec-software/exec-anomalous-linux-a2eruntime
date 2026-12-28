@@ -20,6 +20,8 @@ CSS = "assets/sheet-39102a0g.css"
 FILES = {"index.html": b"<html>", FONT: b"\x00\xff\x00\x01", SCRIPT: b"script",
          CSS: f"@font-face{{src:url(/{FONT})}}".encode()}
 SETUP = b'{"showOnStartup":true}\n'
+PROFILE = b'{"name":"","pronouns":"","about":"","updatedAt":0}\n'
+PROFILE_FUNCTION = "antimatter__preferences__default_profile"
 PORT = 40000
 ADDRESS = f"http://127.0.0.1:{PORT}/"
 
@@ -153,8 +155,93 @@ class LiveWebViewTests(unittest.TestCase):
                           live_server=dict(anpg=dict(monotonic_ms=[1, 2, 3, 32])),
                           anpg=dict(grants=["edition_read", "clock_read"], monotonic_ms=[10, 11, 12, 37]))
 
-    def verify(self, guest, port=PORT):
-        return live.check_desktop(guest, dict(sha256="image"), self.report, FILES, SETUP, port)
+    def verify(self, guest, port=PORT, *, profile=None):
+        return live.check_desktop(guest, dict(sha256="image"), self.report, FILES, SETUP, port, profile=profile)
+
+    def first_run(self):
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v17"
+        self.policy.update(bridge=["setup:get", "user:get"], profile_function=PROFILE_FUNCTION)
+        guest = deepcopy(self.guest)
+        guest["live_server"]["user_json_absent"] = True
+        guest["profile"] = dict(guest["setup"], function=PROFILE_FUNCTION, value=PROFILE.decode().rstrip())
+        renderer = guest["renderer"]
+        renderer.update(profile_requests=2, requests=renderer["requests"] + 2, bytes=renderer["bytes"] + 2 * 71)
+        renderer["bridge_sha256"] = {
+            channel: sha256(b'{"ok":true,"result":' + body.rstrip() + b'}').hexdigest()
+            for channel, body in (("setup:get", SETUP), ("user:get", PROFILE))
+        }
+        return guest
+
+    def test_profile_receipt_requires_v17_both_defaults_and_exact_transfer_counts(self):
+        with self.assertRaises(ValueError):
+            self.verify(dict(self.guest, profile=self.guest["setup"]))
+        with self.assertRaises(ValueError):
+            self.verify(dict(self.guest, renderer=dict(self.guest["renderer"], profile_requests=0)))
+        guest = self.first_run()
+        self.assertEqual(list(self.verify(guest, profile=PROFILE)), self.order[1:])
+        with self.assertRaises(ValueError):
+            self.verify(self.guest, profile=PROFILE)
+        with self.assertRaises(ValueError):
+            self.verify(guest)
+        for key, changes in (("profile", (dict(function="other"), dict(role="desktop"), dict(value="{}"),
+                                          dict(sha256="other"), dict(calls=True), dict(reads=0))),
+                             ("live_server", (dict(user_json_absent=False), dict(user_json_absent=1))),
+                             ("renderer", (dict(profile_requests=True), dict(profile_requests=1),
+                                           dict(profile_requests=0), dict(requests=8),
+                                           dict(bytes=guest["renderer"]["bytes"] - 1)))):
+            for change in changes:
+                with self.subTest(key=key, change=change), self.assertRaises(ValueError):
+                    self.verify(guest | {key: guest[key] | change}, profile=PROFILE)
+        self.policy["bridge"] = ["setup:get"]
+        with self.assertRaises(ValueError):
+            self.verify(guest, profile=PROFILE)
+
+    def test_delivered_bridge_digests_are_exact_and_exclusive_to_v17(self):
+        with self.assertRaisesRegex(ValueError, "v16"):
+            self.verify(dict(self.guest, renderer=dict(self.guest["renderer"], bridge_sha256={})))
+        guest = self.first_run()
+        renderer = guest["renderer"]
+        digests = renderer.pop("bridge_sha256")
+        with self.assertRaisesRegex(ValueError, "digests"):
+            self.verify(guest, profile=PROFILE)
+        for channel in ("setup:get", "user:get", "user:set"):
+            renderer["bridge_sha256"] = digests | {channel: "0" * 64}
+            with self.subTest(channel=channel), self.assertRaisesRegex(ValueError, "digests"):
+                self.verify(guest, profile=PROFILE)
+
+    def test_first_run_must_be_empty_even_if_the_ordinary_call_matches(self):
+        guest = self.first_run()
+        for changed in (dict(name="a"), dict(about="a"), dict(pronouns="a"), dict(updatedAt=False),
+                        dict(updatedAt=0.0), dict(updatedAt=1), dict(extra="")):
+            text = json.dumps(json.loads(PROFILE) | changed, separators=(",", ":"))
+            guest["profile"]["value"] = text
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "empty first-run"):
+                self.verify(guest, profile=(text + "\n").encode())
+
+    def test_duplicate_profile_fields_cannot_be_hidden_by_json_decoding(self):
+        guest = self.first_run()
+        duplicate = PROFILE.replace(b'{"name":', b'{"name":"unexpected","name":')
+        guest["profile"]["value"] = duplicate.decode().rstrip()
+        with self.assertRaisesRegex(ValueError, "duplicate field"):
+            self.verify(guest, profile=duplicate)
+
+    def test_both_linux_posts_require_exact_values_types_and_body_digests(self):
+        replies = {}
+        for channel, default in (("setup:get", SETUP), ("user:get", PROFILE)):
+            body = b'{"ok":true,"result":' + default.rstrip() + b'}'
+            replies[channel] = dict(status=200, value=json.loads(default), body_sha256=sha256(body).hexdigest(),
+                                    body_bytes=len(body))
+        control = dict(user_json_absent=True, bridge=replies)
+        live.compare_bridge(control, SETUP, PROFILE)
+        for change in (dict(user_json_absent=1), dict(user_json_absent=False), dict(bridge={}),
+                       dict(bridge=replies | {"user:set": replies["user:get"]})):
+            with self.assertRaises(ValueError):
+                live.compare_bridge(control | change, SETUP, PROFILE)
+        for channel, reply in replies.items():
+            changed = dict(showOnStartup=1) if channel == "setup:get" else dict(reply["value"], updatedAt=False)
+            for change in (dict(value=changed), dict(status=403), dict(body_sha256="other"), dict(body_bytes=0)):
+                with self.subTest(channel=channel, change=change), self.assertRaises(ValueError):
+                    live.compare_bridge(dict(control, bridge=replies | {channel: reply | change}), SETUP, PROFILE)
 
     def test_order_is_a_permutation_after_index_and_counts_each_delivery_once(self):
         self.assertEqual(list(self.verify(self.guest)), self.order[1:])
