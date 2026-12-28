@@ -5,6 +5,7 @@
 from contextlib import ExitStack
 import fcntl
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import stat
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from a2e.probe_state import (INITIAL_BODY, INITIAL_STORE, MIGRATION_BODY, MIGRATION_STORE,
-                             StateGrant, _directory_entries)
+                             StateGrant, _desk_edits, _directory_entries)
 
 
 EXISTS = "file.exists"
@@ -1065,7 +1066,7 @@ class StateGrantTests(unittest.TestCase):
             grant.request(EXISTS, "/state/model-download-location")
 
     def engine_grant(self, scenario="engine"):
-        grant = self.relay_grant(scenario)
+        grant = scenario if isinstance(scenario, StateGrant) else self.relay_grant(scenario)
         self.relay_files(grant)
         for _ in range(3):
             with self.assertRaises(ValueError):
@@ -1313,7 +1314,7 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grant.surface_request(name)
 
-    def begin_layout(self):
+    def begin_layout(self, data=None):
         self.lambda_desktop = self.lambda_layout = True
         grant = self.index_grant("live")
         grant.index_snapshot("index.html", 2097152)
@@ -1323,7 +1324,9 @@ class StateGrantTests(unittest.TestCase):
             grant.settings_lock_held(self.settings_token)
             grant.request(EXISTS, "/state/" + path)
             self.http_response(grant)
-        data = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        return self.commit_request(grant, data or b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}')
+
+    def commit_request(self, grant, data):
         self.http_request(grant, "surface:commit-layout", data)
         grant.settings_lock_held(self.settings_token)
         ref = b"v1." + sha256(data).hexdigest().encode()
@@ -1339,8 +1342,8 @@ class StateGrantTests(unittest.TestCase):
         self.assertEqual(grant.catalog(PROBE, SETTINGS_PATH, root, name), "missing")
         return grant, data, ref, name, root
 
-    def publish_layout(self):
-        grant, data, ref, name, root = self.begin_layout()
+    def prepare_commit(self, request, prior=MIGRATION_STORE):
+        grant, data, ref, name, root = request
         path = self.state / SETTINGS / name
         for target, claimed, child, blob in ((SETTINGS_PATH, root, name, b"wrong"),
                                              (SETTINGS_PATH, "1:2", name, data),
@@ -1358,18 +1361,24 @@ class StateGrantTests(unittest.TestCase):
             grant.layout_evidence()
         grant.settings_lock_held(self.settings_token)
         fields = (b"co.antimatter.next", b"co.antimatter.next.settings", b"default", b"layout",
-                  b"preference", b"1", b"text", ref)
+                  b"preference", b"1" if prior == MIGRATION_STORE else b"2", b"text", ref)
         body = b"ADKS1\x02" + MIGRATION_BODY[6:] + b"".join(len(f).to_bytes(2, "little") + f for f in fields)
         store = body + sha256(body).hexdigest().encode()
         grant.settings_digest(body)
         grant.settings_digest(store)
         self.assertEqual(grant.request(PRIVATE, SETTINGS_PATH), (1, ""))
         self.assertEqual(grant.private_settings(STORE_PATH), (1, ""))
-        self.assertEqual(grant.read_settings(STORE_PATH, 262144), MIGRATION_STORE)
-        grant.settings_digest(MIGRATION_STORE)
-        for wrong, replace in ((store, False), (MIGRATION_STORE, True), (store[:-1], True)):
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), prior)
+        grant.settings_digest(prior)
+        for wrong, replace in ((store, False), (prior, True), (store[:-1], True)):
             with self.assertRaises(ValueError):
                 grant.write_settings(STORE_PATH, wrong, replace)
+        return store, path
+
+    def publish_layout(self, initial=None):
+        request = self.begin_layout(initial)
+        grant, data, ref, _, _ = request
+        store, path = self.prepare_commit(request)
         self.assertEqual(grant.write_settings(STORE_PATH, store, True), (1, ""))
         self.assertEqual(grant.layout_evidence()["sha256"], ref[3:].decode())
         with self.assertRaises(ValueError):
@@ -1383,6 +1392,129 @@ class StateGrantTests(unittest.TestCase):
         self.assertEqual((self.state / SETTINGS / "settings.bin").read_bytes(), store)
         self.first_launch.close()
         return grant, path, data
+
+    @staticmethod
+    def desk(name="Desk", active="desk-1", version=1):
+        model = dict(version=version, views=[dict(id="desk-1", name=name, lattice={"name": "Desk"},
+                                                 updatedAt=12345)], activeId=active)
+        encoded = json.dumps(model, separators=(",", ":"))
+        return json.dumps({"antimatter.lambda.views": encoded}, separators=(",", ":")).encode()
+
+    def test_edit_only_renames_the_active_outer_view(self):
+        self.assertEqual(_desk_edits(self.desk()), (self.desk("Plan"), self.desk("Old!")))
+        for invalid in (self.desk("Other"), self.desk(active="elsewhere"), self.desk(version=True),
+                        self.desk().replace(b'"{', b'"{ '), self.desk()[:-1] + b',"extra":0}', b"[]", b"{}"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _desk_edits(invalid)
+
+    def prepare_edit(self):
+        first, path, data = self.publish_layout(self.desk())
+        self.middle = self.enterContext(ExitStack())
+        grant = self.middle.enter_context(first.reopen(edit=True))
+        with self.assertRaises(ValueError):
+            grant.prepare_index(INDEX_SETUP, session=SESSION, fresh_profile=True, lambda_desktop=True,
+                                lambda_layout=True)
+        grant.prepare_index(INDEX_SETUP, session=SESSION[:1], fresh_profile=True, lambda_desktop=True,
+                            lambda_layout=True)
+        self.settings_token = self.lock_existing_settings(grant)
+        prior = (path.parent / "settings.bin").read_bytes()
+        grant.private_settings(STORE_PATH)
+        self.assertEqual(grant.read_settings(STORE_PATH, 262144), prior)
+        grant.settings_digest(prior[:-64])
+        grant.settings_digest(prior)
+        for _ in range(5):
+            grant.settings_lock_held(self.settings_token)
+        self.index_grant(grant)
+        grant.index_snapshot("index.html", 2097152)
+        self.http_response(grant)
+        self.http_request(grant)
+        grant.index_snapshot(SESSION[0], 2097152)
+        self.http_response(grant)
+        self.http_request(grant, "surface:get")
+        grant.settings_lock_held(self.settings_token)
+        grant.request(EXISTS, "/state/desktop-surface.json")
+        self.http_response(grant)
+        self.http_request(grant, "surface:open-layout")
+        grant.settings_lock_held(self.settings_token)
+        source = b"default/v1." + sha256(data).hexdigest().encode()
+        grant.settings_digest(source)
+        args = (SETTINGS_PATH, identity(path.parent), path.name, 921600)
+        self.assertEqual(grant.read_layout(*args)[0], data)
+        self.http_response(grant)
+        store, new = self.prepare_commit(self.commit_request(grant, self.desk("Plan")), prior)
+        with self.assertRaises(ValueError):
+            grant.open_removal(*args)
+        return grant, store, path, new, source, args
+
+    def open_obsolete(self):
+        grant, store, path, new, source, args = self.prepare_edit()
+        self.assertEqual(grant.write_settings(STORE_PATH, store, True), (1, ""))
+        grant.settings_digest(source)
+        for wrong in (("other", *args[1:]), (args[0], "bad", *args[2:]),
+                      (*args[:2], new.name, args[-1]), (*args[:3], 921601)):
+            with self.assertRaises(ValueError):
+                grant.open_removal(*wrong)
+        token = grant.open_removal(*args)
+        with self.assertRaises(ValueError):
+            grant.open_removal(*args)
+        with self.assertRaises(ValueError):
+            grant.unlink_layout(token + 1)
+        return grant, token, path, new, store
+
+    def test_one_edit_one_cleanup_and_a_read_only_conflict(self):
+        grant, token, old, new, store = self.open_obsolete()
+        self.assertEqual(grant.unlink_layout(token), SETTINGS_PATH + "/" + old.name)
+        self.assertFalse(old.exists())
+        with self.assertRaises(ValueError):
+            grant.unlink_layout(token)
+        self.http_response(grant)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        self.http_request(grant, "surface:commit-layout", self.desk("Old!"))
+        grant.settings_lock_held(self.settings_token)
+        with self.assertRaises(ValueError):
+            grant.settings_digest(self.desk("Old!"))
+        with self.assertRaises(ValueError):
+            grant.write_settings(STORE_PATH, store, True)
+        self.http_response(grant)
+        self.assertEqual(grant.settings_evidence()["published_sha256"], sha256(store).hexdigest())
+        self.assertEqual(grant.layout_evidence()["version"], 2)
+        self.assertEqual(list(new.parent.glob("layout-*")), [new])
+        self.middle.close()
+        with self.assertRaises(ValueError):
+            grant.reopen(edit=True)
+        with grant.reopen() as final:
+            final.prepare_index(INDEX_SETUP, session=[*SESSION, "assets/font-abcdefgh.ttf"],
+                                fresh_profile=True, lambda_desktop=True, lambda_layout=True)
+            self.assertEqual(final.restored_layout, self.desk("Plan"))
+            self.assertIsNone(final.edit_layouts)
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_interrupted_edit_keeps_the_first_reference_and_cannot_remove_its_blob(self):
+        grant, store, old, new, _, args = self.prepare_edit()
+        reference = old.parent / "settings.bin"
+        original = reference.read_bytes()
+        with patch("os.replace", side_effect=OSError("interrupted")):
+            self.assertEqual(grant.write_settings(STORE_PATH, store, True)[0], 0)
+        with self.assertRaises(ValueError):
+            grant.open_removal(*args)
+        self.assertEqual(reference.read_bytes(), original)
+        self.assertEqual(old.read_bytes(), self.desk())
+        self.assertEqual(new.read_bytes(), self.desk("Plan"))
+        self.middle.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_replacing_the_obsolete_name_invalidates_the_removal(self):
+        grant, token, old, new, _ = self.open_obsolete()
+        old.rename(old.with_name("moved"))
+        old.touch(mode=0o600)
+        old.write_bytes(self.desk())
+        with self.assertRaises(ValueError):
+            grant.unlink_layout(token)
+        self.assertEqual(old.read_bytes(), self.desk())
+        self.assertEqual(new.read_bytes(), self.desk("Plan"))
 
     def test_one_layout_is_reopened_by_generation_and_never_created_twice(self):
         grant, path, data = self.publish_layout()

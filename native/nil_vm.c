@@ -39,7 +39,7 @@ typedef struct {
 typedef struct {
     uint32_t depth, sp, used;
     uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received, slot;
-    int64_t listener;
+    int64_t listener, removal;
     uint32_t global_count, cells_used, cell_limit, send_state, turn, clients;
     Span current;
     Instruction *last;
@@ -247,12 +247,13 @@ static int binary(Machine *m, Instruction *ins, uint32_t op, Value a, Value b) {
     }
     if (!numeric(a) || !numeric(b)) return 0;
     int narrow = ins->argc == 1 && IS(ins->args[0],"i32");
+    int wide = ins->argc == 1 && IS(ins->args[0],"i64");
     if (narrow && (a.num < INT32_MIN || a.num > INT32_MAX || b.num < INT32_MIN || b.num > INT32_MAX)) return 0;
-    if (((op == OP_DIV) || (op == OP_MOD)) && ins->argc == 1 && (narrow || IS(ins->args[0],"i64"))) {
+    if (((op == OP_DIV) || (op == OP_MOD)) && (narrow || wide)) {
         if (!b.num || (a.num == (narrow ? INT32_MIN : INT64_MIN) && b.num == -1)) return 0;
         return push_integer(m, (op == OP_DIV) ? a.num / b.num : a.num % b.num);
     }
-    if (ins->argc == 1 && IS(ins->args[0],"i64") && a.kind == NIL_INT && b.kind == NIL_INT) {
+    if (wide && a.kind == NIL_INT && b.kind == NIL_INT) {
         if (op == OP_BIT_AND) return push_integer(m, a.num & b.num);
         int64_t product;
         if (op == OP_MUL) return !__builtin_mul_overflow(a.num,b.num,&product) && push_integer(m,product);
@@ -270,11 +271,11 @@ static int binary(Machine *m, Instruction *ins, uint32_t op, Value a, Value b) {
         }
     }
     if ((op == OP_ADD) || (op == OP_SUB)) {
-        if (ins->argc > 1 || (ins->argc && !IS(ins->args[0],"i64") && !IS(ins->args[0],"i32"))) return 0;
+        if (ins->argc && !wide && !narrow) return 0;
         int64_t n;
         if ((op == OP_ADD) ? __builtin_add_overflow(a.num, b.num, &n)
                           : __builtin_sub_overflow(a.num, b.num, &n)) return 0;
-        if (ins->argc && IS(ins->args[0],"i32") && (n < INT32_MIN || n > INT32_MAX)) return 0;
+        if (narrow && (n < INT32_MIN || n > INT32_MAX)) return 0;
         return push_integer(m, n);
     }
     if (ins->argc) return 0;
@@ -449,9 +450,6 @@ static int directory_entries(Machine *m, Span data, int64_t count, Value *out) {
  * Only a successful reply advances the cursor. The host also checks the
  * interleaved profile operations, socket endpoints and exact HTTP bytes. */
 enum { NO_TOKEN, LISTENER, PEER };
-/* A static snapshot, a completed request or an actual restored layout
- * may be sent. A pending commit or restore is never a send permit. */
-enum { NEED_SNAPSHOT, COMMIT_PENDING, REOPEN_PENDING, SNAPSHOT_READY, POST_READY, RESTORED };
 enum { NEW_TOKEN = 3, LISTENER_READY, PEER_READY, ADDRESS, RECEIVE_COUNT, RECEIVED_TEXT, SEND_COUNT };
 typedef struct { uint8_t op, token, reply; } SocketStep;
 static const SocketStep health_steps[] = {
@@ -498,7 +496,8 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
         /* Only a live browser may reorder the assets. Pin the selection
          * here so later controller messages cannot switch the snapshot. */
         m->slot = PROBE_LIVE ? page->session.slot : m->turn;
-        if (m->slot >= m->clients || (!m->turn && m->slot)) return 0;
+        if (m->slot >= m->clients || (!m->turn && m->slot) ||
+            (PROBE_LIVE == PROBE_EDIT && m->slot != m->turn)) return 0;
         uint32_t bit = 1u << m->slot;
         if (m->served & bit) return 0;
         /* Each POST requires every preceding POST slot. Static files
@@ -506,10 +505,9 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
          * that exceeds the two read requests' limit. */
         if (bit & PROBE_NETWORK->post_mask) {
             if ((PROBE_NETWORK->post_mask & (bit - 1) & ~m->served) ||
-                (n > 256 && bit != PROBE_NETWORK->commit_bit) ||
+                (n > 256 && !(bit & PROBE_NETWORK->long_posts)) ||
                 n < 17 || !IS(((Span){reply,17}),"POST /api/bridge ")) return 0;
-            m->send_state = bit == PROBE_NETWORK->commit_bit ? COMMIT_PENDING :
-                            bit == PROBE_NETWORK->reopen_bit ? REOPEN_PENDING : POST_READY;
+            m->send_state = PROBE_NETWORK->initial[m->slot - PROBE_BINDINGS->clients];
         } else if (n > 128 || (PROBE_LIVE >= PROBE_LAMBDA &&
                    (n < 5 || !IS(((Span){page->text,5}),"GET /")))) return 0;
         m->served |= bit;
@@ -585,7 +583,9 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     X("net.close", PROBE_NET_CLOSE, 1, PROBE_HEALTH, 0) \
     X("file.read_rooted_snapshot", PROBE_INDEX_SNAPSHOT, 3, PROBE_INDEX, 0) \
     X("file.create_verified_rooted_file", PROBE_CREATE, 5, PROBE_SESSION, 0) \
-    X("file.read_verified_rooted_snapshot_with_permissions", PROBE_RESTORE, 4, PROBE_SESSION, 0)
+    X("file.read_verified_rooted_snapshot_with_permissions", PROBE_RESTORE, 4, PROBE_SESSION, 0) \
+    X("file.rooted_stage_removal_open", PROBE_REMOVE, 4, PROBE_SESSION, 0) \
+    X("file.rooted_stage_unlink_file", PROBE_UNLINK, 1, PROBE_SESSION, 0)
 #define SERVICE_NAME(name, op, count, mode, desktop) name "\0"
         static const char names[] __attribute__((aligned(1))) = SERVICES(SERVICE_NAME);
 #undef SERVICE_NAME
@@ -612,7 +612,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     enum { NUMBER, FLAG, SCALAR, TEXT, DIRECTORY, SEARCH, BYTES, LIST, SNAPSHOT, RESTORE };
     static const uint8_t results[] = {
         [PROBE_MKDIR] = FLAG, [PROBE_PRIVATE] = FLAG, [PROBE_WRITE] = FLAG, [PROBE_REGULAR] = FLAG,
-        [PROBE_HELD] = FLAG, [PROBE_CREATE] = FLAG,
+        [PROBE_HELD] = FLAG, [PROBE_CREATE] = FLAG, [PROBE_UNLINK] = FLAG,
         [PROBE_EXISTS] = SCALAR, [PROBE_EXECUTABLE] = SCALAR, [PROBE_NOW] = SCALAR,
         [PROBE_PEER] = TEXT, [PROBE_GOT] = TEXT, [PROBE_TEXT] = TEXT, [PROBE_RANDOM] = TEXT,
         [PROBE_PATH] = TEXT, [PROBE_BYTES] = TEXT, [PROBE_DIGEST] = TEXT,
@@ -681,6 +681,12 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         }
     } else if (op == PROBE_DIGEST) {
         if (!bytes_text(m,args[0],&text)) return 0;
+    } else if (op == PROBE_UNLINK) {
+        /* The editor must replace the settings before opening the old
+         * blob. Only that one positive removal token can be consumed. */
+        if (m->send_state != UNLINK_PENDING || args[0].kind != NIL_INT || args[0].num != m->removal) return 0;
+        first = m->removal;
+        m->send_state = POST_READY;
     } else if (op >= PROBE_CREATE || op == PROBE_WRITE || op == PROBE_SEARCH || (op >= PROBE_PATH && op <= PROBE_SNAPSHOT)) {
         /* Join the text fields by byte length. A search carries pattern
          * and input, followed separately by the signed offset and flag. */
@@ -696,12 +702,16 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             if (m->send_state != COMMIT_PENDING ||
                 args[4].kind != NIL_BOOL || args[4].num || args[3].kind != ARRAY ||
                 !bytes_text(m,args[3],&text) || text.n - 1 >= LAYOUT_BYTES) return 0;
-            m->send_state = POST_READY;
+            m->send_state = PROBE_LIVE == PROBE_EDIT ? STORE_PENDING : POST_READY;
             second = args[1].length;
             third = args[2].length;
         } else if (op == PROBE_WRITE) {
             if (args[2].kind != NIL_BOOL || !bytes_text(m,args[1],&text)) return 0;
             second = args[2].num;
+            if (PROBE_LIVE == PROBE_EDIT) {
+                if (m->send_state != STORE_PENDING || !second) return 0;
+                m->send_state = REMOVE_PENDING;
+            }
         } else if (op == PROBE_SEARCH) {
             if (args[2].kind != NIL_INT || args[3].kind != NIL_BOOL) return 0;
             second = args[2].num;
@@ -711,7 +721,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             if (count == 4) {
                 if (args[3].kind != NIL_INT) return 0;
                 third = args[3].num;
-                if (op == PROBE_RESTORE && (m->send_state != REOPEN_PENDING || third != 921600)) return 0;
+                if (op >= PROBE_RESTORE && (third != 921600 ||
+                    m->send_state != (op == PROBE_RESTORE ? REOPEN_PENDING : REMOVE_PENDING))) return 0;
             }
         }
         text = (Span){m->strings+start,m->used-start};
@@ -828,6 +839,14 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             m->send_state = NEED_SNAPSHOT;
         }
     }
+    if (op == PROBE_REMOVE) {
+        m->removal = page->first;
+        if (state != 2 || m->removal <= 0) return 0;
+        m->send_state = UNLINK_PENDING;
+    }
+    /* A failed publication or retirement never advances the edit. */
+    if (PROBE_LIVE == PROBE_EDIT && (op == PROBE_CREATE || op == PROBE_WRITE || op == PROBE_UNLINK) &&
+        (state != 2 || page->first != 1)) return 0;
     if (op == PROBE_LISTEN && state != 3 && (!loopback || page->first <= 0)) return 0;
     /* The fresh profile authorizes only an absent idle snapshot. */
     if (op == PROBE_SNAPSHOT && state != 3) return 0;
@@ -928,8 +947,12 @@ static int bytes_text(Machine *m, Value v, Span *out) {
     return 1;
 }
 
-static int signature(const Span *a, const char *name, uint32_t count, const char *result) {
-    return a[2].n == 1 && a[2].p[0] == '0' + count && IS(a[1],name) && IS(a[3],result);
+/* Store each single-digit arity, name and return type together in
+ * the read-only pool. Check the full name before using its byte length
+ * to locate the return type. */
+#define signature(a,name,count,result) matches_signature(a, #count name "\0" result)
+static int matches_signature(const Span *a, const char *spec) {
+    return a[2].n == 1 && a[2].p[0] == spec[0] && IS(a[1],spec+1) && IS(a[3],spec+2+a[1].n);
 }
 
 static int interop(Machine *m, Instruction *ins, uint32_t available) {

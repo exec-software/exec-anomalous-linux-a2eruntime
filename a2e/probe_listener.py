@@ -213,10 +213,10 @@ class HealthListener(Listener):
 
     def _receive(self):
         # The SDK asks for 65536 bytes. Only the fixed request may be delivered.
-        data = self._peer.recv(128)
+        data = self._peer.recv(len(self._request) + 1)
         if data != self._request:
             raise ValueError("unexpected health request bytes")
-        self._received = data.decode("ascii")
+        self._received = data.decode("utf-8")
         return len(data)
 
     def _transfer_asset(self, payload):
@@ -245,10 +245,12 @@ class HealthListener(Listener):
                 written -= len(chunk)
         return data
 
+    def _response_limit(self):
+        return (2 << 20) + 1024 if self.asset else 1024 if self.index is None else 2816
+
     def _send_response(self, payload):
         expected = b"antimatter-next" if self.index is None else self.index
-        limit = (2 << 20) + 1024 if self.asset else 1024 if self.index is None else 2816
-        if not 0 < len(payload) <= limit:
+        if not 0 < len(payload) <= self._response_limit():
             raise ValueError("invalid or partial health response")
         if self.asset:
             data = self._transfer_asset(payload)
@@ -297,8 +299,11 @@ class HealthListener(Listener):
         self.complete = self._remaining == 0
         # A failed close must not expose the next snapshot to the guest.
         if self.session and not self.complete:
-            self._select(*next(self._pending))
+            self._advance()
         return 1
+
+    def _advance(self):
+        self._select(*next(self._pending))
 
     def exchange(self, op, first, second, payload):
         """Check one network message after the listener's first watch."""

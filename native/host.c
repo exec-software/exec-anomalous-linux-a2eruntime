@@ -225,7 +225,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
+    int live = argc > 2 && !strcmp(argv[1], "--layout-edit-probe-fd") ? PROBE_EDIT :
+               argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
                argc > 2 && !strcmp(argv[1], "--layout-probe-fd") ? PROBE_LAYOUT :
                argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
                argc > 2 && !strcmp(argv[1], "--live-probe-fd");
@@ -326,7 +327,7 @@ int main(int argc, char **argv) {
              * selector is read from the control page on each request. */
             memcpy(PROBE_BINDINGS, &PROBE_PAGE->session.bindings, sizeof *PROBE_BINDINGS);
             unsigned clients = session ? PROBE_BINDINGS->clients : 1;
-            if (session && (clients < 2 || clients > SESSION_CLIENTS ||
+            if (session && (clients < 2 || clients > SESSION_CLIENTS || (live == PROBE_EDIT && clients != 2) ||
                             memcmp(PROBE_BINDINGS->names[0], "index.html", 11))) refuse("bad renderer session");
             const char *previous = NULL;
             for (unsigned i = session ? 1 : 0; i < clients; ++i) {
@@ -351,11 +352,15 @@ int main(int argc, char **argv) {
         PROBE_WIDE_LOCALS = wide_health || wide_movie;
         PROBE_LIVE = live;
         unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
-        unsigned posts = live == PROBE_LAYOUT ? SURFACE_POSTS : live >= PROBE_LAMBDA ? 2 : 0;
-        *PROBE_NETWORK = (ProbeNetwork){gets + posts, ((1u << posts) - 1u) << gets,
-                                        live == PROBE_LAYOUT ? LAYOUT_REQUEST : posts ? 256 : 128,
-                                        live == PROBE_LAYOUT ? 1u << (gets + 2) : 0,
-                                        live == PROBE_REOPEN ? 1u << (gets + 1) : 0};
+        unsigned posts = live == PROBE_EDIT ? EDIT_POSTS : live == PROBE_LAYOUT ? SURFACE_POSTS :
+                         live >= PROBE_LAMBDA ? 2 : 0;
+        unsigned post_mask = ((1u << posts) - 1u) << gets;
+        *PROBE_NETWORK = (ProbeNetwork){
+            .clients = gets + posts, .post_mask = post_mask,
+            .receive_limit = posts > 2 ? LAYOUT_REQUEST : posts ? 256 : 128,
+            .long_posts = post_mask & (3u << (gets + 2)),
+            .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
+        };
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }

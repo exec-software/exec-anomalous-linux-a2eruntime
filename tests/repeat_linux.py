@@ -30,10 +30,12 @@ SURFACE_FILES = ["/state/desktop-surface.json", "/state/lambda-layout.json"]
 COMMIT = "surface:commit-layout"
 COMMITTED = b'{"ok":true,"result":1}'
 OPEN_LAYOUT = "surface:open-layout"
+EDITED = b'{"ok":true,"result":2}'
+CONFLICT = b'{"ok":true,"result":null}'
 
 
-def layout_evidence(data):
-    """Derive the only admissible initial layout path from the browser's compact UTF-8 values."""
+def layout_evidence(data, version=1):
+    """Derive the only admissible layout path from the browser's compact UTF-8 values."""
     if type(data) is not bytes or not 0 < len(data) <= 3072:
         raise ValueError("Expected a bounded Lambda layout")
     values = json.loads(data.decode("utf-8"))
@@ -43,24 +45,47 @@ def layout_evidence(data):
         raise ValueError("Expected one compact Lambda views string")
     digest = sha256(data).hexdigest()
     key = sha256(("default/v1." + digest).encode()).hexdigest()
-    return dict(version=1, path=f"/state/dimension-settings/layout-{key}.json",
+    return dict(version=version, path=f"/state/dimension-settings/layout-{key}.json",
                 bytes=len(data), sha256=digest, mode=0o600)
 
 
-def layout_store(data=None):
+def layout_store(data=None, version=1):
     """Encode the fresh migration and, after a commit, its versioned default/layout reference."""
     prefix = (b"co.antimatter.next", b"co.antimatter.next.settings")
     records = [(*prefix, b"migration", b"legacy-profile", b"preference", b"1", b"text", b"default")]
     if data is not None:
         reference = b"v1." + sha256(data).hexdigest().encode("ascii")
-        records.append((*prefix, b"default", b"layout", b"preference", b"1", b"text", reference))
+        records.append((*prefix, b"default", b"layout", b"preference", str(version).encode("ascii"), b"text", reference))
     body = b"ADKS1" + bytes([len(records)]) + b"".join(
         len(field).to_bytes(2, "little") + field for record in records for field in record)
     return body + sha256(body).hexdigest().encode("ascii")
 
 
-def reopened_body(layout):
-    return b'{"ok":true,"result":{"version":1,"values":' + layout + b'}}'
+def reopened_body(layout, version=1):
+    return b'{"ok":true,"result":{"version":' + str(version).encode("ascii") + b',"values":' + layout + b'}}'
+
+
+def edited_layout(layout, *, stale=False):
+    """Derive both version-one submissions from the original WebView's active desk."""
+    layout_evidence(layout)
+    key = "antimatter.lambda.views"
+    state = json.loads(json.loads(layout)[key])
+    if (type(state) is not dict or type(state.get("version")) is not int or state["version"] != 1
+            or type(state.get("views")) is not list or len(state["views"]) != 1):
+        raise ValueError("Expected a single Lambda desk")
+    desk = state["views"][0]
+    if (type(desk) is not dict or desk.get("name") != "Desk" or type(desk.get("id")) is not str
+            or not desk["id"] or desk["id"] != state.get("activeId")):
+        raise ValueError("Expected the active default desk")
+
+    def encode():
+        packed = json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return json.dumps({key: packed}, ensure_ascii=False, separators=(",", ":")).encode()
+
+    if encode() != layout:
+        raise ValueError("Expected canonical Lambda desk JSON")
+    desk["name"] = "Old!" if stale else "Plan"
+    return encode()
 
 
 def _snapshot(path):
@@ -227,16 +252,19 @@ def _wire_receipt(client_port, request, response, body):
             "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _surface_exchange(port, name, *, layout=None, reopen=False):
+def _surface_exchange(port, name, *, layout=None, reopen=False, version=1, stale=False):
     args, limit = None, 1024
+    if version not in (1, 2) or stale and (version != 2 or name != COMMIT):
+        raise ValueError("Unexpected Lambda version or conflict")
     if reopen:
         if name != OPEN_LAYOUT or layout is None:
             raise ValueError("Expected Lambda layout read-back")
         layout_evidence(layout)
-        expected, limit = reopened_body(layout), 4096
+        expected, limit = reopened_body(layout, version), 4096
     elif name == COMMIT and layout is not None:
         layout_evidence(layout)
-        args, expected = [json.loads(layout), 0], COMMITTED
+        args = [json.loads(layout), version - 1]
+        expected = CONFLICT if stale else EDITED if version == 2 else COMMITTED
     elif name in SURFACE_BODIES:
         expected = SURFACE_BODIES[name]
     else:
@@ -271,8 +299,34 @@ def _exchange(port, *, index=None, asset=None, live=False):
     return _wire_receipt(client_port, request, response, body)
 
 
+def _private_layout(root, layout, version):
+    """Check the whole default layout publication, including retirement of the previous blob."""
+    evidence = layout_evidence(layout, version)
+    blob = root / evidence["path"].lstrip("/")
+    store = _snapshot(blob.parent / "settings.bin")
+    if (list(blob.parent.glob("layout-*.json")) != [blob]
+            or blob.lstat().st_mode != (stat.S_IFREG | 0o600) or blob.read_bytes() != layout
+            or store[2] != (stat.S_IFREG | 0o600) or store[-1] != layout_store(layout, version)):
+        raise ValueError("Linux saved a different layout or settings reference")
+    return blob, store, _snapshot(blob)
+
+
+def _edit_layout(root, port, layout):
+    """Submit two competing edits against version one, observing both files after each response."""
+    _, old, _ = _private_layout(root, layout, 1)
+    updated = edited_layout(layout)
+    success = _surface_exchange(port, COMMIT, layout=updated, version=2)
+    blob, store, generation = _private_layout(root, updated, 2)
+    if old[:2] == store[:2]:
+        raise ValueError("Linux did not replace the first settings generation")
+    stale = _surface_exchange(port, COMMIT, layout=edited_layout(layout, stale=True), version=2, stale=True)
+    if _private_layout(root, updated, 2) != (blob, store, generation):
+        raise ValueError("Linux changed state during a stale commit")
+    return success, stale
+
+
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
-         lambda_desktop=False, layout=None, reopen=False):
+         lambda_desktop=False, layout=None, reopen=False, edit=False, version=1):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -326,14 +380,18 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                     before = _snapshot(store)
                     if before[-1] != layout_store() or any(folder.glob("layout-*.json")):
                         raise ValueError("Linux layout was not fresh before the first commit")
-                exchanges.append(_surface_exchange(port, name, layout=layout, reopen=reopen and name == OPEN_LAYOUT))
+                exchanges.append(_surface_exchange(port, name, layout=layout, version=version,
+                                                   reopen=reopen and name == OPEN_LAYOUT))
                 if name == COMMIT and (_snapshot(store)[:2] == before[:2] or store.read_bytes() != layout_store(layout)):
                     raise ValueError("Linux did not replace the settings reference")
                 _require_no_profile(root, lambda_desktop)
             else:
                 exchanges.append(_exchange(port, index=body, asset=name, **options))
+        if edit:
+            exchanges.extend(_edit_layout(root, port, layout))
+            _require_no_profile(root, lambda_desktop)
         result = {"pid": process.pid, "port": port, "exchanges": exchanges}
-        if first_run_profile:
+        if first_run_profile and not edit:
             _require_no_profile(root, lambda_desktop)
             result["bridge"] = {}
             for channel in ("setup:get", "user:get"):
@@ -350,8 +408,8 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 
 
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
-                lambda_desktop=False, layout=None, reopen_members=None):
-    """Replay each browser order on the same profile, reopening any layout on a second server."""
+                lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False):
+    """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
     if lambda_desktop and not first_run_profile:
@@ -365,6 +423,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
+    if lambda_edit:
+        updated = edited_layout(layout)
+        phases = ("fresh", "edit", "restart")
     if asset is not None or members is not None or live:
         _targets(asset, static, live=live)
         if setup is None:
@@ -391,16 +452,27 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
         for phase, port in zip(phases, ports, strict=True):
+            data, version, order = layout, 1, members
             mode = "--renderer-worker" if setup is not None else "--worker"
-            if layout is not None:
-                mode = "--layout-worker" if phase == "fresh" else "--reopen-worker"
+            if phase == "edit":
+                mode, order = "--edit-worker", [min(static), *SURFACE_BODIES]
+                old_blob, old_store, old_generation = _private_layout(root, layout, 1)
+                if old_store != saved or snapshots.pop(old_blob) != old_generation:
+                    raise ValueError("Linux layout changed before the edit")
+            elif phase == "restart" and lambda_edit:
+                mode, order, data, version = "--edited-worker", reopen_members, updated, 2
+            elif layout is not None:
+                if phase == "fresh":
+                    mode = "--layout-worker"
+                else:
+                    mode, order = "--reopen-worker", reopen_members
             elif first_run_profile:
                 mode = "--lambda-worker" if lambda_desktop else "--profile-worker"
             elif members is not None:
                 mode = "--live-worker" if live else "--session-worker"
             command = [sys.executable, "-I", "-B", Path(__file__).resolve(), mode, linux, str(port)]
             if members is not None:
-                command.extend(reopen_members if mode == "--reopen-worker" else members)
+                command.extend(order)
             elif asset is not None:
                 command.append(asset)
             # Keep generated view IDs and the layout outside the process argument list.
@@ -408,7 +480,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             worker = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
                                       stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                output, diagnostics = worker.communicate(input=layout, timeout=130)
+                output, diagnostics = worker.communicate(input=data, timeout=130)
             except BaseException:
                 try:
                     os.killpg(worker.pid, signal.SIGKILL)
@@ -434,18 +506,17 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 if lambda_desktop:
                     result["surface_files_absent"] = SURFACE_FILES.copy()
             if layout is not None:
-                evidence = layout_evidence(layout)
-                blob = root / evidence["path"].lstrip("/")
-                if (list(settings.parent.glob("layout-*.json")) != [blob]
-                        or blob.lstat().st_mode != (stat.S_IFREG | 0o600) or blob.read_bytes() != layout
-                        or generation[2] != (stat.S_IFREG | 0o600) or published != layout_store(layout)):
-                    raise ValueError("Linux saved a different layout or settings reference")
-                result["layout"] = dict(evidence, modified_ms=blob.stat().st_mtime_ns // 1_000_000)
-                if phase == "fresh":
-                    snapshots.update({blob: _snapshot(blob), seed: _snapshot(seed)})
+                if phase == "edit":
+                    data, version = updated, 2
+                blob, store, current = _private_layout(root, data, version)
+                if generation != store or phase == "edit" and store[:2] == saved[:2]:
+                    raise ValueError("Unexpected Linux settings generation")
+                result["layout"] = dict(layout_evidence(data, version), modified_ms=current[3] // 1_000_000)
+                if phase in ("fresh", "edit"):
+                    snapshots.update({blob: current, seed: _snapshot(seed)})
             runs.append({"phase": phase, **result,
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
-            if phase == "fresh":
+            if phase in ("fresh", "edit"):
                 saved = generation
             elif not published or generation != saved:
                 raise ValueError("Linux did not retain the fresh settings after restart")
@@ -453,10 +524,11 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker"):
+    if len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,
-                              layout=sys.stdin.buffer.read(3073), reopen=sys.argv[1] == "--reopen-worker")))
+                              layout=sys.stdin.buffer.read(3073), reopen=sys.argv[1] != "--layout-worker",
+                              edit=sys.argv[1] == "--edit-worker", version=2 if sys.argv[1] == "--edited-worker" else 1)))
     elif len(sys.argv) >= 5 and sys.argv[1] in ("--session-worker", "--live-worker", "--profile-worker", "--lambda-worker"):
         mode = sys.argv[1]
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],

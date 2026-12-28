@@ -11,7 +11,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from a2e.probe_live import LiveRenderer
+from a2e.probe_live import EditListener, LiveRenderer
 from test_probe_renderer import request, setup_request
 
 
@@ -40,7 +40,7 @@ def start(listener):
     return handle
 
 
-def exchange(listener, name, *, bad=None, commit=None, restored=None):
+def exchange(listener, name, *, bad=None, commit=None, restored=None, result=b'1'):
     def net(op, first=0, second=0, payload=b""):
         value, error = listener.exchange("net." + op, first, second, payload)
         if error:
@@ -67,7 +67,7 @@ def exchange(listener, name, *, bad=None, commit=None, restored=None):
         expected = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
                     f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n"
                     f"Connection: close\r\n\r\n{data.decode()}")
-        body, mime = (b'{"ok":true,"result":1}' if commit else SURFACE[name]), "application/json"
+        body, mime = (b'{"ok":true,"result":' + result + b'}' if commit else SURFACE[name]), "application/json"
         if restored:
             body = b'{"ok":true,"result":{"version":1,"values":' + restored + b'}}'
     else:
@@ -86,6 +86,31 @@ def exchange(listener, name, *, bad=None, commit=None, restored=None):
 
 
 class LiveTests(unittest.TestCase):
+    def test_scripted_client_requires_version_two_then_null_on_the_same_server(self):
+        layout = b'{"views":"' + b"x" * 1800 + b'Desk"}'
+        edits = tuple(layout.replace(b"Desk", name) for name in (b"Plan", b"Old!"))
+        for first, second in ((b"2", b"null"), (b"1", b"null"), (b"2", b"3")):
+            with self.subTest(first=first, second=second), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = EditListener(reservation, FILES, SCRIPT, layout, edits)
+                try:
+                    start(client)
+                    for name in ("index.html", SCRIPT, "surface:get"):
+                        exchange(client, name)
+                    exchange(client, "surface:open-layout", restored=layout)
+                    for blob, result, expected in zip(edits, (first, second), (b"2", b"null")):
+                        data = b'{"channel":"surface:commit-layout","args":[' + blob + b',1]}'
+                        if result != expected:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, "surface:commit-layout", commit=data, result=result)
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, "surface:commit-layout", commit=data, result=result)
+                    else:
+                        self.assertTrue(client.complete)
+                finally:
+                    client.close()
+
     def test_browser_order_setup_and_exact_guest_headers(self):
         first = Event()
         resume = Event()

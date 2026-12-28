@@ -228,6 +228,31 @@ class LiveWebViewTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify(first, False)
 
+    def test_v20_requires_the_reviewed_server_edit_and_version_two_on_the_final_desktop(self):
+        again = self.lambda_guest()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v20"
+        edit = dict(clients=6, waits=12, expected_version=1, commits=2, member=SCRIPT, name="Plan", stale_name="Old!")
+        self.policy.update(clients=7, edit=edit, layout=dict(expected_version=0, max_bytes=3072, commits=1,
+                           reopen=dict(clients=6, waits=12, response_limit=4096, read_limit=921600)))
+        self.policy["guest_bridge"]["channels"].append(linux.COMMIT)
+        self.policy["guest_bridge"]["max_bytes"] = 4096
+        data = b'{"antimatter.lambda.views":"Plan"}'
+        again["renderer"]["bytes"] += len(data) - 2
+
+        def verify():
+            return live.check_desktop(again, dict(sha256="image"), self.report, FILES, SETUP,
+                                      PORT, profile=PROFILE, layout=data, reopen=True)
+
+        self.assertEqual(verify()[linux.OPEN_LAYOUT], b'{"ok":true,"result":{"version":2,"values":' + data + b'}}')
+        for change in (dict(commits=1), dict(member=CSS), dict(expected_version=True), dict(name="Desk"),
+                       dict(stale_name="Plan"), dict(clients=7), dict(waits=14), dict(extra=True)):
+            self.policy["edit"] = edit | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        del self.policy["edit"]
+        with self.assertRaises(ValueError):
+            verify()
+
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",
                          path="/state/dimension-settings", value="12:34", error="")
@@ -243,6 +268,25 @@ class LiveWebViewTests(unittest.TestCase):
                        dict(anpg=dict(monotonic_ms=[36, 41, 42, 43]))):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 live.check_restart(first, dict(second, live_server=second["live_server"] | change))
+
+    def test_edit_must_follow_first_shutdown_and_publish_the_only_generation_seen_after_restart(self):
+        directory = dict(operation="file.inspect_verified_rooted_directory",
+                         path="/state/dimension-settings", value="12:34", error="")
+        first = deepcopy(self.guest)
+        first["live_server"].update(services=[directory], layout=dict(path="old"), settings=dict(digest="one"))
+        second = deepcopy(first)
+        second["anpg"]["monotonic_ms"] = [51, 52, 53, 80]
+        second["live_server"].update(anpg=dict(monotonic_ms=[50, 52, 54, 70]),
+                                     layout=dict(path="new"), settings=dict(digest="two"))
+        edit = dict(second["live_server"], anpg=dict(monotonic_ms=[40, 42, 44, 46]))
+        live.check_restart(dict(first, edit=edit), second)
+        for change in (dict(services=[dict(directory, value="12:35")]), dict(layout=dict(path="old")),
+                       dict(settings=dict(digest="one")), dict(anpg=dict(monotonic_ms=[36, 42, 44, 46])),
+                       dict(anpg=dict(monotonic_ms=[40, 42, 44, 51]))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                live.check_restart(dict(first, edit=edit | change), second)
+        with self.assertRaises(ValueError):
+            live.check_restart(dict(first, edit=edit), dict(second, live_server=first["live_server"]))
 
     def test_surface_posts_can_be_interleaved_but_never_substitute_for_files(self):
         guest = self.lambda_guest()

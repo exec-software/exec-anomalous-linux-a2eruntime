@@ -96,6 +96,10 @@ def probe_edition(role, timed=False, loopback=False, startup=False, catalog=Fals
                                  "nil::std::core::Result<bool,text>"))
         calls.append(instruction("INTEROP_CALL", "intrinsic", "file.read_verified_rooted_snapshot_with_permissions",
                                  "4", "nil::std::core::Result<nil::std::io::FileSnapshotWithPermissions,text>"))
+        calls.append(instruction("INTEROP_CALL", "intrinsic", "file.rooted_stage_removal_open", "4",
+                                 "nil::std::core::Result<i64,text>"))
+        calls.append(instruction("INTEROP_CALL", "intrinsic", "file.rooted_stage_unlink_file", "1",
+                                 "nil::std::core::Result<bool,text>"))
     functions = word(1) + function("main", *calls, instruction("RET"))
     return image(4 if server else 3, 2 if server else 0, {2: functions})
 
@@ -1400,10 +1404,11 @@ class SignedTests(unittest.TestCase):
                          clients=clients, wait=dict(policy["live"]["wait"], count=2 * clients))
             static = dict(policy, live=scope)
             surface = self.lambda_policy(static)
-            for candidate, posts in ((static, 0), (surface, 2), (self.layout_policy(surface), 3)):
+            layout = self.layout_policy(surface)
+            for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
-                options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3)
+                options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3, lambda_edit="edit" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1496,19 +1501,25 @@ class SignedTests(unittest.TestCase):
                                                          "file.read_verified_rooted_snapshot_with_permissions"])
         return dict(surface, schema="a2e.linux.probe.v19", live=live, operations=operations)
 
-    def test_only_v19_requires_both_declared_server_layout_operations(self):
-        _, profile, _ = self.install_profile()
-        previous = self.lambda_policy(profile)
-        policy = self.layout_policy(previous)
-        create = "file.create_verified_rooted_file"
-        read = "file.read_verified_rooted_snapshot_with_permissions"
+    @staticmethod
+    def edit_policy(layout):
+        previous = layout["live"]
+        edit = dict(clients=6, waits=12, member=previous["members"][0], expected_version=1,
+                    commits=2, name="Plan", stale_name="Old!")
+        operations = dict(layout["operations"], server=[*layout["operations"]["server"],
+                                                        "file.rooted_stage_removal_open",
+                                                        "file.rooted_stage_unlink_file"])
+        return dict(layout, schema="a2e.linux.probe.v20", live=dict(previous, edit=edit), operations=operations)
+
+    def assert_server_operations(self, previous, policy):
+        first, second = policy["operations"]["server"][-2:]
         ops = previous["operations"]
-        for appended in ([], [create], [read], [read, create], [create, read, read]):
+        for appended in ([], [first], [second], [second, first], [first, second, second]):
             self.report["linux_probe"] = dict(policy, operations=dict(ops, server=[*ops["server"], *appended]))
             with self.subTest(appended=appended), self.assertRaisesRegex(ValueError, "operations or descriptor"):
                 re.admit(self.signed(), self.public)
         server = self.report["roles"]["server"]
-        for op in (create, read):
+        for op in (first, second):
             self.assertNotIn(op, ops["server"])
             for changed in (dict(previous, operations=dict(ops, server=[*ops["server"], op])),
                             dict(policy, operations=dict(policy["operations"], desktop=[*ops["desktop"], op]))):
@@ -1522,6 +1533,41 @@ class SignedTests(unittest.TestCase):
                 self.report["linux_probe"] = policy
                 with self.assertRaisesRegex(ValueError, "outside edition inventory"):
                     re.admit(self.signed(), self.public)
+
+    def test_layout_and_edit_each_require_their_own_pair_of_server_operations(self):
+        _, profile, _ = self.install_profile()
+        surface = self.lambda_policy(profile)
+        layout = self.layout_policy(surface)
+        self.assert_server_operations(surface, layout)
+        self.assert_server_operations(layout, self.edit_policy(layout))
+
+    def test_v20_pins_the_middle_server_requests_and_both_names(self):
+        _, profile, renderer = self.install_profile()
+        layout = self.layout_policy(self.lambda_policy(profile))
+        policy = self.report["linux_probe"] = self.edit_policy(layout)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], lambda_edit=True)
+        with self.assertRaisesRegex(ValueError, "Lambda edit requires Lambda layout"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], lambda_edit=True)
+        edit = live["edit"]
+        changes = [{k: v for k, v in edit.items() if k != key} for key in edit]
+        changes.extend(dict(edit, **{key: value}) for key, value in (
+            ("clients", 7), ("waits", 12.0), ("waits", 10), ("member", "index.html"),
+            ("member", live["members"][1]), ("expected_version", True), ("expected_version", 2),
+            ("commits", 1), ("commits", 3), ("name", "Desk"), ("stale_name", "Plan"), ("extra", True)))
+        for changed in [layout["live"], *(dict(live, edit=value) for value in changes)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(edit=changed.get("edit")):
+                with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], lambda_edit=True)
+        self.report["linux_probe"] = dict(layout, live=live)
+        with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], lambda_layout=True)
 
     def test_v19_requires_a_second_launch_with_two_reads_and_no_second_commit(self):
         _, profile, renderer = self.install_profile()
@@ -1852,6 +1898,10 @@ class SignedTests(unittest.TestCase):
             layout = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(layout, self.layout_policy(surface))
             check_live(stage / re.DATA / "renderer", layout["live"], session["session"], lambda_layout=True)
+            install_probe(stage, self.report, lambda_edit=True)
+            edit = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(edit, self.edit_policy(layout))
+            check_live(stage / re.DATA / "renderer", edit["live"], session["session"], lambda_edit=True)
         self.assertEqual(index["schema"], "a2e.linux.probe.v13")
         self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))

@@ -12,6 +12,7 @@ programs feed two launch paths.
 | Load the renderer in the v16 test | Linux server provides the comparison responses | Both guest entry points run in A2E with a Linux WebView and a setup-only bridge |
 | Select Lambda in the v18 test | A fresh server handles both desktop reads | The guest server dispatches both POSTs and the controller provides setup and profile defaults |
 | Save and restart in the v19 test | Two launches share a disposable profile | The first guest stores one layout and the second reopens it under new locks |
+| Edit and restart in the v20 test | The server accepts a rename and returns null for a stale save | The guest retires the old file and a new WebView loads version 2 |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -44,6 +45,8 @@ the setup wizard using the server edition's own empty profile.
 The v18 probe selects Lambda and opens its fresh layout through the
 running guest server. V18 refuses the first automatic layout save.
 V19 lets the guest publish the initial desk and restore it after restart.
+V20 exercises a subsequent edit and a conflicting save on a separate
+guest server between two WebView launches.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -68,8 +71,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [one persistent renderer session](docs/adr/0023-renderer-session.md),
 [live WebView requests](docs/adr/0024-live-renderer.md),
 [the first-run profile](docs/adr/0025-first-run-profile.md),
-[the Lambda desktop](docs/adr/0026-lambda-desktop.md)
-and [layout persistence](docs/adr/0027-lambda-persistence.md).
+[the Lambda desktop](docs/adr/0026-lambda-desktop.md),
+[layout persistence](docs/adr/0027-lambda-persistence.md)
+and [versioned layout edits](docs/adr/0028-lambda-edit.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -373,8 +377,34 @@ Inspect `guest.live_server.layout` and `guest.reopen.live_server.layout`
 for the matching file digest, version, mode and modification time.
 The generated desk ID can differ between runs. Both guest launches
 work without the Linux NIL interpreter. The profile lasts only for this
-test. Saving subsequent changes, wizard edits and general workspace access
-remain separate work.
+test. For a change to an existing desk, use the v20 comparison below.
+
+## Compare a layout edit and a stale save
+
+Start with the same Linux build in a fresh pair directory. Use the
+application edition that includes the first-run profile accessor.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --lambda-edit
+python3 -B tests/check_live.py --lambda-edit "$PAIR" > "$PAIR/edit.json"
+```
+
+1. The WebView creates its first desk. Both guest processes exit.
+2. A new guest server opens the same private profile. A scripted
+   loopback client reads version 1 and renames the active view from
+   ‘Desk’ to ‘Plan’. The guest returns version 2. A second submission
+   named ‘Old!’ still expects version 1. The guest returns JSON null
+   and leaves the saved files alone.
+3. After that server exits, a new guest desktop and server load ‘Plan’
+   at version 2. The test checks the complete layout, including the
+   original generated ID, timestamp and nested lattice.
+
+The reference run compares 22, 6 and 21 full HTTP responses with three
+Linux server processes. Inspect `guest.edit.services` for the two POSTs
+and the retirement of the old file. Compare `guest.edit.layout` with
+`guest.reopen.live_server.layout` and the corresponding settings records.
+The rename uses the application bridge. The test does not automate
+pointer input, complete setup or open an existing user profile.
 
 ## Execute a function without the Linux VM
 

@@ -39,6 +39,9 @@ SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
 PERMISSIONS = "nil::std::io::FileSnapshotWithPermissions"
 PERMISSIONS_RESULT = f"nil::std::core::Result<{PERMISSIONS},text>"
 LAYOUT_NAME = b"lambda-layout.json"
+REMOVE_OPEN = "file.rooted_stage_removal_open"
+UNLINK = "file.rooted_stage_unlink_file"
+REMOVAL_TOKEN = (1 << 50) + 7
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -163,6 +166,32 @@ def layout_snapshot(data):
                     1701234567890, data + sha256(data).hexdigest().encode())
 
 
+def removal_open(limit=921600, result=INT_RESULT):
+    return [*layout_read(limit)[:-1], service(REMOVE_OPEN, 4, result)]
+
+
+def unlink(token=REMOVAL_TOKEN):
+    return [op("PUSH_CONST", str(token)), service(UNLINK, 1)]
+
+
+def edit_turns():
+    """A read, one replacement and a conflicting large POST on the same listener."""
+    restore = browser_turn(3, bridge_post("surface:open-layout"))
+    restore.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+    edit = browser_turn(4, bridge_post("surface:commit-layout", 4096))
+    edit[-3:-3] = [
+        (layout_create(1), layout_creation(1)),
+        (write(True), Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), 1, value=1)),
+        (removal_open(), Exchange(REMOVE_OPEN, ROOT + IDENTITY + LAYOUT_NAME, len(ROOT), len(IDENTITY),
+                                  921600, REMOVAL_TOKEN)),
+        (unlink(), Exchange(UNLINK, first=REMOVAL_TOKEN, value=1)),
+    ]
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) +
+            browser_turn(2, bridge_post()) + restore + edit +
+            browser_turn(5, bridge_post("surface:commit-layout", 4096)))
+
+
 def health_program(turn):
     body, replies = [], []
     for instructions, exchange in turn:
@@ -273,7 +302,7 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        session = mode in ("session", "live", "lambda", "layout", "layout-reopen")
+        session = mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit")
         asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
@@ -547,7 +576,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
         padding = op("LABEL", "pad")
         for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
-                               ("layout-reopen", 10240)):
+                               ("layout-reopen", 10240), ("layout-edit", 10240)):
             with self.subTest(mode=mode):
                 # The return instruction is appended by edition().
                 body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
@@ -700,7 +729,7 @@ class CatalogGateTests(unittest.TestCase):
             checksum = [*array_bytes(size), service("checksum.sha256_hex", 1, TEXT_RESULT),
                         op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
             reply = Exchange("checksum.sha256_hex", data, data=digest.encode())
-            for mode in ("layout", "layout-reopen"):
+            for mode in ("layout", "layout-reopen", "layout-edit"):
                 self.assertEqual(self.invoke(checksum, reply, mode=mode, kind="text"), digest)
             self.invoke(checksum, mode="lambda", failure=15)
         self.invoke([*array_bytes(3073), service("checksum.sha256_hex", 1, TEXT_RESULT)], mode="layout", failure=15)
@@ -746,6 +775,56 @@ class CatalogGateTests(unittest.TestCase):
         short, received = health_program(sequence)
         self.invoke(short, *received, mode="layout-reopen", corrupt=choose_slots(0, 2, 3, 4), failure=15)
 
+    def test_edit_session_replaces_once_and_handles_a_second_long_post(self):
+        body, replies = health_program(edit_turns())
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received"), op("STRLEN")], *replies,
+                                     mode="layout-edit", corrupt=choose_slots(*range(6))), 4096)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="layout-edit",
+                    corrupt=choose_slots(*range(6)), failure=15)
+        self.invoke(body, mode="layout-edit", role="desktop", denied="startup requires server role")
+        self.invoke(body, mode="layout-edit", asset_name=None, denied="bad Linux probe channel")
+        for names in ((b"index.html",), (b"index.html", ASSET_NAME, FONT_NAME)):
+            self.invoke(body, mode="layout-edit", session_names=names, denied="bad renderer session")
+        # The browser modes can reorder assets. The scripted edit cannot
+        # skip past its one static member, even for a valid first POST.
+        out_of_order = browser_turn(0, b"GET /", ("index", b"index.html")) + browser_turn(1, bridge_post())[:13]
+        body, replies = health_program(out_of_order)
+        self.invoke(body, *replies, mode="layout-edit", corrupt=choose_slots(0, 2), failure=15)
+
+    def test_edit_requires_creation_replacement_then_one_matching_removal(self):
+        turns = edit_turns()
+        remove = next(i for i, (_, row) in enumerate(turns) if row.target == REMOVE_OPEN)
+        send = net_call("send_some", PEER - 4, "large", 0)
+        for offset, attempts in (
+            (-2, [write(True), removal_open(), unlink()]),
+            (-1, [write(False), removal_open(), send]),
+            (0, [layout_create(1), write(True), removal_open(921599), removal_open(result=BOOL_RESULT), unlink(), send]),
+            (1, [removal_open(), unlink(REMOVAL_TOKEN + 1), send]),
+            (2, [unlink(), removal_open()]),
+            # No second write, open or unlink is available on the stale request.
+            (len(turns) - remove - 3, [layout_create(1), write(True), removal_open(), unlink()]),
+        ):
+            body, replies = health_program(turns[:remove + offset])
+            for call in attempts:
+                with self.subTest(offset=offset, call=call[-1]):
+                    self.invoke([*body, *call], *replies, mode="layout-edit", corrupt=choose_slots(*range(6)), failure=15)
+        first, replies = health_program(committed_turns()[:-3])
+        self.invoke([*first, *removal_open()], *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for mode in ("layout", "layout-reopen", "lambda", "session", "live"):
+            for call in (removal_open(), unlink()):
+                self.invoke(call, mode=mode, failure=15)
+
+    def test_edit_rejects_unsuccessful_publication_or_cleanup(self):
+        turns = edit_turns()
+        for i, (call, row) in enumerate(turns):
+            if row.target not in (probe.LAYOUT_CREATE, probe.WRITE, REMOVE_OPEN, UNLINK):
+                continue
+            body, replies = health_program(turns[:i])
+            for bad in (replace(row, value=0), replace(row, value=-1), replace(row, value=0, data=b"failure", status=3)):
+                with self.subTest(target=row.target, status=bad.status, value=bad.value):
+                    self.invoke([*body, *call], *replies, bad, mode="layout-edit",
+                                corrupt=choose_slots(*range(5)), failure=15)
+
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
         for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
@@ -762,7 +841,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_session_service_count_includes_non_network_operations(self):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
-        for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit"):
             self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
             self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
@@ -880,7 +959,7 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("layout-reopen", 1920, 288), ("layout", 1920, 288),
+        for mode, count, limit in (("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
                                     ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
                                    ("asset", 192, 288),
                                    ("index", 192, 288), ("repeat", 192, 288),
@@ -1114,7 +1193,7 @@ class CatalogGateTests(unittest.TestCase):
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
                             ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
-                            ("layout-reopen", 51200)):
+                            ("layout-reopen", 51200), ("layout-edit", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -1131,7 +1210,7 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
                             ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
-                            ("layout-reopen", 3276800)):
+                            ("layout-reopen", 3276800), ("layout-edit", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -1142,7 +1221,7 @@ class CatalogGateTests(unittest.TestCase):
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
         for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
                             ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
-                            ("layout-reopen", 32768)):
+                            ("layout-reopen", 32768), ("layout-edit", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
