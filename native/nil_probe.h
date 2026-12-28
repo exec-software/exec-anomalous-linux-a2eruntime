@@ -21,9 +21,15 @@ enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_INDEX_SNAPSHOT };
 enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128, REPEAT_SAMPLES = 192 };
 enum { PROBE_BASIC = 1, PROBE_TIMED, PROBE_LOOPBACK, PROBE_STARTUP, PROBE_CATALOG, PROBE_SETTINGS,
-       PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX };
+       PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX, PROBE_ASSET };
+/* Only asset probes map a fixed-size transfer area immediately below the
+ * interpreter constants. No change to the ordinary task or control page. */
+enum { ASSET_BYTES = 2u << 20, ASSET_RESPONSE = ASSET_BYTES + 1024,
+       ASSET_MAPPING = ASSET_BYTES + 4096, ASSET_NAME = 68 };
+#define ASSET_BASE (VM_RO_BASE - ASSET_MAPPING)
+#define ASSET_DATA ((uint8_t *)(uintptr_t)ASSET_BASE)
 static inline uint32_t probe_clock_limit(uint32_t mode) {
-    if (mode == PROBE_REPEAT || mode == PROBE_INDEX) return REPEAT_SAMPLES;
+    if (mode == PROBE_REPEAT || mode == PROBE_INDEX || mode == PROBE_ASSET) return REPEAT_SAMPLES;
     return mode == PROBE_HEALTH ? HEALTH_SAMPLES : mode == PROBE_MOVIE ? MOVIE_SAMPLES : CLOCK_SAMPLES;
 }
 typedef struct {

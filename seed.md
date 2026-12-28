@@ -83,8 +83,12 @@ the complete HTTP responses matched the paired Linux interpreter.
 [ADR 0020](docs/adr/0020-signed-renderer-index.md) covers the v13
 `index` and `index-reopen` probes. With a private setup file seeded by
 the signed server, the complete response to `GET /` matched Linux on
-both launches. Next compare dependent assets and first-run setup
-creation before connecting the guest desktop to the guest server.
+both launches. [ADR 0022](docs/adr/0022-signed-renderer-assets.md) adds
+the v14 `asset` and `asset-reopen` probes. Each direct script and
+stylesheet gets its own comparison with Linux. Next exercise the
+index and dependencies on one persistent listener, including the
+cached setup decision, before connecting the guest desktop. First-run
+setup creation is still separate.
 Keep the standalone smoke test, mixed run and hosted workflow separate.
 
 ## What remains

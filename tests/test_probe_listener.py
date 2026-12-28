@@ -220,6 +220,37 @@ class HealthListenerTests(unittest.TestCase):
         header = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nX-Pad: ".encode()
         return header.ljust(size - len(body) - 4, b"x") + b"\r\n\r\n" + body
 
+    def test_asset_response_crosses_socket_buffers_and_closes_at_eof(self):
+        name = "assets/main-A3b57_1Z.js"
+        body = bytes(range(256)) * 8192
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n"
+                b"Content-Length: 2097152\r\nX-Pad: ")
+        reply = head.ljust(1020, b"x") + b"\r\n\r\n" + body
+        _, listener, peer = self.receive(self.new_listener(index=body, asset=name), path="/" + name)
+        listener._peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+        self.assertEqual(listener.exchange("net.send_some", peer, 0, reply), (len(reply), ""))
+        self.assertEqual(listener.response["sha256"], sha256(reply).hexdigest())
+        self.assertEqual(listener.response["body_sha256"], sha256(body).hexdigest())
+        listener.exchange("net.unwatch", peer, 0, b"")
+        listener.exchange("net.close", peer, 0, b"")
+        self.assertTrue(listener.complete)
+
+    def test_asset_selection_and_mime_are_exact(self):
+        name = "assets/main-A3b57_1Z.css"
+        for target in ("../" + name, "/" + name, name + "?v=2", "assets/x.js", "assets/" + "x" * 50 + name[7:]):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.new_listener(index=b"x", asset=target)
+        for body in (None, b"", b"x" * (2097152 + 1)):
+            with self.assertRaises(ValueError):
+                self.new_listener(index=body, asset=name)
+        _, listener, peer = self.receive(self.new_listener(index=b"x", asset=name), path="/" + name)
+        bad = (b"HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\n"
+               b"Content-Length: 1\r\n\r\nx")
+        with self.assertRaisesRegex(ValueError, "content type"):
+            listener.exchange("net.send_some", peer, 0, bad)
+        with self.assertRaises(ValueError):
+            listener.exchange("net.send_some", peer, 0, bad.replace(b"javascript", b"css"))
+
     def test_index_inclusive_limits_and_close_after_one_client(self):
         for index, size in ((b"x", 128), (b"y" * 2048, 2816)):
             with self.subTest(size=size):

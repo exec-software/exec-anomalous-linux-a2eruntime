@@ -31,7 +31,8 @@ _SETTINGS_LOCK = "settings.lock"
 _SETTINGS_FILE = "settings.bin"
 _STORE_PATH = _SETTINGS_PATH + "/" + _SETTINGS_FILE
 _WRITE_ERROR = "file.write_bytes_durable: "
-_INDEX_SCENARIOS = ("index", "index-reopen")
+_ASSET_SCENARIOS = ("asset", "asset-reopen")
+_INDEX_SCENARIOS = ("index", "index-reopen", *_ASSET_SCENARIOS)
 _REPEAT_SCENARIOS = ("repeat", "repeat-reopen")
 _HEALTH_SCENARIOS = ("health", "health-reopen", *_REPEAT_SCENARIOS, *_INDEX_SCENARIOS)
 _MOVIE_SCENARIOS = ("movie", "movie-reopen", *_HEALTH_SCENARIOS)
@@ -277,6 +278,8 @@ class StateGrant:
         self._relay_step = None
         self._final_queries = 0
         self._setup = None
+        self._member = "index.html"
+        self._renderer_steps = _INDEX_STEPS
 
     @property
     def locked(self):
@@ -352,13 +355,22 @@ class StateGrant:
         child = StateGrant(self._parent, self._scenario + "-reopen")
         child._restart, self._handoff = self._handoff, None
         child._setup = self._setup
+        child._member = self._member
         return child
 
-    def prepare_index(self, setup):
+    def prepare_index(self, setup, *, asset=None):
         """Seed the signed default once. The guest can only test its existence."""
         if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
+        if self._scenario in _ASSET_SCENARIOS:
+            if not asset or (self._restart is not None and self._member != asset):
+                raise ValueError("missing or changed renderer asset")
+            self._member = asset
+            self._renderer_steps = tuple((op, "/renderer/" + asset if op == "file.read_rooted_snapshot" else path)
+                                         for op, path in _INDEX_STEPS)
+        elif asset is not None:
+            raise ValueError("unexpected renderer asset")
         if self._restart is None:
             self._mkdir(self._resources)
             fd = os.open("setup.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
@@ -718,7 +730,7 @@ class StateGrant:
 
     def _engine_steps(self):
         if self._scenario in _INDEX_SCENARIOS:
-            return _INDEX_STEPS
+            return self._renderer_steps
         if self._scenario in _REPEAT_SCENARIOS:
             return _REPEAT_STEPS
         if self._scenario in _HEALTH_SCENARIOS:
@@ -743,7 +755,7 @@ class StateGrant:
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
-        elif path in ("/state/setup.json", "/renderer/index.html"):
+        elif path == "/state/setup.json" or op == "file.read_rooted_snapshot":
             self._startup_identity()
             self._verify_setup()
             value = 0
@@ -781,10 +793,10 @@ class StateGrant:
         return value, ""
 
     def index_snapshot(self, child, limit):
-        if (self._scenario not in _INDEX_SCENARIOS or child != "index.html" or
+        if (self._scenario not in _INDEX_SCENARIOS or child != self._member or
                 type(limit) is not int or limit != 2097152):
             raise ValueError("unexpected renderer snapshot")
-        self._relay_request("file.read_rooted_snapshot", "/renderer/index.html")
+        self._relay_request("file.read_rooted_snapshot", "/renderer/" + child)
 
     def movie_event(self, op):
         if self._scenario not in _MOVIE_SCENARIOS or (op != "std_time.now" and not op.startswith("net.")):

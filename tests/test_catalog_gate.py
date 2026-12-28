@@ -38,6 +38,8 @@ SNAPSHOT = "nil::std::io::FileSnapshot"
 SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
+ASSET_NAME = b"assets/main-AbCd_123.js"
+ASSET = bytes(range(256)) * 8192
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,11 @@ def index_reply():
                     data=INDEX + sha256(INDEX).hexdigest().encode())
 
 
+def asset_reply():
+    return Exchange(probe.INDEX_READ, ASSET_NAME, first=2097152, value=1700000000000,
+                    data=ASSET + sha256(ASSET).hexdigest().encode())
+
+
 def entropy(size):
     return [op("PUSH_CONST", str(size)), service("random.hex", 1, TEXT_RESULT)]
 
@@ -156,7 +163,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
-              "renderer": b"/renderer", "index": b"index.html", "header": HEADER,
+              "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
@@ -180,7 +187,7 @@ class CatalogGateTests(unittest.TestCase):
         build_loader(root, root, bytes(160), vm=True)
 
     def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
-               denied=None, corrupt=None, types=None, helpers=(), clocks=None):
+               denied=None, corrupt=None, types=None, helpers=(), clocks=None, asset_name=ASSET_NAME):
         root = self.root
         raw = edition(body, kind, types=types, helpers=helpers)
         packed = compress(raw)
@@ -191,14 +198,19 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        with probe.memory_file("catalog-test") as fd, mmap.mmap(fd, 4096) as page:
+        asset = mode == "asset" and asset_name is not None
+        length = probe.ASSET_CHANNEL if asset else 4096
+        bulk = probe.ASSET_OFFSET if asset else probe.BULK
+        with probe.memory_file("catalog-test", asset=asset) as fd, mmap.mmap(fd, length) as page:
+            if asset:
+                page[probe.BULK:probe.BULK + len(asset_name) + 1] = asset_name + b"\0"
             cmd = [root / "bin/a2e-nil"]
             if mode:
                 cmd.extend(("--probe-fd" if mode == "basic" else f"--{mode}-probe-fd", str(fd)))
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health", "repeat", "index"):
+            if mode in ("health", "wide-health", "repeat", "index", "asset"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -217,12 +229,12 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        start = probe.BULK if mode == "index" and exchange.target == "net.send_some" else 32
+                        start = bulk if mode in ("index", "asset") and exchange.target == "net.send_some" else 32
                         self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
-                        start = probe.BULK if exchange.target == probe.INDEX_READ else 32
-                        self.assertLessEqual(len(data), 2816 if start == probe.BULK else 1024)
+                        start = bulk if exchange.target == probe.INDEX_READ else 32
+                        self.assertLessEqual(len(data), length - bulk if start == bulk else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
                         page[start:start+len(data)] = data
                         if corrupt:
@@ -338,6 +350,58 @@ class CatalogGateTests(unittest.TestCase):
         self.invoke([*body, *net_call("wait", 100)], *transcript, mode="index", failure=15)
         self.invoke(body, *replies, index_reply(), replace(sent, value=2815), mode="index", failure=15)
 
+    def test_asset_copies_full_snapshot_before_reusing_transfer_area_for_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # A full 2 MiB snapshot includes all byte values. The outgoing header
+        # overwrites its first 1024 bytes, and body bytes overwrite the digest.
+        read = [*before, *index_read(name="asset"), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+                op("STORE_LOCAL", "snapshot")]
+        content = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64")]
+        send = [*content, op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        body = [clock, op("POP")] * 192 + [
+            *read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "large"), *send, op("POP"), *after]
+        sent = Exchange("net.send_some", b"x" * 1024 + ASSET, first=PEER, value=2098176)
+        transcript = [*replies, asset_reply(), sent, *closed]
+        self.assertEqual(self.invoke([*body, *content, op("PUSH_CONST", "255"), service("text.byte_at", 2, "i64")],
+                                     *transcript, mode="asset", clocks=192), 255)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "sha256")],
+                                     *transcript, mode="asset", kind="text"), sha256(ASSET).hexdigest())
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="asset", failure=15)
+        self.invoke(body, *replies, asset_reply(), replace(sent, value=sent.value - 1), mode="asset", failure=15)
+        self.invoke([*read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "oversize"), *send],
+                    *replies, asset_reply(), mode="asset", failure=15)
+
+    def test_asset_requires_a_bound_name_and_an_exact_transfer_channel(self):
+        self.invoke(index_read(name="asset"), mode="asset", role="desktop", denied="startup requires server role")
+        self.invoke(index_read(name="asset"), mode="asset", asset_name=None, denied="bad Linux probe channel")
+        for name in (b"", b"assets/", b"index.html", b"assets/../x.js", b"assets/a/b.js",
+                     b"assets/a\\b.js", b"assets/" + b"x" * 62):
+            with self.subTest(name=name):
+                self.invoke(index_read(name="asset"), mode="asset", asset_name=name, denied="bad asset transfer")
+        before, replies = health_program(health_turn()[:17])
+        for name in (ASSET_NAME + b"x", ASSET_NAME[:-1], b"assets/main-XbCd_123.js"):
+            with self.subTest(name=name):
+                self.invoke([*before, *index_read(name="asset")], *replies, mode="asset", asset_name=name, failure=15)
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="index", failure=15)
+        self.invoke([*before, *index_read()], *replies, mode="asset", failure=15)
+
+    def test_asset_requires_one_bounded_snapshot_before_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        read = index_read(name="asset")
+        self.invoke(read, mode="asset", failure=15)
+        for call in (index_read(root="root", name="asset"), index_read(name="asset", limit=2048),
+                     index_read(name="asset", result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="asset", failure=15)
+        good = asset_reply()
+        self.invoke([*before, *read, op("POP"), *read], *replies, good, mode="asset", failure=15)
+        for bad in (replace(good, value=0), replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=ASSET + b"g" * 64)):
+            self.invoke([*before, *read], *replies, bad, mode="asset", failure=15)
+
     def test_index_requires_one_exact_snapshot_between_ready_drain_and_send(self):
         turn = health_turn()
         before, replies = health_program(turn[:17])
@@ -417,7 +481,7 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("index", 192, 288), ("repeat", 192, 288),
+        for mode, count, limit in (("asset", 192, 288), ("index", 192, 288), ("repeat", 192, 288),
                                    ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
@@ -646,7 +710,7 @@ class CatalogGateTests(unittest.TestCase):
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
-                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240)):
+                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -661,16 +725,16 @@ class CatalogGateTests(unittest.TestCase):
                     op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680)):
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
 
-    def test_index_reserves_extra_cells_only_for_its_own_launch(self):
+    def test_only_renderer_probes_reserve_extra_cells(self):
         def array(size):
             return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
-        for mode, cells in (("repeat", 8192), ("index", 10240)):
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

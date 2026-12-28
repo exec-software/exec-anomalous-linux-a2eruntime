@@ -5,8 +5,10 @@
 from hashlib import sha256
 from itertools import count
 import os
+import re
 import select
 import socket
+import time
 
 
 # Keep guest handles distinct from Linux file descriptors and state lock tokens.
@@ -99,14 +101,18 @@ class Listener:
 class HealthListener(Listener):
     """Serve one or two sequential fixed requests on the same private listener."""
 
-    def __init__(self, reservation, *, clients=1, index=None):
+    def __init__(self, reservation, *, clients=1, index=None, asset=None):
         super().__init__(reservation)
         if type(clients) is not int or clients not in (1, 2):
             raise ValueError("invalid health client count")
-        if index is not None and (clients != 1 or type(index) is not bytes or not 0 < len(index) <= 2048):
-            raise ValueError("invalid renderer index")
-        self.index = index
-        path = "/" if index is not None else "/healthz"
+        if asset is not None and (index is None or type(asset) is not str or len(asset) > 68 or
+                                  not re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset)):
+            raise ValueError("invalid renderer asset")
+        maximum = 2 << 20 if asset else 2048
+        if index is not None and (clients != 1 or type(index) is not bytes or not 0 < len(index) <= maximum):
+            raise ValueError("invalid renderer index or asset")
+        self.index, self.asset = index, asset
+        path = "/" + (asset or "") if index is not None else "/healthz"
         self._remaining = clients
         self._client = self._peer = self._token = self._received = None
         self._step = 0
@@ -184,12 +190,43 @@ class HealthListener(Listener):
         self._received = data.decode("ascii")
         return len(data)
 
+    def _transfer_asset(self, payload):
+        """Drain the private client between nonblocking writes of a single guest response."""
+        data = bytearray()
+        remaining = memoryview(payload)
+        deadline = time.monotonic() + 3
+        while remaining:
+            if time.monotonic() >= deadline:
+                raise ValueError("renderer response timed out")
+            # Drain each accepted prefix before offering more. Neither endpoint
+            # needs enough kernel buffer space for the entire response.
+            try:
+                written = self._peer.send(remaining[:65536])
+            except BlockingIOError:
+                select.select([], [self._peer], [], 0.05)
+                continue
+            if written <= 0:
+                raise ValueError("renderer write made no progress")
+            remaining = remaining[written:]
+            while written:
+                chunk = self._client.recv(written)
+                if not chunk or time.monotonic() >= deadline:
+                    raise ValueError("incomplete renderer response")
+                data.extend(chunk)
+                written -= len(chunk)
+        return data
+
     def _send_response(self, payload):
         expected = b"antimatter-next" if self.index is None else self.index
-        limit = 1024 if self.index is None else 2816
-        if not 0 < len(payload) <= limit or self._peer.send(payload) != len(payload):
+        limit = (2 << 20) + 1024 if self.asset else 1024 if self.index is None else 2816
+        if not 0 < len(payload) <= limit:
             raise ValueError("invalid or partial health response")
-        data = bytearray()
+        if self.asset:
+            data = self._transfer_asset(payload)
+        else:
+            if self._peer.send(payload) != len(payload):
+                raise ValueError("invalid or partial health response")
+            data = bytearray()
         while len(data) < len(payload):
             chunk = self._client.recv(len(payload) - len(data))
             if not chunk:
@@ -203,6 +240,11 @@ class HealthListener(Listener):
                 or lengths != [str(len(expected)).encode("ascii")] or body != expected
                 or any(h.lower().startswith(b"transfer-encoding:") for h in headers)):
             raise ValueError("unexpected health response")
+        if self.asset:
+            mime = b"text/javascript" if self.asset.endswith(".js") else b"text/css"
+            types = [h.partition(b":")[2].strip() for h in headers if h.partition(b":")[0].lower() == b"content-type"]
+            if types != [mime + b"; charset=utf-8"]:
+                raise ValueError("wrong renderer content type")
         self.response = dict(status=int(status.split()[1]), sha256=sha256(data).hexdigest(),
                              body_sha256=sha256(body).hexdigest(), body_bytes=len(body))
         return len(data)

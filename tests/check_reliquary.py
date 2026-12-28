@@ -5,9 +5,11 @@
 
 import argparse
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
@@ -27,6 +29,40 @@ def require(condition, message):
 
 def file_digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def check_assets(renderer, policy, index):
+    """Derive the allowlist from the projected HTML independently of the launcher."""
+    names = set()
+
+    class References(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if tag == "script" and (fields.get("type") or "").lower() == "module" and "src" in fields:
+                path, ext = fields["src"], ".js"
+            elif tag == "link" and (fields.get("rel") or "").lower() in ("modulepreload", "stylesheet"):
+                path = fields.get("href")
+                ext = ".js" if fields["rel"].lower() == "modulepreload" else ".css"
+            else:
+                return
+            require(len(fields) == len(attrs) and path and len(path) <= 69 and path.endswith(ext)
+                    and re.fullmatch(r"/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(js|css)", path),
+                    "unexpected renderer URL")
+            names.add(path[1:])
+
+    parser = References()
+    parser.feed((renderer / "index.html").read_text(encoding="utf-8"))
+    parser.close()
+    require(1 <= len(names) <= 32, "invalid renderer asset count")
+    for name in names:
+        path = renderer / name
+        require(path.is_file() and 0 < path.stat().st_size <= 2097152, f"invalid renderer asset: {name}")
+    expected = dict(index, fixtures=["asset", "asset-reopen"], members=sorted(names),
+                    text_limit=6291456, request={"method": "GET", "max_bytes": 128},
+                    snapshot={"max_bytes": 2097152, "read_limit": 2097152, "modified_ms": 1700000000000},
+                    response={"status": 200, "max_bytes": 2098176})
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer asset policy")
 
 
 def check_resources(root):
@@ -97,7 +133,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 14)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 15)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -106,6 +142,7 @@ def check(bundle, scratch):
         require(("health" in policy) == (revision >= 10), "wrong health scope")
         require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
         require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
+        require(("asset" in policy) == (revision >= 14), "wrong renderer asset scope")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -282,6 +319,13 @@ def check(bundle, scratch):
     if policy and revision >= 13:
         require(0 < (extracted / "share/antimatter/renderer/index.html").stat().st_size <= 2048,
                 "renderer index outside signed probe limit")
+    if policy and revision >= 14:
+        check_assets(extracted / "share/antimatter/renderer", policy["asset"], index)
+        member = policy["asset"]["members"][0]
+        for args in (("server", "asset"), ("desktop", "asset", member),
+                     ("server", "asset-reopen", "index.html"), ("server", "index", member),
+                     ("server", "asset", member, member)):
+            invoke(cli, "probe", renamed, *args, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -367,6 +411,7 @@ def check(bundle, scratch):
         trace.unlink()
         require(not reached.exists() and not any(temporary.iterdir()), "probe leaked a launch or projection")
 
+    member = policy["asset"]["members"][0] if policy and revision >= 14 else "assets/main-abcdefgh.js"
     candidate = scratch / "candidate.re"
     destination = scratch / "must not be published"
 
@@ -386,6 +431,8 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "health"), ("probe", candidate, "server", "health-reopen"),
                      ("probe", candidate, "server", "repeat"), ("probe", candidate, "server", "repeat-reopen"),
                      ("probe", candidate, "server", "index"), ("probe", candidate, "server", "index-reopen"),
+                     ("probe", candidate, "server", "asset", member),
+                     ("probe", candidate, "server", "asset-reopen", member),
                      ("probe", candidate, "desktop", "paired")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")

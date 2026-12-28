@@ -544,12 +544,12 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
-    def repeat_report(self, *, renderer_index=False):
+    def repeat_report(self, *, renderer_index=False, asset_members=None):
         policy = reliquary.probe_policy("", b"", listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
                                         pattern=sha256(b"pattern").hexdigest(), engine=True,
                                         movie=True, health=True, wide=True, repeat=True,
-                                        renderer_index=renderer_index)
+                                        renderer_index=renderer_index, asset_members=asset_members)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -611,6 +611,22 @@ class ProbeTests(unittest.TestCase):
                     isolate.assert_not_called()
                     start.assert_not_called()
 
+    def test_asset_requires_one_selected_projection_and_signed_limits(self):
+        name = "assets/main-abcdefgh.js"
+        good = {name: b"script"}
+        cases = [(None, {}), ({}, {}), ({"index.html": b"x"}, {}), ({"assets/other-abcdefgh.js": b"x"}, {}),
+                 ({**good, "index.html": b"x"}, {}), ({name: b"x" * 2097153}, {}), ({name: b""}, {}),
+                 (good, {"text_limit": 6291457}), (good, {"step_limit": 327681}), (good, {"fixtures": []})]
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True, asset_members=[name])
+            report["linux_probe"]["asset"].update(change)
+            for scenario in ("asset", "asset-reopen"):
+                with self.subTest(change=change, scenario=scenario), patch.object(probe, "private_loopback") as isolate:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+
     def test_v13_only_invokes_setup_and_selects_index_switch_for_index(self):
         for scenario, switch in (("health", "--wide-health-probe-fd"), ("repeat", "--repeat-probe-fd"),
                                  ("index", "--index-probe-fd"), ("index-reopen", "--index-probe-fd")):
@@ -628,7 +644,7 @@ class ProbeTests(unittest.TestCase):
                     setup.assert_called_once()
                     self.assertIs(setup.call_args.kwargs["index"], True)
                     controller = probe.StateGrant.return_value.__enter__.return_value
-                    controller.prepare_index.assert_called_once_with(b"{}\n")
+                    controller.prepare_index.assert_called_once_with(b"{}\n", asset=None)
                 else:
                     setup.assert_not_called()
 

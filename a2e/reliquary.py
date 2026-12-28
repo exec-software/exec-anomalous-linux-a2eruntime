@@ -5,7 +5,9 @@
 
 import json
 import os
+import re
 from hashlib import sha256
+from html.parser import HTMLParser
 from pathlib import Path
 import shutil
 import signal
@@ -127,12 +129,53 @@ INDEX_POLICY = {
                  "read_limit": 2097152, "modified_ms": 1700000000000},
     "response": {"status": 200, "max_bytes": 2816},
 }
+ASSET_POLICY = dict(
+    INDEX_POLICY, fixtures=["asset", "asset-reopen"], text_limit=6291456,
+    request={"method": "GET", "max_bytes": 128},
+    snapshot={"max_bytes": 2097152, "read_limit": 2097152, "modified_ms": 1700000000000},
+    response={"status": 200, "max_bytes": 2098176},
+)
 PAIRED_SERVER = {"execution": "linux-hosted-nil", "role": "server",
                  "network": "private-loopback", "profile": "disposable"}
 # Pin the actual desktop/main.matrix page-check, including line breaks.
 # A new script needs a reviewed policy change even in a signed image.
 SMOKE = {"script_sha256": "41798892166e2153a710b47882e95d6aafe75a220a681a2ec3b96a370772c192",
          "setup_function": "antimatter__setup__default_setup", "sleep_ms": 25}
+
+
+class _IndexLinks(HTMLParser):
+    """Read only the module and stylesheet references in the signed entry page."""
+
+    def __init__(self):
+        super().__init__()
+        self.members = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("script", "link"):
+            return
+        fields = dict(attrs)
+        require(len(fields) == len(attrs), "duplicate renderer link attribute")
+        if tag == "script" and (fields.get("type") or "").lower() == "module" and "src" in fields:
+            target, suffix = fields["src"], ".js"
+        elif tag == "link" and (fields.get("rel") or "").lower() in ("modulepreload", "stylesheet"):
+            target = fields.get("href")
+            suffix = ".css" if fields["rel"].lower() == "stylesheet" else ".js"
+        else:
+            return
+        require(target and target.startswith("/") and target.endswith(suffix), "invalid renderer asset URL")
+        name = target[1:]
+        require(len(name) <= 68 and re.fullmatch(r"assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", name),
+                "invalid renderer asset name")
+        self.members.add(name)
+
+
+def asset_members(index):
+    require(0 < len(index) <= INDEX_POLICY["snapshot"]["max_bytes"], "invalid signed renderer index size")
+    links = _IndexLinks()
+    links.feed(bytes(index).decode("utf-8"))
+    links.close()
+    require(0 < len(links.members) <= 32, "invalid renderer asset count")
+    return sorted(links.members)
 
 
 def clock_descriptor(base):
@@ -143,7 +186,7 @@ def clock_descriptor(base):
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
-                 renderer_index=False):
+                 renderer_index=False, asset_members=None):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -158,7 +201,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not wide or health, "wide locals require health")
     require(not repeat or wide, "repeat requires wide locals")
     require(not renderer_index or repeat, "renderer index requires repeat")
-    version = (13 if renderer_index else 12 if repeat else 11 if wide else 10 if health else
+    require(asset_members is None or renderer_index, "renderer assets require index")
+    version = (14 if asset_members is not None else 13 if renderer_index else 12 if repeat else
+               11 if wide else 10 if health else
                9 if movie else 8 if engine else 7 if relay else 6 if settings else
                5 if catalog else 4 if startup else 3 if loopback else 2)
     ops = SETTINGS_OPS if settings else {2: TIMED_OPS, 3: LOOPBACK_OPS, 4: STARTUP_OPS, 5: CATALOG_OPS}[version]
@@ -200,6 +245,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         policy["repeat"] = REPEAT_POLICY
     if renderer_index:
         policy["index"] = INDEX_POLICY
+    if asset_members is not None:
+        policy["asset"] = dict(ASSET_POLICY, members=asset_members)
     return policy
 
 
@@ -281,13 +328,14 @@ def check_roles(report, spans):
                 ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
-                 "a2e.linux.probe.v12", "a2e.linux.probe.v13"),
+                 "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            renderer_index = probe["schema"] == "a2e.linux.probe.v13"
+            renderer_assets = probe["schema"] == "a2e.linux.probe.v14"
+            renderer_index = renderer_assets or probe["schema"] == "a2e.linux.probe.v13"
             repeat = renderer_index or probe["schema"] == "a2e.linux.probe.v12"
             wide = repeat or probe["schema"] == "a2e.linux.probe.v11"
             health = wide or probe["schema"] == "a2e.linux.probe.v10"
@@ -298,10 +346,21 @@ def check_roles(report, spans):
             catalog = settings or probe["schema"] == "a2e.linux.probe.v5"
             startup = catalog or probe["schema"] == "a2e.linux.probe.v4"
             listener = spans[DATA + "server.anpg"] if startup or probe["schema"] == "a2e.linux.probe.v3" else None
+            members = None
+            if renderer_assets:
+                # Reconstruct from the admitted bytes. A signed inventory entry
+                # alone never makes a file available to this probe.
+                prefix = DATA + "renderer/"
+                members = asset_members(spans[prefix + "index.html"])
+                for name in members:
+                    require(prefix + name in spans and
+                            0 < len(spans[prefix + name]) <= ASSET_POLICY["snapshot"]["max_bytes"],
+                            "missing or invalid signed renderer asset")
             policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
-                                  health=health, wide=wide, repeat=repeat, renderer_index=renderer_index)
+                                  health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
+                                  asset_members=members)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")
@@ -414,9 +473,15 @@ def run(receipt, report, spans, args):
         return code if code >= 0 else 128 - code
 
 
-def call(receipt, report, spans, args, *, entry=False, scenario=None):
+def call(receipt, report, spans, args, *, entry=False, scenario=None, asset=None):
     require(len(args) >= 2 and args[0] in ROLES, "call requires ROLE FUNCTION [TEXT ...]")
     role, function, *arguments = args
+    if scenario in ASSET_POLICY["fixtures"]:
+        policy = report.get("linux_probe", {})
+        require(role == "server" and "asset" in policy, "no signed asset scenario")
+        require(not arguments and asset in policy["asset"]["members"], "expected one signed renderer asset")
+    else:
+        require(asset is None, "unexpected renderer asset")
     with tempfile.TemporaryDirectory(prefix="a2e-call-") as temp:
         root = Path(temp)
         # The paired desktop explicitly opts into a verified Linux server.
@@ -450,17 +515,19 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None):
                                                  *SETTINGS_POLICY["fixtures"], *RELAY_POLICY["fixtures"],
                                                  *ENGINE_POLICY["fixtures"], *MOVIE_POLICY["fixtures"],
                                                  *HEALTH_POLICY["fixtures"], *REPEAT_POLICY["fixtures"],
-                                                 *INDEX_POLICY["fixtures"]):
+                                                 *INDEX_POLICY["fixtures"], *ASSET_POLICY["fixtures"]):
                 require("listener_anpg" in policy, "no signed listener scenario")
                 require(scenario != "startup" or "startup" in policy, "no signed startup scenario")
                 require(scenario not in CATALOG_POLICY["fixtures"] or "catalog" in policy, "no signed catalog scenario")
                 require(scenario not in SETTINGS_POLICY["fixtures"] or "settings" in policy, "no signed settings scenario")
-                if index:
+                if index or asset is not None:
                     # The setup function still needs the ordinary edition-only descriptor.
                     command[4] = data / "server-listener.anpg"
                 command[4].write_bytes(bytes.fromhex(policy["listener_anpg"]))
             renderer = None
-            if index:
+            if asset is not None:
+                renderer = {asset: spans[DATA + "renderer/" + asset]}
+            elif index:
                 renderer = {"index.html": spans[DATA + "renderer/index.html"]}
             elif role == "desktop" and scenario in ("smoke", "paired"):
                 require("smoke" in policy, "no signed desktop smoke scenario")
@@ -494,12 +561,13 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None):
 
 def main(args):
     if len(args) < 2 or args[0] not in ("inspect", "unpack", "run", "call", "exec", "probe"):
-        raise ValueError("usage: a2e inspect FILE | unpack FILE NEW-DIR | run FILE [APP-OPTION] | exec FILE ROLE [ARG ...] | probe FILE ROLE SCENARIO | call FILE ROLE FUNCTION [TEXT ...]")
+        raise ValueError("usage: a2e inspect FILE | unpack FILE NEW-DIR | run FILE [APP-OPTION] | exec FILE ROLE [ARG ...] | probe FILE ROLE SCENARIO [ASSET] | call FILE ROLE FUNCTION [TEXT ...]")
     command, path, *rest = args
     receipt, report, spans = admit(snapshot(path, LIMIT), snapshot(ROOT / "libexec/reliquary.pub", 32))
     if command == "probe":
-        require(len(rest) == 2 and rest[0] in ROLES, "probe requires ROLE SCENARIO")
-        return call(receipt, report, spans, [rest[0], "main"], scenario=rest[1])
+        require(len(rest) in (2, 3) and rest[0] in ROLES, "probe requires ROLE SCENARIO [ASSET]")
+        return call(receipt, report, spans, [rest[0], "main"], scenario=rest[1],
+                    asset=rest[2] if len(rest) == 3 else None)
     if command == "exec":
         require(rest and rest[0] in ROLES, "exec requires ROLE [ARG ...]")
         return call(receipt, report, spans, [rest[0], "main", *rest[1:]], entry=True)

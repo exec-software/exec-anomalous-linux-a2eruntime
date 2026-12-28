@@ -97,3 +97,98 @@ class LinuxRendererTests(unittest.TestCase):
                         [*events[:5], dict(snapshot, modified_ms=0), *events[6:]]):
             with self.subTest(events=changed), self.assertRaises(ValueError):
                 verify(changed)
+
+        # A valid digest or another admitted name cannot substitute for the
+        # member selected for this particular guest and Linux comparison.
+        member, other = "assets/main-abcdefgh.js", "assets/other-ABCDEFGH.js"
+        asset = dict(check_repeat.reliquary.ASSET_POLICY, members=[member, other])
+        selected = [*events[:5], dict(snapshot, path="/renderer/" + member), *events[6:]]
+        run = dict(setup=seed, services=selected, asset=member, text_limit=asset["text_limit"])
+        self.assertEqual(check_repeat.check_snapshot(run, asset, self.index, setup, asset=member), "42:7")
+        for altered in (dict(run, services=events), dict(run, asset=other), dict(run, text_limit=6291457)):
+            with self.assertRaises(ValueError):
+                check_repeat.check_snapshot(altered, asset, self.index, setup, asset=member)
+
+    def asset_response(self, data, kind=b"javascript"):
+        return (b"HTTP/1.1 200 OK\r\nContent-Type: text/" + kind + b"; charset=utf-8\r\n"
+                b"Last-Modified: Tue, 14 Nov 2023 22:13:20 GMT\r\n"
+                b'ETag: "' + sha256(data).hexdigest().encode() + b'"\r\n'
+                b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+
+    def test_asset_complete_response_across_many_reads_and_eof(self):
+        for asset, kind, size in (("assets/main-Cj48O-Qw.js", b"javascript", linux.ASSET_LIMIT),
+                                  ("assets/terminal-CFbL2ovg.css", b"css", 4635)):
+            data = b"x" * size
+            message = self.asset_response(data, kind)
+            parts = [message[i:i+65536] for i in range(0, len(message), 65536)]
+            self.client.reset_mock()
+            self.client.recv.side_effect = [*parts, b""]
+            with self.subTest(asset=asset):
+                result = linux._exchange(45678, index=data, asset=asset)
+                request = f"GET /{asset} HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nConnection: close\r\n\r\n"
+                self.client.sendall.assert_called_once_with(request.encode())
+                self.assertEqual(self.client.recv.call_count, len(parts) + 1)
+                self.assertEqual(result["body_bytes"], size)
+                self.assertEqual(result["body_sha256"], sha256(data).hexdigest())
+                self.assertEqual(result["response_sha256"], sha256(message).hexdigest())
+                self.assertTrue(result["client_eof"])
+
+    def test_asset_metadata_framing_and_body_are_mandatory(self):
+        data = b"test"
+        asset = "assets/main-Cj48O-Qw.js"
+        msg = self.asset_response(data)
+        for changed in (msg.replace(b"javascript", b"css"),
+                        msg.replace(b"2023", b"2022"),
+                        msg.replace(b'ETag: "', b'ETag: W/"'),
+                        msg.replace(b"Content-Length", b"Content-Length: 4\r\nContent-Length"),
+                        msg.replace(b"Content-Length:", b"Content-Length :"),
+                        msg.replace(b"Content-Length", b"Transfer-Encoding: chunked\r\nContent-Length"),
+                        msg[:-1], msg + b"!"):
+            self.client.recv.side_effect = [changed, b""]
+            with self.subTest(message=changed), self.assertRaises(ValueError):
+                linux._exchange(45678, index=data, asset=asset)
+        self.client.recv.side_effect = [b"x" * 65536] * 32 + [b"x" * 1025]
+        with self.assertRaisesRegex(ValueError, "exceeded"):
+            linux._exchange(45678, index=data, asset=asset)
+
+    def test_asset_name_and_setup_checked_before_staging_or_sending(self):
+        asset = "assets/avatar--HEBUIUL.js"
+        longest = "assets/" + "a" * 49 + "-abcdefgh.js"
+        self.assertEqual(len(longest), 68)
+        self.assertEqual(linux._member(longest), longest)
+        for bad in ("", True, Path(asset), "/" + asset, asset + "?raw", asset + "\r\n", "assets/../" + asset,
+                    "assets/other/file-abcdefgh.js", "assets/a%2fb-abcdefgh.js", "assets/name.js",
+                    "assets/name-abcdefgh.svg", longest.replace("a-", "aa-")):
+            with self.subTest(asset=bad), self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=b"{}\n", asset=bad)
+        for setup in (None, b"", "{}", b"x" * 32769):
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=setup, asset=asset)
+        self.socket.assert_not_called()
+
+    def test_asset_staging_only_copies_the_named_regular_file(self):
+        name = "assets/avatar--HEBUIUL.js"
+        asset = self.source.parent / name
+        asset.parent.mkdir()
+        asset.write_bytes(b"javascript")
+        before = linux._snapshot(asset)
+        (self.root / "state").mkdir()
+        linux._seed_renderer(self.root, self.root, b"{}\n", asset=name)
+        self.assertEqual(before, linux._snapshot(asset))
+        directory = self.root / "renderer"
+        self.assertEqual([p for p in directory.rglob("*") if p.is_file()], [directory / name])
+        self.assertEqual((directory / name).read_bytes(), b"javascript")
+        self.assertEqual((directory / name).stat().st_mtime_ns, linux.INDEX_MTIME_NS)
+        for data in (b"", b"x" * (linux.ASSET_LIMIT + 1)):
+            asset.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "asset size"):
+                linux.check_linux(self.root, setup=b"{}\n", asset=name)
+        asset.unlink()
+        asset.symlink_to(self.source)
+        with self.assertRaises(OSError):
+            linux.check_linux(self.root, setup=b"{}\n", asset=name)
+        asset.unlink()
+        asset.parent.rmdir()
+        asset.parent.symlink_to(directory / "assets", target_is_directory=True)
+        with self.assertRaises(OSError):
+            linux.check_linux(self.root, setup=b"{}\n", asset=name)
