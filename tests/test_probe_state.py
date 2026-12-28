@@ -214,7 +214,7 @@ class StateGrantTests(unittest.TestCase):
                 grant.request(op, name)
         self.assertEqual(grant.request(ACQUIRE, LOCK, True)[1], "")
         self.assertEqual(grant.starting, scenario in ("startup", "catalog", "catalog-seeded", "settings",
-                                                     "relay", "engine", "movie", "health"))
+                                                     "relay", "engine", "movie", "health", "repeat"))
         return grant
 
     def probe_catalog(self, scenario="startup"):
@@ -1127,8 +1127,7 @@ class StateGrantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grant.movie_event("net.wait")
 
-    def test_health_requires_ordered_socket_work_and_live_locks(self):
-        grant = self.profile_grant("health")
+    def health_exchange(self, grant):
         now = "std_time.now"
         for op in ("net.wait", "net.next_ready", "net.accept", "net.set_blocking",
                    "net.set_no_delay", now, "net.peer_address", "net.watch", "net.accept",
@@ -1140,7 +1139,35 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 grant.movie_event("net.wait" if op != "net.wait" else "net.receive")
             grant.movie_event(op)
+
+    def test_health_requires_ordered_socket_work_and_live_locks(self):
+        grant = self.profile_grant("health")
+        self.health_exchange(grant)
         self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+
+    def test_repeat_requires_two_ordered_exchanges_before_restart(self):
+        grant = self.profile_grant("repeat")
+        self.health_exchange(grant)
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        self.health_exchange(grant)
+        self.assertEqual(grant.settings_evidence()["published_bytes"], 176)
+        with self.assertRaises(ValueError):
+            grant.movie_event("net.wait")
+        self.first_launch.close()
+        with grant.reopen() as reopened:
+            self.assertEqual(reopened._scenario, "repeat-reopen")
+            with self.assertRaises(ValueError):
+                reopened.movie_event("net.wait")
+
+    def test_repeat_refuses_lock_replacement_between_clients(self):
+        grant = self.profile_grant("repeat")
+        self.health_exchange(grant)
+        lock = self.state / SETTINGS / "settings.lock"
+        lock.unlink()
+        lock.touch(mode=0o600)
         with self.assertRaises(ValueError):
             grant.movie_event("net.wait")
 

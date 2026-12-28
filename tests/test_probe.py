@@ -544,6 +544,45 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
+    def repeat_report(self):
+        policy = reliquary.probe_policy("", b"", listener=bytes(160), startup=True,
+                                        catalog=True, settings=True, relay=True,
+                                        pattern=sha256(b"pattern").hexdigest(), engine=True,
+                                        movie=True, health=True, wide=True, repeat=True)
+        return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}}}
+
+    def test_repeat_requires_v12_and_exact_budget_before_namespace(self):
+        for change in ({"clients": 1}, {"wait": reliquary.HEALTH_POLICY["wait"]},
+                       {"clock_limit": 193}, {"local_limit": 256}, {"call_limit": 10241},
+                       {"step_limit": 327681}, {"fixtures": []}, {"schema": "a2e.linux.probe.v11"}):
+            report = self.repeat_report()
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            else:
+                policy["repeat"] = dict(policy["repeat"], **change)
+            for scenario in ("repeat", "repeat-reopen"):
+                with self.subTest(change=change, scenario=scenario), \
+                        patch.object(probe, "private_loopback") as isolate, \
+                        patch.object(probe.subprocess, "Popen") as start:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot)
+                    isolate.assert_not_called()
+                    start.assert_not_called()
+
+    def test_v12_only_selects_repeat_switch_for_repeat(self):
+        for scenario, switch in (("movie", "--wide-movie-probe-fd"), ("health", "--wide-health-probe-fd"),
+                                 ("repeat", "--repeat-probe-fd"), ("repeat-reopen", "--repeat-probe-fd")):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe.subprocess, "Popen", side_effect=RuntimeError("intercepted")) as start:
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, self.repeat_report(),
+                                  "server", scenario, ["a2e-nil"], Mock(return_value=b"pattern"),
+                                  None, state=probe.StateGrant())
+                self.assertEqual(start.call_args.args[0][1], switch)
+
     def test_desktop_rejects_host_paths_wrong_order_and_stale_window(self):
         io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 12\nok 46\nok 1\n"))
         desktop = probe.Desktop(io)

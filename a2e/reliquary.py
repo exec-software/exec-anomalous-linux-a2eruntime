@@ -110,6 +110,13 @@ HEALTH_POLICY = {
     "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
     "response": {"status": 200, "max_bytes": 1024}, "clients": 1,
 }
+REPEAT_POLICY = {
+    "fixtures": ["repeat", "repeat-reopen"], "clients": 2,
+    "step_limit": 327680, "call_limit": 10240, "clock_limit": 192, "local_limit": 288,
+    "wait": {"timeout_ms": 100, "count": 4, "ready": 1},
+    "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
+    "response": {"status": 200, "max_bytes": 1024},
+}
 PAIRED_SERVER = {"execution": "linux-hosted-nil", "role": "server",
                  "network": "private-loopback", "profile": "disposable"}
 # Pin the actual desktop/main.matrix page-check, including line breaks.
@@ -125,7 +132,7 @@ def clock_descriptor(base):
 
 
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
-                 relay=False, pattern="", engine=False, movie=False, health=False, wide=False):
+                 relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -138,7 +145,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not movie or engine, "movie requires engine")
     require(not health or movie, "health requires movie")
     require(not wide or health, "wide locals require health")
-    version = (11 if wide else 10 if health else 9 if movie else 8 if engine else 7 if relay else 6 if settings else
+    require(not repeat or wide, "repeat requires wide locals")
+    version = (12 if repeat else 11 if wide else 10 if health else 9 if movie else 8 if engine else
+               7 if relay else 6 if settings else
                5 if catalog else 4 if startup else 3 if loopback else 2)
     ops = SETTINGS_OPS if settings else {2: TIMED_OPS, 3: LOOPBACK_OPS, 4: STARTUP_OPS, 5: CATALOG_OPS}[version]
     if pattern:
@@ -173,6 +182,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
         policy["movie"] = dict(MOVIE_POLICY, local_limit=288) if wide else MOVIE_POLICY
     if health:
         policy["health"] = dict(HEALTH_POLICY, local_limit=288) if wide else HEALTH_POLICY
+    if repeat:
+        policy["repeat"] = REPEAT_POLICY
     return policy
 
 
@@ -253,13 +264,15 @@ def check_roles(report, spans):
         require(type(probe) is dict and probe.get("schema") in
                 ("a2e.linux.probe.v1", "a2e.linux.probe.v2", "a2e.linux.probe.v3",
                  "a2e.linux.probe.v4", "a2e.linux.probe.v5", "a2e.linux.probe.v6", "a2e.linux.probe.v7",
-                 "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11"),
+                 "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
+                 "a2e.linux.probe.v12"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
-            wide = probe["schema"] == "a2e.linux.probe.v11"
+            repeat = probe["schema"] == "a2e.linux.probe.v12"
+            wide = repeat or probe["schema"] == "a2e.linux.probe.v11"
             health = wide or probe["schema"] == "a2e.linux.probe.v10"
             movie = health or probe["schema"] == "a2e.linux.probe.v9"
             engine = movie or probe["schema"] == "a2e.linux.probe.v8"
@@ -271,7 +284,7 @@ def check_roles(report, spans):
             policy = probe_policy(adapter, spans[DATA + "desktop.anpg"], listener=listener,
                                   startup=startup, catalog=catalog, settings=settings, relay=relay,
                                   pattern=probe.get("pattern_sha256", ""), engine=engine, movie=movie,
-                                  health=health, wide=wide)
+                                  health=health, wide=wide, repeat=repeat)
         else:
             policy = {"schema": "a2e.linux.probe.v1", "adapter_sha256": adapter,
                       "operations": PROBE_OPS if adapter else dict(PROBE_OPS, desktop=[])}
@@ -408,10 +421,12 @@ def call(receipt, report, spans, args, *, entry=False, scenario=None):
                 require(role == "server" and "movie" in policy, "no signed movie scenario")
             if scenario in HEALTH_POLICY["fixtures"]:
                 require(role == "server" and "health" in policy, "no signed health scenario")
+            if scenario in REPEAT_POLICY["fixtures"]:
+                require(role == "server" and "repeat" in policy, "no signed repeat scenario")
             if role == "server" and scenario in ("listener", "startup", *CATALOG_POLICY["fixtures"],
                                                  *SETTINGS_POLICY["fixtures"], *RELAY_POLICY["fixtures"],
                                                  *ENGINE_POLICY["fixtures"], *MOVIE_POLICY["fixtures"],
-                                                 *HEALTH_POLICY["fixtures"]):
+                                                 *HEALTH_POLICY["fixtures"], *REPEAT_POLICY["fixtures"]):
                 require("listener_anpg" in policy, "no signed listener scenario")
                 require(scenario != "startup" or "startup" in policy, "no signed startup scenario")
                 require(scenario not in CATALOG_POLICY["fixtures"] or "catalog" in policy, "no signed catalog scenario")

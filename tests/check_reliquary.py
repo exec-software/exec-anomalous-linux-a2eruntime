@@ -97,13 +97,14 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 12)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 13)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
         require(("engine" in policy) == (revision >= 8), "wrong engine scope")
         require(("movie" in policy) == (revision >= 9), "wrong movie scope")
         require(("health" in policy) == (revision >= 10), "wrong health scope")
+        require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -185,7 +186,7 @@ def check(bundle, scratch):
                 expected["server"] += ["net.wait", "net.next_ready"]
                 movie = {
                     "fixtures": ["movie", "movie-reopen"], "call_limit": 8192,
-                    "clock_limit": 96, "local_limit": 288 if revision == 11 else 256,
+                    "clock_limit": 96, "local_limit": 288 if revision >= 11 else 256,
                     "missing": ["/state/movie-generator-binding.json", "/state/movie-comfy-binding.json",
                                 "/state/movie-video-endpoint-binding.json"],
                     "rooted_missing": ["/state/universes", "/state/node-agent"],
@@ -200,13 +201,19 @@ def check(bundle, scratch):
                                        "net.received", "net.send_some", "net.unwatch", "net.close"]
                 health = {
                     "fixtures": ["health", "health-reopen"], "call_limit": 8192,
-                    "clock_limit": 128, "local_limit": 288 if revision == 11 else 256, "clients": 1,
+                    "clock_limit": 128, "local_limit": 288 if revision >= 11 else 256, "clients": 1,
                     "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
                     "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
                     "response": {"status": 200, "max_bytes": 1024},
                 }
                 require(json.dumps(policy["health"], sort_keys=True) == json.dumps(health, sort_keys=True),
                         "wrong health policy")
+            if revision >= 12:
+                repeat = dict(health, fixtures=["repeat", "repeat-reopen"], clients=2,
+                              step_limit=327680, call_limit=10240, clock_limit=192,
+                              wait={"timeout_ms": 100, "count": 4, "ready": 1})
+                require(json.dumps(policy["repeat"], sort_keys=True) == json.dumps(repeat, sort_keys=True),
+                        "wrong repeat policy")
         require(policy["operations"] == expected, "unexpected probe authority")
         for role, operations in expected.items():
             inventory = metadata["report"]["roles"][role]["interop_targets"]
@@ -362,6 +369,7 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "engine"), ("probe", candidate, "server", "engine-reopen"),
                      ("probe", candidate, "server", "movie"), ("probe", candidate, "server", "movie-reopen"),
                      ("probe", candidate, "server", "health"), ("probe", candidate, "server", "health-reopen"),
+                     ("probe", candidate, "server", "repeat"), ("probe", candidate, "server", "repeat-reopen"),
                      ("probe", candidate, "desktop", "paired")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")

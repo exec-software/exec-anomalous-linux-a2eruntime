@@ -69,7 +69,7 @@ def net_call(target, *args, result=INT_RESULT):
     return [*body, service("net." + target, len(args), result)]
 
 
-def health_turn():
+def health_turn(peer=PEER):
     """A complete socket transcript, at the request and response byte limits."""
     return [
         (net_call("listen", "host", 34567, 512), Exchange("net.listen", b"127.0.0.1", 34567, 512, value=LISTENER)),
@@ -77,22 +77,22 @@ def health_turn():
         (net_call("watch", LISTENER, 1), Exchange("net.watch", first=LISTENER, second=1, value=1)),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
         (net_call("next_ready"), Exchange("net.next_ready", value=LISTENER * 8 + 1)),
-        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=PEER)),
-        (net_call("set_blocking", PEER, False), Exchange("net.set_blocking", first=PEER)),
-        (net_call("set_no_delay", PEER, True), Exchange("net.set_no_delay", first=PEER, second=1, value=1)),
-        (net_call("peer_address", PEER, result=TEXT_RESULT),
-         Exchange("net.peer_address", first=PEER, data=b"127.0.0.1:65535")),
-        (net_call("watch", PEER, 1), Exchange("net.watch", first=PEER, second=1, value=2)),
+        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=peer)),
+        (net_call("set_blocking", peer, False), Exchange("net.set_blocking", first=peer)),
+        (net_call("set_no_delay", peer, True), Exchange("net.set_no_delay", first=peer, second=1, value=1)),
+        (net_call("peer_address", peer, result=TEXT_RESULT),
+         Exchange("net.peer_address", first=peer, data=b"127.0.0.1:65535")),
+        (net_call("watch", peer, 1), Exchange("net.watch", first=peer, second=1, value=2)),
         (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER)),
         (net_call("next_ready"), Exchange("net.next_ready")),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
-        (net_call("next_ready"), Exchange("net.next_ready", value=PEER * 8 + 1)),
-        (net_call("receive", PEER, 65536), Exchange("net.receive", first=PEER, second=65536, value=128)),
+        (net_call("next_ready"), Exchange("net.next_ready", value=peer * 8 + 1)),
+        (net_call("receive", peer, 65536), Exchange("net.receive", first=peer, second=65536, value=128)),
         (net_call("received", result=TEXT_RESULT), Exchange("net.received", data=b"r" * 128)),
         (net_call("next_ready"), Exchange("net.next_ready")),
-        (net_call("send_some", PEER, "large", 0), Exchange("net.send_some", b"x" * 1024, first=PEER, value=1024)),
-        (net_call("unwatch", PEER), Exchange("net.unwatch", first=PEER, value=1)),
-        (net_call("close", PEER), Exchange("net.close", first=PEER, value=1)),
+        (net_call("send_some", peer, "large", 0), Exchange("net.send_some", b"x" * 1024, first=peer, value=1024)),
+        (net_call("unwatch", peer), Exchange("net.unwatch", first=peer, value=1)),
+        (net_call("close", peer), Exchange("net.close", first=peer, value=1)),
     ]
 
 
@@ -165,7 +165,7 @@ class CatalogGateTests(unittest.TestCase):
         build_loader(root, root, bytes(160), vm=True)
 
     def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
-               denied=None, corrupt=None, types=None, helpers=()):
+               denied=None, corrupt=None, types=None, helpers=(), clocks=None):
         root = self.root
         raw = edition(body, kind, types=types, helpers=helpers)
         packed = compress(raw)
@@ -183,7 +183,7 @@ class CatalogGateTests(unittest.TestCase):
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health"):
+            if mode in ("health", "wide-health", "repeat"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -216,6 +216,12 @@ class CatalogGateTests(unittest.TestCase):
                     if task.poll() is None:
                         task.kill()
                 self.assertEqual(seen, len(replies), stderr)
+                if clocks is not None:
+                    self.assertEqual(struct.unpack_from("<II", page, 1056), (clocks, 0))
+                    samples = struct.unpack_from("<16q", page, 1064)
+                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 1208)
+                    self.assertGreater(samples[0], 0)
+                    self.assertEqual(samples, tuple(sorted(samples)))
                 if denied:
                     self.assertEqual((task.returncode, stdout, page[0]), (1, "", 0), stderr)
                     self.assertIn(denied, stderr)
@@ -265,6 +271,31 @@ class CatalogGateTests(unittest.TestCase):
             if response.target in ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"):
                 self.invoke(call, mode="movie", failure=15)
+
+    def test_repeat_serves_two_distinct_peers_without_rebinding(self):
+        first = health_turn()
+        second = health_turn(PEER - 1)[3:]  # Same listener, new connected socket.
+        body, replies = health_program(first + second)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *replies,
+                                     mode="repeat", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="repeat", failure=15)
+        self.invoke(body, mode="repeat", role="desktop", denied="startup requires server role")
+        before, replies = health_program(first)
+        for mode in ("health", "wide-health"):
+            self.invoke([*before, *second[0][0]], *replies, mode=mode, failure=15)
+        for wrong in (first[0][0], net_call("accept", LISTENER), net_call("close", PEER)):
+            self.invoke([*before, *wrong], *replies, mode="repeat", failure=15)
+
+    def test_repeat_rejects_closed_peer_token_and_stale_readiness(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        # A completed close cannot authorize the old handle again, whether
+        # it comes from the controller at accept or from the guest later.
+        body, replies = health_program(first + second[3:6])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("set_blocking", PEER, False)], *replies, mode="repeat", failure=15)
+        body, replies = health_program(first + second[3:14])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER * 8 + 1), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("receive", PEER, 65536)], *replies, mode="repeat", failure=15)
 
     def test_health_rejects_skipped_or_repeated_socket_steps(self):
         turn = health_turn()
@@ -316,11 +347,12 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("wide-health", 128, 288), ("wide-movie", 96, 288),
+        for mode, count, limit in (("repeat", 192, 288), ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
-                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock], mode=mode), 0)
-                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15)
+                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock],
+                                                    mode=mode, clocks=count), 0)
+                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15, clocks=count)
                 body = [ins for i in range(limit) for ins in (op("PUSH_CONST", str(i)), op("STORE_LOCAL", str(i)))]
                 self.assertEqual(self.invoke(body + [op("LOAD_LOCAL", str(limit - 1))], mode=mode), limit - 1)
                 self.invoke(body + [op("PUSH_CONST", "0"), op("STORE_LOCAL", "extra")], mode=mode, failure=13)
@@ -531,7 +563,7 @@ class CatalogGateTests(unittest.TestCase):
                 self.assertEqual(self.invoke(body, mode=mode, types=types), 30)
                 self.invoke(body, mode=mode, failure=15)  # No Result schema.
 
-    def test_movie_and_health_double_call_limit(self):
+    def test_server_call_limits(self):
         helper = function("helper", op("RET"))
 
         def calls(total):
@@ -542,10 +574,26 @@ class CatalogGateTests(unittest.TestCase):
                     op("PUSH_CONST", "1"), op("SUB", "i64"), op("STORE_LOCAL", "left"),
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192)):
+        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
+                            ("wide-health", 8192), ("repeat", 10240)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
+
+    def test_only_repeat_gets_a_second_exchange_instruction_budget(self):
+        def steps(total):
+            # Three setup instructions, six per iteration, then LOAD_LOCAL
+            # and the implicit RET. Jump targets skip the label itself.
+            turns, padding = divmod(total - 5, 6)
+            return [op("PUSH_CONST", str(turns)), op("STORE_LOCAL", "left"), op("LABEL", "loop"),
+                    op("LOAD_LOCAL", "left"), op("PUSH_CONST", "1"), op("SUB", "i64"),
+                    op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
+                    *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
+
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
+                self.invoke(steps(limit + 1), mode=mode, failure=17)
 
     def test_engine_paths_keep_literal_dots_and_empty_filenames(self):
         for key, parent, name in (

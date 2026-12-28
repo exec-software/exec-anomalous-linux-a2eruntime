@@ -524,12 +524,12 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
     return second
 
 
-REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 12)}
+REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen", "repeat-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 13)}
 
 
 def _check_fixture(policy, family, scenario):
-    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10}[family]
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
@@ -545,7 +545,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "execution": "anpg-native-nil", "reliquary_sha256": receipt["sha256"],
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
-    health = role == "server" and scenario in ("health", "health-reopen")
+    repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
+    health = repeat or (role == "server" and scenario in ("health", "health-reopen"))
     movie = health or (role == "server" and scenario in ("movie", "movie-reopen"))
     engine = movie or (role == "server" and scenario in ("engine", "engine-reopen"))
     relay = engine or (role == "server" and scenario in ("relay", "relay-reopen"))
@@ -573,8 +574,13 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             require("net.wait" in allowed and "net.next_ready" in allowed, "missing signed wait operations")
             if health:
                 require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
-            limits = policy["health" if health else "movie"]
-            require(limits["local_limit"] == (288 if version == 11 else 256), "unexpected local limit")
+            limits = policy[scenario.removesuffix("-reopen")]
+            require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
+            if repeat:
+                require(limits.get("clients") == 2 and limits.get("wait") == {"timeout_ms": 100, "count": 4, "ready": 1}
+                        and limits.get("clock_limit") == 192 and limits.get("call_limit") == 10240
+                        and limits.get("step_limit") == 327680, "unexpected repeat limits")
+                output["step_limit"] = limits["step_limit"]
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
@@ -607,7 +613,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 reservation = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
                 reservation.bind(("127.0.0.1", 0))
                 if health:
-                    listener = HealthListener(reservation)
+                    listener = HealthListener(reservation, clients=2 if repeat else 1)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
@@ -635,8 +641,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         channel = resources.enter_context(mmap.mmap(fd, 4096))
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if movie:
-            width = "wide-" if version == 11 else ""
+        if repeat:
+            switch = "--repeat-probe-fd"
+        elif movie:
+            width = "wide-" if version >= 11 else ""
             family = "health" if health else "movie"
             switch = f"--{width}{family}-probe-fd"
         elif engine:
@@ -673,7 +681,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if timed:
             count, reserved = struct.unpack_from("<II", channel, 1056)
             clock = role == "desktop" or loopback
-            limit = 128 if health else 96 if movie else 16
+            limit = 192 if repeat else 128 if health else 96 if movie else 16
             require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
             samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
             if count > 16:
@@ -698,6 +706,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
                     "incomplete health exchange or unexpected stop")
+        if repeat:
+            require(0 < output["steps"] <= output["step_limit"] and 0 < output["calls"] <= output["call_limit"],
+                    "repeat probe exceeded execution limits")
+            replies = [event for event in events if event["operation"] == "net.send_some"]
+            require(len(replies) == 2 and replies[0] == replies[1], "missing or differing health responses")
     if paired:
         output["paired_server"] = renderer.receipt()
         if output.get("value") == 0:
