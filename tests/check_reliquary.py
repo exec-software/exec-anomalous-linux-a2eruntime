@@ -97,7 +97,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 13)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 14)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -105,6 +105,7 @@ def check(bundle, scratch):
         require(("movie" in policy) == (revision >= 9), "wrong movie scope")
         require(("health" in policy) == (revision >= 10), "wrong health scope")
         require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
+        require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -214,6 +215,17 @@ def check(bundle, scratch):
                               wait={"timeout_ms": 100, "count": 4, "ready": 1})
                 require(json.dumps(policy["repeat"], sort_keys=True) == json.dumps(repeat, sort_keys=True),
                         "wrong repeat policy")
+            if revision >= 13:
+                expected["server"].append("file.read_rooted_snapshot")
+                index = dict(health, fixtures=["index", "index-reopen"], step_limit=327680, cell_limit=10240,
+                             call_limit=10240, clock_limit=192,
+                             request={"method": "GET", "path": "/", "max_bytes": 128},
+                             setup={"path": "/state/setup.json", "function": "antimatter__setup__default_setup"},
+                             snapshot={"path": "/renderer/index.html", "max_bytes": 2048,
+                                       "read_limit": 2097152, "modified_ms": 1700000000000},
+                             response={"status": 200, "max_bytes": 2816})
+                require(json.dumps(policy["index"], sort_keys=True) == json.dumps(index, sort_keys=True),
+                        "wrong renderer index policy")
         require(policy["operations"] == expected, "unexpected probe authority")
         for role, operations in expected.items():
             inventory = metadata["report"]["roles"][role]["interop_targets"]
@@ -267,6 +279,9 @@ def check(bundle, scratch):
     for source, dest in ((image, extracted), (renamed, second)):
         require(json.loads(invoke(cli, "unpack", source, dest)) == receipt, "unpack receipt differs")
     first = check_resources(extracted)
+    if policy and revision >= 13:
+        require(0 < (extracted / "share/antimatter/renderer/index.html").stat().st_size <= 2048,
+                "renderer index outside signed probe limit")
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -370,6 +385,7 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "movie"), ("probe", candidate, "server", "movie-reopen"),
                      ("probe", candidate, "server", "health"), ("probe", candidate, "server", "health-reopen"),
                      ("probe", candidate, "server", "repeat"), ("probe", candidate, "server", "repeat-reopen"),
+                     ("probe", candidate, "server", "index"), ("probe", candidate, "server", "index-reopen"),
                      ("probe", candidate, "desktop", "paired")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")

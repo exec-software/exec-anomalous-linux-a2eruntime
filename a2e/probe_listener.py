@@ -99,16 +99,20 @@ class Listener:
 class HealthListener(Listener):
     """Serve one or two sequential fixed requests on the same private listener."""
 
-    def __init__(self, reservation, *, clients=1):
+    def __init__(self, reservation, *, clients=1, index=None):
         super().__init__(reservation)
         if type(clients) is not int or clients not in (1, 2):
             raise ValueError("invalid health client count")
+        if index is not None and (clients != 1 or type(index) is not bytes or not 0 < len(index) <= 2048):
+            raise ValueError("invalid renderer index")
+        self.index = index
+        path = "/" if index is not None else "/healthz"
         self._remaining = clients
         self._client = self._peer = self._token = self._received = None
         self._step = 0
         self.response = None
         self.complete = False
-        self._request = (f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{self._endpoint[1]}\r\n"
+        self._request = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self._endpoint[1]}\r\n"
                          "Connection: close\r\n\r\n").encode("ascii")
 
     def close(self):
@@ -181,7 +185,9 @@ class HealthListener(Listener):
         return len(data)
 
     def _send_response(self, payload):
-        if not 0 < len(payload) <= 1024 or self._peer.send(payload) != len(payload):
+        expected = b"antimatter-next" if self.index is None else self.index
+        limit = 1024 if self.index is None else 2816
+        if not 0 < len(payload) <= limit or self._peer.send(payload) != len(payload):
             raise ValueError("invalid or partial health response")
         data = bytearray()
         while len(data) < len(payload):
@@ -194,7 +200,7 @@ class HealthListener(Listener):
         lengths = [h.partition(b":")[2].strip() for h in headers
                    if h.partition(b":")[0].lower() == b"content-length"]
         if (data != payload or not separator or status != b"HTTP/1.1 200 OK"
-                or lengths != [b"15"] or body != b"antimatter-next"
+                or lengths != [str(len(expected)).encode("ascii")] or body != expected
                 or any(h.lower().startswith(b"transfer-encoding:") for h in headers)):
             raise ValueError("unexpected health response")
         self.response = dict(status=int(status.split()[1]), sha256=sha256(data).hexdigest(),

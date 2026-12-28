@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""Compare two sequential guest HTTP exchanges with Linux, then repeat after restart."""
+"""Compare guest health or renderer HTTP replies with Linux before and after restart."""
 
 import argparse
 from hashlib import sha256
@@ -25,17 +25,19 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def network(run):
+def network(run, clients=2):
     rows = [event for event in run["services"] if event["operation"].startswith("net.")]
-    require(len(rows) == 37, "expected one listener setup and two 17-operation exchanges")
+    require(len(rows) == 3 + clients * 17, "wrong listener setup or exchange count")
     return rows
 
 
-def compare_sockets(rows, reference):
+def compare_sockets(rows, reference, *, index=None):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     port = reference["port"]
-    require(len(rows) == 37 and len(reference["exchanges"]) == 2, "wrong exchange count")
-    request = f"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    clients = 1 if index is not None else 2
+    path = "/" if index is not None else "/healthz"
+    require(len(rows) == 3 + clients * 17 and len(reference["exchanges"]) == clients, "wrong exchange count")
+    request = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     expected = []
 
     def step(op, value, handle=None, argument=0, **fields):
@@ -44,8 +46,8 @@ def compare_sockets(rows, reference):
         expected.append(dict(operation="net." + op, value=value, error="", **fields))
 
     listener = rows[0]["value"]
-    handles = (listener, rows[5]["value"], rows[22]["value"])
-    require(all(type(h) is int and 0 < h < 1 << 60 for h in handles) and len(set(handles)) == 3,
+    handles = (listener, *(rows[5 + i * 17]["value"] for i in range(clients)))
+    require(all(type(h) is int and 0 < h < 1 << 60 for h in handles) and len(set(handles)) == clients + 1,
             "expected distinct listener and peer handles")
     step("listen", listener, port=port)
     step("set_blocking", 0, listener)
@@ -56,6 +58,9 @@ def compare_sockets(rows, reference):
                 and linux["request_bytes"] == len(request)
                 and linux["request_sha256"] == sha256(request.encode("ascii")).hexdigest(),
                 "Linux request or connection close mismatch")
+        if index is not None:
+            require(linux["body_bytes"] == len(index) and linux["body_sha256"] == sha256(index).hexdigest()
+                    and len(index) < linux["response_bytes"] <= 2816, "wrong Linux renderer response")
         step("wait", 1, timeout_ms=100)
         step("next_ready", listener * 8 + 1)
         step("accept", peer, listener)
@@ -94,7 +99,7 @@ def check_settings(run, scenario, settings):
     write, read = "file.write_bytes_durable", "file.read_regular_bytes"
     events = [row for row in run["services"] if row["operation"] == write
               or (row["operation"] == read and row["path"] == path)]
-    if scenario == "repeat":
+    if scenario in ("repeat", "index"):
         verify = dict(initial, operation=read, limit=settings["read_limit"])
         expected = [dict(initial, operation=write, replace=False, value=1), verify, verify,
                     dict(migrated, operation=write, replace=True, value=1)]
@@ -105,6 +110,8 @@ def check_settings(run, scenario, settings):
 
 def check_launch(run, scenario, receipt, report):
     policy = report["linux_probe"]
+    family = scenario.removesuffix("-reopen")
+    require(family in ("repeat", "index") and scenario in policy[family]["fixtures"], "wrong HTTP scenario")
     require(run["status"] == "blocked" and run["scenario"] == scenario and run["role"] == "server"
             and run["execution"] == "anpg-native-nil" and run["network"] == "private-loopback"
             and run["sha256"] == report["roles"]["server"]["sha256"]
@@ -117,38 +124,88 @@ def check_launch(run, scenario, receipt, report):
             and all(type(t) is int and t >= 0 for t in samples) and samples == sorted(samples),
             "incorrect clock service receipt")
     for key, value in (("step_limit", run["steps"]), ("call_limit", run["calls"]), ("clock_limit", len(samples))):
-        require(run[key] == policy["repeat"][key] and type(value) is int and 0 < value <= run[key],
+        require(run[key] == policy[family][key] and type(value) is int and 0 < value <= run[key],
                 f"invalid {key} accounting")
     check_settings(run, scenario, policy["settings"])
-    return network(run)
+    return network(run, policy[family]["clients"])
 
 
-def check(pair):
+def check_snapshot(run, policy, index, setup):
+    """Prove that this response used the signed member and the seeded setup decision."""
+    require(run["setup"] == dict(bytes=len(setup), sha256=sha256(setup).hexdigest()), "wrong setup seed")
+    snapshot = policy["snapshot"]
+    events = run["services"]
+    expected = dict(operation="file.read_rooted_snapshot", path=snapshot["path"], limit=snapshot["read_limit"],
+                    modified_ms=snapshot["modified_ms"], bytes=len(index), sha256=sha256(index).hexdigest(), error="")
+    positions = [i for i, row in enumerate(events) if row["operation"] == expected["operation"]]
+    require(len(positions) == 1, "expected one renderer snapshot")
+    pos = positions[0]
+    require(4 <= pos < len(events) - 2 and events[pos-4]["operation"] == "net.next_ready"
+            and events[pos-3]["operation"] == events[pos+1]["operation"] == "std_time.now"
+            and events[pos+2]["operation"] == "net.send_some", "wrong renderer snapshot order")
+    root = events[pos-2]
+    roots = [row for row in events if row["operation"] == "file.inspect_rooted_directory"
+             and row["path"] == "/state"]
+    require(len(roots) >= 2 and all(row == root for row in roots) and not root["error"]
+            and re.fullmatch(r"[0-9]+:[0-9]+", root["value"]), "missing or changed setup root")
+    decision = dict(operation="file.probe_verified_rooted_path", path=policy["setup"]["path"], value="file", error="")
+    require(events[pos-1] == decision and [row for row in events if row.get("path") == decision["path"]] == [decision]
+            and reliquary.canonical(events[pos]) == reliquary.canonical(expected),
+            "wrong setup decision or renderer snapshot")
+    return root["value"]
+
+
+def setup_bytes(bundle, image, report, folder):
+    function = report["linux_probe"]["index"]["setup"]["function"]
+    result = subprocess.run([bundle / "a2e", "call", image, "server", function],
+                            cwd=folder, env={"HOME": folder, "PATH": os.defpath}, capture_output=True,
+                            check=True, timeout=30)
+    reply = json.loads(result.stdout)
+    require(not result.stderr and reply["role"] == "server" and reply["function"] == function
+            and reply["execution"] == "anpg-native-nil" and reply["sha256"] == report["roles"]["server"]["sha256"]
+            and isinstance(reply["value"], str), "wrong signed setup function")
+    return (reply["value"] + "\n").encode()
+
+
+def check(pair, *, renderer_index=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
-    receipt, report, _ = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
-    require(report["linux_probe"]["schema"] == "a2e.linux.probe.v12", "package with --repeat-health first")
+    receipt, report, spans = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
+    policy = report["linux_probe"]
+    require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13"), "package with --repeat-health first")
+    family = "index" if renderer_index else "repeat"
+    index = setup = None
+    if renderer_index:
+        require(policy["schema"] == "a2e.linux.probe.v13", "package with --renderer-index first")
+        name = "share/antimatter/renderer/index.html"
+        index = bytes(spans[name])
+        require((linux / name).read_bytes() == index, "Linux renderer differs from the signed index")
     for name, digest in (("bin/nilinterpreter", report["runtime"]["bin/nilinterpreter"]),
                          ("share/antimatter/server.nil", report["roles"]["server"]["sha256"])):
         require(sha256((linux / name).read_bytes()).hexdigest() == digest, f"mismatched Linux {name}")
     with tempfile.TemporaryDirectory(prefix="a2e-repeat-") as folder:
-        task = subprocess.run([bundle / "a2e", "probe", image, "server", "repeat-reopen"],
+        if renderer_index:
+            setup = setup_bytes(bundle, image, report, folder)
+        task = subprocess.run([bundle / "a2e", "probe", image, "server", family + "-reopen"],
                               cwd=folder, env={"HOME": folder, "PATH": os.defpath}, capture_output=True,
                               text=True, timeout=90)
-    # Exit 1 is meaningful only with the complete receipt for the denied fifth wait.
+    # Exit 1 is meaningful only with the complete receipt for the denied next wait.
     require(task.returncode == 1 and not task.stderr, task.stderr or "unexpected guest exit")
     restart = json.loads(task.stdout)
     fresh = restart.pop("first_launch")
     runs = [fresh, restart]
     traces = [check_launch(run, scenario, receipt, report)
-              for run, scenario in zip(runs, ("repeat", "repeat-reopen"), strict=True)]
+              for run, scenario in zip(runs, (family, family + "-reopen"), strict=True)]
     require(fresh["settings"] == restart["settings"], "guest store changed on restart")
-    controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces])
+    if renderer_index:
+        roots = [check_snapshot(run, policy["index"], index, setup) for run in runs]
+        require(roots[0] == roots[1], "guest setup root changed on restart")
+    controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces], setup=setup)
     for run, rows, control in zip(runs, traces, controls, strict=True):
         require(run["settings"]["published_sha256"] == control["settings_sha256"]
                 and run["settings"]["published_bytes"] == control["settings_bytes"],
                 f"{control['phase']} settings differ from Linux")
-        compare_sockets(rows, control)
+        compare_sockets(rows, control, index=index)
     require(controls[0]["exchanges"][0]["response_sha256"] == controls[1]["exchanges"][0]["response_sha256"],
             "response changed on restart")
     return {"matches_linux": True, "reliquary": receipt, "guest": runs, "linux": controls}
@@ -157,4 +214,6 @@ def check(pair):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pair", type=Path, help="directory containing linux/ and anomalous/")
-    print(json.dumps(check(parser.parse_args().pair.resolve(strict=True)), indent=2))
+    parser.add_argument("--renderer-index", action="store_true", help="compare the signed index instead of health")
+    args = parser.parse_args()
+    print(json.dumps(check(args.pair.resolve(strict=True), renderer_index=args.renderer_index), indent=2))

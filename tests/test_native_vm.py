@@ -353,6 +353,14 @@ class NativeVMTests(unittest.TestCase):
         self.check_program(number(3), number(42), op("INTEROP_CALL", "intrinsic", "array.new_u8",
                                                     "2", "array<u8>", "i64"), failure=15)
 
+    def test_signed_multiplication_for_renderer_http_dates(self):
+        for left, right, expected in ((-1, 0, 0), (2**40, -129, -129 * 2**40), (-2**62, 2, -2**63)):
+            self.check_program(number(left), number(right), op("MUL", "i64"), value=expected)
+        for left, right in ((-2**63, -1), (2**62, 2), (-2**62, 3)):
+            self.check_program(number(left), number(right), op("MUL", "i64"), failure=16)
+        self.check_program(number(1), op("CAST", "bool"), number(2), op("MUL", "i64"), failure=16)
+        self.check_program(number(3), number(5), op("MUL", "u64"), failure=16)
+
     def test_checked_integer_operations(self):
         self.check_program(number(2**48 + 3), number(2**48 + 1), op("BIT_AND", "i64"), value=2**48 + 1)
         self.check_program(number(-1), number(-2**63), op("BIT_AND", "i64"), value=-2**63)

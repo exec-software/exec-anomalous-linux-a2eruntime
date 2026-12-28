@@ -45,15 +45,15 @@ def capture(role, descriptor, fd=None, mode=""):
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
-             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12}
-    wide = mode.startswith("wide-") or mode == "repeat"
+             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12, "index": 13}
+    wide = mode.startswith("wide-") or mode in ("repeat", "index")
     expected = modes[mode.removeprefix("wide-")] | (int(wide) << 32)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError("wrong probe activation mode")
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 13)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 14)}.get(policy.get("schema"), 0)
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
@@ -93,6 +93,8 @@ for role in ("server", "desktop"):
                     if revision >= 10:
                         suffix += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"]
+                    if revision >= 13:
+                        suffix.append("file.read_rooted_snapshot")
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
                     capture(role, base, fd, "movie")
@@ -103,10 +105,14 @@ for role in ("server", "desktop"):
                     if revision >= 11:
                         capture(role, base, fd, "wide-movie")
                         capture(role, base, fd, "wide-health")
-                    if revision == 12:
+                    if revision >= 12:
                         if "repeat" not in policy:
                             raise ValueError("missing repeat policy")
                         capture(role, base, fd, "repeat")
+                    if revision >= 13:
+                        if "index" not in policy:
+                            raise ValueError("missing renderer index policy")
+                        capture(role, base, fd, "index")
     finally:
         os.close(fd)
 PY
@@ -119,7 +125,7 @@ fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
-                  "repeat-server"] {
+                  "repeat-server", "index-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -133,7 +139,7 @@ fn main() {
         let grants = if matches!(label, "timed-desktop" | "loopback-desktop" | "loopback-server" |
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
                                   "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
-                                  "wide-movie-server" | "wide-health-server" | "repeat-server") {
+                                  "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

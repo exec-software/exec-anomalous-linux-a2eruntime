@@ -34,6 +34,10 @@ MANIFEST = b"/state/vendor/beholdd/manifest.json"
 BINARY = b"ADKS1\0\xff/\x80\x00"
 BOOL_RESULT = "nil::std::core::Result<bool,text>"
 BYTES_RESULT = "nil::std::core::Result<array<u8>,text>"
+SNAPSHOT = "nil::std::io::FileSnapshot"
+SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
+INDEX = bytes(range(256)) * 8
+HEADER = b"h" * 768
 
 
 @dataclass(frozen=True)
@@ -108,6 +112,16 @@ def health_program(turn):
     return body, replies
 
 
+def index_read(root="renderer", name="index", limit=2097152, result=SNAPSHOT_RESULT):
+    return [op("PUSH_CONST_STR", root), op("PUSH_CONST_STR", name), op("PUSH_CONST", str(limit)),
+            service(probe.INDEX_READ, 3, result)]
+
+
+def index_reply():
+    return Exchange(probe.INDEX_READ, b"index.html", first=2097152, value=1700000000000,
+                    data=INDEX + sha256(INDEX).hexdigest().encode())
+
+
 def entropy(size):
     return [op("PUSH_CONST", str(size)), service("random.hex", 1, TEXT_RESULT)]
 
@@ -142,6 +156,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
+              "renderer": b"/renderer", "index": b"index.html", "header": HEADER,
               "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
@@ -183,7 +198,7 @@ class CatalogGateTests(unittest.TestCase):
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode in ("health", "wide-health", "repeat"):
+            if mode in ("health", "wide-health", "repeat", "index"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -202,12 +217,14 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        self.assertEqual(page[32:32+size], exchange.payload)
+                        start = probe.BULK if mode == "index" and exchange.target == "net.send_some" else 32
+                        self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
-                        self.assertLessEqual(len(data), 1024)
+                        start = probe.BULK if exchange.target == probe.INDEX_READ else 32
+                        self.assertLessEqual(len(data), 2816 if start == probe.BULK else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
-                        page[32:32+len(data)] = data
+                        page[start:start+len(data)] = data
                         if corrupt:
                             corrupt(page)
                         page[0] = exchange.status
@@ -297,6 +314,59 @@ class CatalogGateTests(unittest.TestCase):
         self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER * 8 + 1), mode="repeat", failure=15)
         self.invoke([*body, *net_call("receive", PEER, 65536)], *replies, mode="repeat", failure=15)
 
+    def test_index_copies_snapshot_before_reusing_bulk_storage_for_send_and_clocks(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # The outgoing message consumes all 2816 bytes, overwriting the original
+        # snapshot and digest. Clock samples are published here only on exit.
+        body = [clock, op("POP")] * 192 + [
+            *before, *index_read(), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+            op("STORE_LOCAL", "snapshot"), op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+            op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64"),
+            op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT), op("POP"), *after]
+        sent = Exchange("net.send_some", HEADER + INDEX, first=PEER, value=2816)
+        transcript = [*replies, index_reply(), sent, *closed]
+        for field, extra, expected in (("sha256", [], sha256(INDEX).hexdigest()),
+                                       ("modified_ms", [], 1700000000000),
+                                       ("content", [op("PUSH_CONST", "1"), op("GET_INDEX")], 1)):
+            with self.subTest(field=field):
+                check = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", field), *extra]
+                self.assertEqual(self.invoke([*body, *check], *transcript, mode="index", clocks=192,
+                                             kind="text" if field == "sha256" else "i64"), expected)
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="index", failure=15)
+        self.invoke(body, *replies, index_reply(), replace(sent, value=2815), mode="index", failure=15)
+
+    def test_index_requires_one_exact_snapshot_between_ready_drain_and_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        self.invoke(index_read(), mode="index", role="desktop", denied="startup requires server role")
+        early, pending = health_program(turn[:16])
+        self.invoke([*early, *index_read()], *pending, mode="index", failure=15)
+        for mode in ("health", "wide-health", "repeat"):
+            with self.subTest(mode=mode):
+                self.invoke([*before, *index_read()], *replies, mode=mode, failure=15)
+                self.invoke([*before, *net_call("send_some", PEER, "oversize", 0)], *replies,
+                            mode=mode, failure=15)
+        for call in (index_read(root="root"), index_read(name="bare"), index_read(limit=2048),
+                     index_read(result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="index", failure=15)
+        read = [*before, *index_read(), op("POP")]
+        self.invoke([*read, *index_read()], *replies, index_reply(), mode="index", failure=15)
+        oversized = [op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+                     op("PUSH_CONST_STR", "large"), op("STR_CONCAT"), op("PUSH_CONST_STR", "oversize"),
+                     op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        self.invoke([*read, *oversized], *replies, index_reply(), mode="index", failure=15)
+
+    def test_index_refuses_invalid_snapshot_metadata_and_sizes(self):
+        before, replies = health_program(health_turn()[:17])
+        good = index_reply()
+        for bad in (replace(good, value=good.value + 1), replace(good, status=3, value=0),
+                    replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=INDEX + b"g" * 64)):
+            self.invoke([*before, *index_read()], *replies, bad, mode="index", failure=15)
+
     def test_health_rejects_skipped_or_repeated_socket_steps(self):
         turn = health_turn()
         for index in range(len(turn)):
@@ -347,7 +417,8 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
         self.invoke([op("TIME_NOW")], mode="engine", failure=16)
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("repeat", 192, 288), ("wide-health", 128, 288), ("wide-movie", 96, 288),
+        for mode, count, limit in (("index", 192, 288), ("repeat", 192, 288),
+                                   ("wide-health", 128, 288), ("wide-movie", 96, 288),
                                    ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
             with self.subTest(mode=mode):
                 self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock],
@@ -575,12 +646,12 @@ class CatalogGateTests(unittest.TestCase):
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
-                            ("wide-health", 8192), ("repeat", 10240)):
+                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
 
-    def test_only_repeat_gets_a_second_exchange_instruction_budget(self):
+    def test_extended_server_instruction_budgets(self):
         def steps(total):
             # Three setup instructions, six per iteration, then LOAD_LOCAL
             # and the implicit RET. Jump targets skip the label itself.
@@ -590,10 +661,20 @@ class CatalogGateTests(unittest.TestCase):
                     op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
                     *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in (("wide-health", 250000), ("repeat", 327680)):
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
+
+    def test_index_reserves_extra_cells_only_for_its_own_launch(self):
+        def array(size):
+            return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
+                    op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
+        for mode, cells in (("repeat", 8192), ("index", 10240)):
+            with self.subTest(mode=mode):
+                # One aggregate header precedes the contiguous byte cells.
+                self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
+                self.invoke(array(cells), mode=mode, failure=15)
 
     def test_engine_paths_keep_literal_dots_and_empty_filenames(self):
         for key, parent, name in (

@@ -222,8 +222,9 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
+    int index_probe = argc > 2 && !strcmp(argv[1], "--index-probe-fd");
     int repeat = argc > 2 && !strcmp(argv[1], "--repeat-probe-fd");
-    int wide_health = repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
+    int wide_health = index_probe || repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
     int wide_movie = argc > 2 && !strcmp(argv[1], "--wide-movie-probe-fd");
     int health = wide_health || (argc > 2 && !strcmp(argv[1], "--health-probe-fd"));
     int movie = wide_movie || health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
@@ -312,7 +313,7 @@ int main(int argc, char **argv) {
             (timed_probe && PROBE_PAGE->clock_count)) refuse("bad Linux probe channel");
         close(probe_fd);
         clock_granted = (launch[6] & 4) != 0;
-        PROBE_ACTIVE = repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
+        PROBE_ACTIVE = index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
                        engine ? PROBE_ENGINE : pattern ? PROBE_RELAY_PATTERN :
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :

@@ -544,12 +544,14 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
-    def repeat_report(self):
+    def repeat_report(self, *, renderer_index=False):
         policy = reliquary.probe_policy("", b"", listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
                                         pattern=sha256(b"pattern").hexdigest(), engine=True,
-                                        movie=True, health=True, wide=True, repeat=True)
-        return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}}}
+                                        movie=True, health=True, wide=True, repeat=True,
+                                        renderer_index=renderer_index)
+        return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
+                "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
     def test_repeat_requires_v12_and_exact_budget_before_namespace(self):
         for change in ({"clients": 1}, {"wait": reliquary.HEALTH_POLICY["wait"]},
@@ -582,6 +584,53 @@ class ProbeTests(unittest.TestCase):
                                   "server", scenario, ["a2e-nil"], Mock(return_value=b"pattern"),
                                   None, state=probe.StateGrant())
                 self.assertEqual(start.call_args.args[0][1], switch)
+
+    def test_index_requires_the_exact_renderer_projection_and_signed_limits_before_namespace(self):
+        page = {"index.html": b"HTML"}
+        cases = [(None, {}), ({}, {}), ({"index.html": b""}, {}), ({"index.html": b"x" * 2049}, {}),
+                 ({"other.html": b"HTML"}, {}), ({**page, "other.html": b"other"}, {})]
+        cases += [(page, change) for change in ({"clients": 2}, {"wait": reliquary.REPEAT_POLICY["wait"]},
+                  {"clock_limit": 193}, {"local_limit": 256}, {"call_limit": 10241}, {"step_limit": 327681},
+                  {"fixtures": []}, {"schema": "a2e.linux.probe.v12"}, {"operations": []})]
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True)
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            elif "operations" in change:
+                policy["operations"]["server"].remove("file.read_rooted_snapshot")
+            else:
+                policy["index"] = dict(policy["index"], **change)
+            for scenario in ("index", "index-reopen"):
+                with self.subTest(change=change, scenario=scenario, files=files), \
+                        patch.object(probe, "private_loopback") as isolate, \
+                        patch.object(probe.subprocess, "Popen") as start:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+                    start.assert_not_called()
+
+    def test_v13_only_invokes_setup_and_selects_index_switch_for_index(self):
+        for scenario, switch in (("health", "--wide-health-probe-fd"), ("repeat", "--repeat-probe-fd"),
+                                 ("index", "--index-probe-fd"), ("index-reopen", "--index-probe-fd")):
+            files = {"index.html": b"HTML"} if scenario.startswith("index") else None
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe, "guest_setup", return_value={"value": "{}"}) as setup, \
+                    patch.object(probe.subprocess, "Popen", side_effect=RuntimeError("intercepted")) as start:
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, self.repeat_report(renderer_index=True),
+                                  "server", scenario, ["a2e-nil"], Mock(return_value=b"pattern"),
+                                  files, state=probe.StateGrant())
+                self.assertEqual(start.call_args.args[0][1], switch)
+                if files:
+                    setup.assert_called_once()
+                    self.assertIs(setup.call_args.kwargs["index"], True)
+                    controller = probe.StateGrant.return_value.__enter__.return_value
+                    controller.prepare_index.assert_called_once_with(b"{}\n")
+                else:
+                    setup.assert_not_called()
 
     def test_desktop_rejects_host_paths_wrong_order_and_stale_window(self):
         io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 12\nok 46\nok 1\n"))
