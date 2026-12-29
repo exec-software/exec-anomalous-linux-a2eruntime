@@ -1,0 +1,225 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""One short-lived, loopback-only view of admitted renderer bytes.
+
+The caller isolates the listener and WebView in the same private network.
+No request names a file on disk or dispatches a general application command.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import re
+import socket
+from threading import Event, Lock, Thread
+from time import monotonic
+
+
+_HEADER = 8192
+_BODY = 512
+_CLIENTS = 24
+_REQUESTS = 512
+_OUTPUT = 64 << 20
+_MIME = {"html": "text/html; charset=utf-8", "css": "text/css; charset=utf-8",
+         "js": "text/javascript; charset=utf-8", "woff2": "font/woff2", "ttf": "font/ttf",
+         "woff": "font/woff", "png": "image/png", "svg": "image/svg+xml"}
+_SECURITY = (
+    "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    "Cross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: same-origin\r\n"
+    "Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n"
+    "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'none'\r\n"
+)
+_REFUSED = b'{"ok":false,"error":"Unavailable in the renderer probe."}'
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _read(client, host, setup):
+    """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
+    deadline = monotonic() + 2
+
+    def receive():
+        left = deadline - monotonic()
+        if left <= 0:
+            raise ValueError("request timeout")
+        client.settimeout(left)
+        data = client.recv(2048)
+        if not data:
+            raise ValueError("incomplete request")
+        return data
+
+    raw = b""
+    while b"\r\n\r\n" not in raw:
+        if len(raw) >= _HEADER:
+            raise ValueError("header limit")
+        raw += receive()
+    header, _, body = raw.partition(b"\r\n\r\n")
+    if len(header) + 4 > _HEADER:
+        raise ValueError("header limit")
+    start, *lines = header.decode("ascii").split("\r\n")
+    method, target, version = start.split(" ")
+    fields = {}
+    for line in lines:
+        key, sep, value = line.partition(":")
+        key = key.lower()
+        if (not sep or not re.fullmatch("[a-z0-9-]+", key) or key in fields
+                or not re.fullmatch(r"[\t -~]*", value)):
+            raise ValueError("invalid header")
+        fields[key] = value.strip()
+    origin = "http://" + host
+    if (version != "HTTP/1.1" or fields.get("host") != host
+            or fields.get("origin", origin) != origin
+            or any(k in fields for k in ("transfer-encoding", "expect", "upgrade", "content-encoding"))):
+        raise ValueError("invalid origin or framing")
+    if method == "GET" and not body and fields.get("content-length", "0") == "0":
+        if target == "/":
+            return "index.html"
+        if target.startswith("/assets/"):
+            return target[1:]
+        raise ValueError("unknown resource")
+
+    length = fields.get("content-length", "")
+    if (method != "POST" or not setup or target != "/api/bridge" or fields.get("origin") != origin
+            or fields.get("content-type", "").lower() != "application/json"
+            or not re.fullmatch("[1-9][0-9]{0,2}", length) or int(length) > _BODY):
+        raise ValueError("unavailable operation")
+    while len(body) < int(length):
+        body += receive()
+    if len(body) != int(length) or json.loads(body.decode("utf-8"), object_pairs_hook=_unique) != {
+            "channel": "setup:get", "args": []}:
+        raise ValueError("unavailable bridge request")
+    return None
+
+
+class Renderer:
+    """Serve only the main document, its assets and optional guest setup result."""
+
+    def __init__(self, files, setup):
+        self._files = {}
+        total = 0
+        for name, data in files.items():
+            if name != "index.html" and not name.startswith("assets/"):
+                continue
+            mime = _MIME.get(name.rsplit(".", 1)[-1])
+            if (not mime or len(name) > 512
+                    or not all(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part) for part in name.split("/"))):
+                raise ValueError("unsupported renderer resource")
+            total += memoryview(data).nbytes
+            if total > _OUTPUT or len(self._files) >= 4096:
+                raise ValueError("renderer size limit")
+            body = bytes(data)
+            self._files[name] = mime, body, sha256(body).hexdigest()
+        if "index.html" not in self._files or not self._files["index.html"][1]:
+            raise ValueError("missing renderer entry")
+        self._setup = None
+        if setup is not None:
+            if not isinstance(setup, dict) or type(setup.get("showOnStartup")) is not bool:
+                raise ValueError("invalid guest setup")
+            self._setup = json.dumps({"ok": True, "result": setup}, separators=(",", ":"),
+                                     allow_nan=False).encode()
+            if len(self._setup) > 4096:
+                raise ValueError("setup reply limit")
+        self._lock = Lock()
+        self._stop = Event()
+        self._clients = set()
+        self._served = {}
+        self._requests = self._rejected = self._bytes = self._setup_requests = 0
+        self._budget = _OUTPUT
+
+    def __enter__(self):
+        if hasattr(self, "_listener"):
+            raise ValueError("renderer already used")
+        listener = self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.bind(("127.0.0.1", 0))
+            self._host = "127.0.0.1:" + str(listener.getsockname()[1])
+            self.address = "http://" + self._host + "/"
+            listener.listen(_CLIENTS)
+            listener.settimeout(0.05)
+            self._pool = ThreadPoolExecutor(max_workers=_CLIENTS, thread_name_prefix="renderer")
+            self._thread = Thread(target=self._accept, name="renderer-listener")
+            self._thread.start()
+        except BaseException:
+            listener.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        self._listener.close()
+        with self._lock:
+            for client in self._clients:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self._pool.shutdown(wait=True)
+
+    def _accept(self):
+        for _ in range(_REQUESTS):
+            while not self._stop.is_set():
+                try:
+                    client, _ = self._listener.accept()
+                    break
+                except TimeoutError:
+                    pass
+            else:
+                return
+            with self._lock:
+                self._requests += 1
+                if len(self._clients) >= _CLIENTS:
+                    self._rejected += 1
+                    client.close()
+                    continue
+                self._clients.add(client)
+            self._pool.submit(self._serve, client)
+        self._listener.close()
+
+    def _serve(self, client):
+        try:
+            try:
+                name = _read(client, self._host, self._setup)
+                if name is None:
+                    mime, data = "application/json", self._setup
+                else:
+                    mime, data, digest = self._files[name]
+                with self._lock:
+                    if len(data) > self._budget:
+                        raise ValueError("renderer transfer limit")
+                    self._budget -= len(data)
+                status = "200 OK"
+            except (ValueError, KeyError):
+                status, mime, data = "403 Forbidden", "application/json", _REFUSED
+                with self._lock:
+                    self._rejected += 1
+            client.settimeout(2)
+            client.sendall((f"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
+                            + _SECURITY + "\r\n").encode("ascii"))
+            client.sendall(data)
+            if status == "200 OK":
+                with self._lock:
+                    self._bytes += len(data)
+                    if name is None:
+                        self._setup_requests += 1
+                    else:
+                        self._served[name] = digest
+        except OSError:
+            pass  # a disconnected or timed-out client has no delivery receipt
+        finally:
+            with self._lock:
+                self._clients.remove(client)
+            client.close()
+
+    def receipt(self):
+        with self._lock:
+            return {"address": self.address, "files": dict(sorted(self._served.items())),
+                    "setup_requests": self._setup_requests, "rejected": self._rejected,
+                    "requests": self._requests, "bytes": self._bytes}

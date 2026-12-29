@@ -1,0 +1,613 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Exercise the controller without a display, toolkit, or installed application."""
+
+from io import BytesIO
+from hashlib import sha256
+import json
+import mmap
+import os
+import socket
+import struct
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from a2e import probe, reliquary
+
+
+SERVER = reliquary.PROBE_OPS["server"]
+DESKTOP = reliquary.PROBE_OPS["desktop"]
+
+
+def request(number=1, code=1, text=b"/state", *, length=None, first=0, second=0):
+    page = bytearray(4096)
+    page[0] = 1
+    probe.WIRE.pack_into(page, 4, number, code, len(text) if length is None else length, first, second)
+    page[32:32 + len(text)] = text
+    return page
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_sealed_page_commits_success_and_error_only_once(self):
+        events = []
+        with probe.StateGrant(self.root, "private") as state, probe.memory_file("test") as fd:
+            with self.assertRaises(OSError):
+                os.ftruncate(fd, 8192)
+            with mmap.mmap(fd, 4096) as channel:
+                self.assertEqual(channel[:], bytes(4096))
+                channel[:] = request(code=3)
+                probe.serve(channel, state, SERVER, events)
+                self.assertEqual(channel[0], 2)
+                self.assertEqual(probe.WIRE.unpack_from(channel, 4), (1, 3, 0, 1, 0))
+                channel[:] = request(2, 4, b"/state/.server.lock")
+                probe.serve(channel, state, SERVER, events)
+                error = b"file.acquire_file_lock: cannot open lock file"
+                self.assertEqual(channel[0], 3)
+                self.assertEqual(probe.WIRE.unpack_from(channel, 4), (2, 4, len(error), 0, 0))
+                self.assertEqual(channel[32:32 + len(error)], error)
+                channel[:] = request(2, 4, b"/state/.server.lock", first=1)
+                with self.assertRaisesRegex(ValueError, "sequence"):
+                    probe.serve(channel, state, SERVER, events)
+                self.assertFalse(state.locked)
+                self.assertEqual(len(events), 2)
+
+    def test_bad_sequence_opcode_role_size_or_utf8_never_dispatches(self):
+        controller = Mock()
+        for page, allowed, prior in (
+            (request(0), SERVER, 0), (request(2), SERVER, 0), (request(17), SERVER, 16),
+            (request(code=0), SERVER, 0), (request(code=9), DESKTOP, 0),
+            (request(code=1), DESKTOP, 0), (request(code=5), SERVER, 0),
+            (request(length=1025), SERVER, 0), (request(length=0xffffffff), SERVER, 0),
+            (request(text=b"\xff"), SERVER, 0),
+        ):
+            events = [{}] * prior
+            original = bytes(page)
+            with self.subTest(header=page[:32], allowed=allowed):
+                with self.assertRaises(ValueError):
+                    probe.serve(page, controller, allowed, events)
+                self.assertEqual(page, original)
+                self.assertEqual(len(events), prior)
+        controller.request.assert_not_called()
+
+    def test_state_arguments_cannot_expand_the_grant(self):
+        with probe.StateGrant(self.root, "fresh") as state:
+            for bad in (request(code=2, first=1), request(code=2, second=1),
+                        request(code=4, first=2), request(code=2, text=b"/state/../escape")):
+                with self.assertRaises(ValueError):
+                    probe.serve(bad, state, SERVER, [])
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_entropy_once_after_lock_and_watch_redacted_from_receipt(self):
+        code = probe.OPERATIONS.index("random.hex")
+        allowed = reliquary.STARTUP_OPS["server"]
+        listener = SimpleNamespace(watching=True)
+        events = []
+        with probe.StateGrant(self.root, "startup") as state, patch.object(probe.os, "urandom") as draw:
+            page = request(code=code, text=b"", first=24)
+            with self.assertRaisesRegex(ValueError, "entropy"):
+                probe.serve(page, state, allowed, events, listener=listener)
+            state.request("file.create_private_directory", "/state")
+            state.request("file.is_private_directory", "/state")
+            state.request("file.acquire_file_lock", "/state/.server.lock", True)
+            with self.assertRaisesRegex(ValueError, "denied"):
+                probe.serve(page, state, reliquary.LOOPBACK_OPS["server"], events, listener=listener)
+            for inactive in (None, SimpleNamespace(watching=False)):
+                with self.assertRaisesRegex(ValueError, "entropy"):
+                    probe.serve(page, state, allowed, events, listener=inactive)
+            for size, text, second in ((0, b"", 0), (25, b"", 0), (24, b"x", 0), (24, b"", 1)):
+                with self.assertRaisesRegex(ValueError, "entropy"):
+                    probe.serve(request(1, code, text, first=size, second=second),
+                                state, allowed, events, listener=listener)
+            draw.assert_not_called()
+            draw.return_value = bytes(range(24))
+            probe.serve(page, state, allowed, events, listener=listener)
+            self.assertEqual(page[32:80], draw.return_value.hex().encode())
+            self.assertEqual(events, [{"operation": "random.hex", "bytes": 24, "error": ""}])
+            with self.assertRaisesRegex(ValueError, "entropy"):
+                probe.serve(request(2, code, b"", first=24), state, allowed, events, listener=listener)
+            draw.assert_called_once_with(24)
+
+    def test_catalog_wire_spans_and_identity(self):
+        allowed = reliquary.STARTUP_OPS["server"]
+        listener = SimpleNamespace(watching=True)
+        events = []
+        with probe.StateGrant(self.root, "startup") as state:
+            state.request("file.create_private_directory", "/state")
+            state.request("file.is_private_directory", "/state")
+            state.request("file.acquire_file_lock", "/state/.server.lock", True)
+            def call(op, text, first=0, second=0):
+                page = request(1 + len(events), probe.OPERATIONS.index(op), text, first=first, second=second)
+                probe.serve(page, state, allowed, events, listener=listener)
+                _, _, length, prefix, _ = probe.WIRE.unpack_from(page, 4)
+                return bytes(page[32:32+prefix]), bytes(page[32+prefix:32+length])
+            with self.assertRaisesRegex(ValueError, "startup"):
+                call("file.inspect_rooted_directory", b"/state")
+            call("random.hex", b"", 24)
+            root, identity = call("file.inspect_rooted_directory", b"/state")
+            self.assertEqual(root, b"/state")
+            self.assertRegex(identity, rb"^[0-9]+:[0-9]+$")
+            payload = root + identity + b"model-downloads"
+            for a, b in ((0, 1), (1, -1), (len(root), len(payload)), (2, 2), (6, len(identity)-1)):
+                with self.assertRaises(ValueError):
+                    call(probe.CATALOG[0], payload, a, b)
+            self.assertEqual(call(probe.CATALOG[0], payload, 6, len(identity)), (b"", b"missing"))
+            path, child = call(probe.CATALOG[1], payload, 6, len(identity))
+            self.assertEqual(path, b"/state/model-downloads")
+            info = (self.root / "state/model-downloads").stat()
+            self.assertEqual(child, f"{info.st_dev}:{info.st_ino}".encode())
+            self.assertNotEqual(child, identity)
+
+    def test_directory_wire_is_bounded_by_encoded_bytes_and_valid_metadata(self):
+        self.assertEqual(probe.pack_directory([]), ([], b""))
+        rows, data = probe.pack_directory([("β", "file", 3, -1), ("archive", "directory", 0, 123)])
+        self.assertEqual(rows, [{"name": "β", "kind": "file", "size": 3, "modified_ms": -1},
+                                {"name": "archive", "kind": "directory", "size": 0, "modified_ms": 123}])
+        self.assertEqual(data, struct.pack("<BBqq", 2, 0, 3, -1) + "β".encode()
+                         + struct.pack("<BBqq", 7, 1, 0, 123) + b"archive")
+        for bad in (("", "file", 0, 0), ("β" * 128, "file", 1, 0), ("x", "link", 0, 0),
+                    ("x", "directory", 1, 0), ("x", "file", -1, 0), ("x", "file", 1 << 63, 0),
+                    ("x", "file", 0, -(1 << 63) - 1), ("x", "file", 0, 1 << 63)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid catalog entry"):
+                probe.pack_directory([bad])
+        exact = [(f"{n}" + "x" * 237, "file", 0, 0) for n in range(4)]
+        self.assertEqual(len(probe.pack_directory(exact)[1]), 1024)
+        exact[-1] = ("x" * 239, "file", 0, 0)
+        with self.assertRaisesRegex(ValueError, "excessive catalog reply"):
+            probe.pack_directory(exact)
+
+    def prepare_journal(self):
+        state = self.enterContext(probe.StateGrant(self.root, "catalog-seeded"))
+        events = []
+        watch = SimpleNamespace(watching=True)
+
+        def call(op, text=b"", first=0, second=0, third=0, *, listener=watch, allowed=reliquary.CATALOG_OPS["server"]):
+            page = request(len(events) + 1, probe.OPERATIONS.index(op), text, first=first, second=second)
+            struct.pack_into("<q", page, 1192, third)
+            probe.serve(page, state, allowed, events, listener=listener)
+            _, _, length, reply, reserved = probe.WIRE.unpack_from(page, 4)
+            self.assertEqual(reserved, 0)
+            return page[0], reply, bytes(page[32:32+length])
+
+        call("file.create_private_directory", b"/state")
+        call("file.is_private_directory", b"/state")
+        call("file.acquire_file_lock", b"/state/.server.lock", 1)
+        call("random.hex", first=24)
+        _, offset, result = call("file.inspect_rooted_directory", b"/state")
+        root, identity = result[:offset], result[offset:]
+
+        def child(op, name, limit=0):
+            return call(op, root + identity + name, len(root), len(identity), limit)
+
+        child(probe.CATALOG[0], b"model-downloads")
+        _, offset, result = child(probe.CATALOG[1], b"model-downloads")
+        folder, key = result[:offset], result[offset:]
+        with self.assertRaises(ValueError):
+            call(probe.LIST, folder + key, len(folder), len(key), 4097)
+        expected = (struct.pack("<BBqq", 7, 1, 0, 1_700_000_000_123) + b"archive"
+                    + struct.pack("<BBqq", 10, 0, 4, 1_700_000_000_123) + b"marker.txt")
+        self.assertEqual(call(probe.LIST, folder + key, len(folder), len(key), 4096), (2, 2, expected))
+        self.assertEqual(events[-1]["path"], "/state/model-downloads")
+        self.assertEqual(events[-1]["limit"], 4096)
+        child(probe.CATALOG[0], b"pensieve")
+        self.assertEqual(child(probe.INSPECT, b"pensieve")[0], 3)
+        self.assertEqual(call("file.inspect_rooted_directory", b"/share/antimatter/vendor/pensieve")[0], 3)
+        for name in (b"ny-tools.json", b"tasks.json"):
+            self.assertEqual(child(probe.CATALOG[0], name), (2, 0, b"missing"))
+        self.assertEqual(child(probe.SNAPSHOT, b"idle-compaction.json", 4096),
+                         (3, 0, b"file.read_rooted_snapshot: cannot open singly linked regular file"))
+        with self.assertRaisesRegex(ValueError, "journal"):
+            call("random.bytes", first=16)
+        call("file.exists", b"/state/impulse-schedule.json")
+        return state, events, call, child
+
+    def test_journal_entropy_is_binary_single_use_and_redacted(self):
+        _, events, call, _ = self.prepare_journal()
+        original = list(events)
+        data = b"\x00\xff\x80\x7f" + bytes(range(12))
+        with patch.object(probe.os, "urandom", return_value=data) as draw:
+            with self.assertRaisesRegex(ValueError, "denied"):
+                call("random.bytes", first=16, allowed=reliquary.STARTUP_OPS["server"])
+            for listener in (None, SimpleNamespace(watching=False)):
+                with self.assertRaisesRegex(ValueError, "journal"):
+                    call("random.bytes", first=16, listener=listener)
+            for args in ((b"", 0), (b"", 15), (b"", 17), (b"x", 16), (b"", 16, 1), (b"", 16, 0, 1)):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    call("random.bytes", *args)
+            self.assertEqual(events, original)
+            draw.assert_not_called()
+            self.assertEqual(call("random.bytes", first=16), (2, 0, data))
+            self.assertEqual(events[-1], {"operation": "random.bytes", "bytes": 16, "error": ""})
+            self.assertNotIn(data.hex(), json.dumps(events))
+            with self.assertRaisesRegex(ValueError, "journal"):
+                call("random.bytes", first=16)
+            draw.assert_called_once_with(16)
+
+    def test_journal_receipt_alone_cannot_replace_profile_or_lock_checks(self):
+        events = [{"operation": "file.exists", "path": "/state/impulse-schedule.json", "value": 0, "error": ""}]
+        listener = SimpleNamespace(watching=True)
+        page = request(2, probe.OPERATIONS.index("random.bytes"), b"", first=16)
+        with probe.StateGrant(self.root, "catalog") as state, patch.object(probe.os, "urandom") as draw:
+            for locked in (False, True):
+                if locked:
+                    state.request("file.create_private_directory", "/state")
+                    state.request("file.is_private_directory", "/state")
+                    state.request("file.acquire_file_lock", "/state/.server.lock", True)
+                with self.subTest(locked=locked), self.assertRaisesRegex(ValueError, "journal"):
+                    probe.serve(page, state, reliquary.CATALOG_OPS["server"], events, listener=listener)
+            draw.assert_not_called()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(page[0], 1)
+
+    def test_short_journal_entropy_never_publishes_a_result(self):
+        _, events, call, _ = self.prepare_journal()
+        before = list(events)
+        with patch.object(probe.os, "urandom", return_value=b"short"), self.assertRaisesRegex(ValueError, "incomplete"):
+            call("random.bytes", first=16)
+        self.assertEqual(events, before)
+
+    def test_settings_checksum_requires_the_bound_lock_and_fixed_empty_store(self):
+        state, events, call, child = self.prepare_journal()
+        op = "checksum.sha256_hex"
+        payload = b"ADKS1\0"
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            call(op, payload)
+        call("random.bytes", first=16)
+        child(probe.CATALOG[0], b"dimension-settings")
+        created = child(probe.CATALOG[1], b"dimension-settings")
+        self.assertEqual(child(probe.INSPECT, b"dimension-settings"), created)
+        call("file.is_private_directory", b"/state/dimension-settings")
+        lock = b"/state/dimension-settings/settings.lock"
+        self.assertEqual(call("file.acquire_file_lock", lock)[0], 3)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            call(op, payload)
+        self.assertEqual(call("file.acquire_file_lock", lock, 1)[0], 2)
+        self.assertTrue(state.settings_locked)
+        original = list(events)
+        actual = self.root / "state/dimension-settings/settings.lock"
+        retired = actual.with_name("previous")
+        actual.rename(retired)
+        actual.touch(mode=0o600)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            call(op, payload)
+        retired.replace(actual)
+        with self.assertRaisesRegex(ValueError, "denied"):
+            call(op, payload, allowed=reliquary.STARTUP_OPS["server"])
+        for listener in (None, SimpleNamespace(watching=False)):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                call(op, payload, listener=listener)
+        for args in ((b"",), (b"ADKS1",), (b"ADKS2\0",), (payload + b"x",), (payload, 1),
+                     (payload, 0, 1), (payload, 0, 0, 1)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                call(op, *args)
+        self.assertEqual(events, original)
+        digest = sha256(payload).hexdigest()
+        self.assertEqual(call(op, payload), (2, 0, digest.encode()))
+        self.assertEqual(events[-1], {"operation": op, "bytes": len(payload), "value": digest, "error": ""})
+        self.assertNotIn("ADKS1", json.dumps(events))
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            call(op, payload)
+
+    def test_relay_entropy_is_ordered_and_redacted(self):
+        state = Mock(spec=probe.StateGrant, starting=True)
+        events = [{"operation": "random.hex", "bytes": 24}, {"operation": "random.bytes", "bytes": 16},
+                  {"operation": probe.HELD, "value": 1}]
+        def draw(size=8):
+            page = request(len(events) + 1, probe.OPERATIONS.index("random.hex"), b"", first=size)
+            probe.serve(page, state, ["random.hex"], events, listener=SimpleNamespace(watching=True))
+            return page
+
+        with patch.object(probe.os, "urandom", return_value=bytes(range(8))) as entropy:
+            with self.assertRaises(ValueError):
+                draw(7)
+            events[-1]["value"] = 0
+            with self.assertRaises(ValueError):
+                draw()
+            events[-1]["value"] = 1
+            page = draw()
+            with self.assertRaises(ValueError):
+                draw()
+            entropy.assert_called_once_with(8)
+            state.relay_ready.assert_called_once_with()
+        self.assertEqual(page[32:48], b"0001020304050607")
+        self.assertEqual(events[-1], {"operation": "random.hex", "bytes": 8, "error": ""})
+
+    def test_pattern_wire_keeps_raw_text_out_of_receipts(self):
+        state = Mock(spec=probe.StateGrant)
+        raw = b"(.+)secret"
+        page = request(1, probe.OPERATIONS.index(probe.SEARCH), raw, first=4)
+        struct.pack_into("<q", page, 1192, 1)
+        events = []
+        words = [1, 0, 6, 0, 6]
+        result = struct.pack("<5q", *words)
+        watch = SimpleNamespace(watching=True)
+        with patch.object(probe.subprocess, "run", return_value=SimpleNamespace(
+                stdout=result, stderr=b"", returncode=0)) as execute:
+            with self.assertRaises(ValueError):
+                probe.serve(page, state, [probe.SEARCH], events, listener=watch)
+            with self.assertRaises(ValueError):
+                probe.serve(page, state, [], events, listener=watch, pattern_fd=50)
+            execute.assert_not_called()
+            probe.serve(page, state, [probe.SEARCH], events, listener=watch, pattern_fd=50)
+            state.relay_search.assert_called_once_with()
+            self.assertEqual(execute.call_args.kwargs["input"], struct.pack("<4q", 4, 6, 0, 1) + raw)
+            self.assertEqual(execute.call_args.kwargs["pass_fds"], (50,))
+        self.assertEqual(page[32:32+len(result)], result)
+        self.assertEqual(events, [{"operation": "regex.search", "pattern_bytes": 4, "input_bytes": 6,
+                                   "start": 0, "full": True, "result": words, "error": ""}])
+
+    def test_invalid_pattern_requests_and_capture_replies(self):
+        with patch.object(probe.subprocess, "run") as execute:
+            for split, full in ((-1, 0), (3, 1), (1, 2)):
+                with self.assertRaises(ValueError):
+                    probe.pattern_search(50, b"ab", split, 0, full)
+            execute.assert_not_called()
+            for response in (b"", bytes(9), bytes(1032), *(struct.pack(f"<{len(row)}q", *row)
+                    for row in ((-1,), (6,), (1,), (0, 0, 1), (1, -1, -1), (1, 1, 1),
+                                (1, 0, 1, -1, 0), (1, 0, 1, 1, 2)))):
+                execute.return_value = SimpleNamespace(stdout=response, stderr=b"", returncode=0)
+                with self.assertRaises(ValueError):
+                    probe.pattern_search(50, b"ab", 1, 0, 0)
+
+    def test_settings_wire_keeps_binary_data_out_of_receipts(self):
+        path = b"/state/dimension-settings/settings.bin"
+        payload = b"\0\xff\x80"
+        state = Mock(spec=probe.StateGrant, starting=True, settings_locked=True)
+        state.write_settings.return_value = (1, "")
+        state.read_settings.return_value = payload
+        events = []
+        allowed = reliquary.SETTINGS_OPS["server"]
+        listener = SimpleNamespace(watching=True)
+        page = request(1, probe.OPERATIONS.index(probe.WRITE), path + payload, first=len(path), second=1)
+        probe.serve(page, state, allowed, events, listener=listener)
+        state.write_settings.assert_called_once_with(path.decode(), payload, True)
+        self.assertEqual(probe.WIRE.unpack_from(page, 4)[2:], (0, 1, 0))
+        page = request(2, probe.OPERATIONS.index(probe.READ), path, first=262144)
+        probe.serve(page, state, allowed, events, listener=listener)
+        self.assertEqual(bytes(page[32:35]), payload)
+        self.assertEqual(probe.WIRE.unpack_from(page, 4)[2:], (3, 0, 0))
+        meta = {"path": path.decode(), "error": "", "bytes": 3, "sha256": sha256(payload).hexdigest()}
+        self.assertEqual(events, [dict(meta, operation=probe.WRITE, value=1, replace=True),
+                                  dict(meta, operation=probe.READ, limit=262144)])
+
+    def test_engine_manifest_error_is_not_a_successful_zero_byte_read(self):
+        path = b"/state/vendor/beholdd/manifest.json"
+        message = "file.read_regular_bytes: cannot open a no-follow regular file"
+        state = Mock(spec=probe.StateGrant, starting=True, settings_locked=True, engine_active=True)
+        state.engine_manifest.return_value = 0, message
+        watch = SimpleNamespace(watching=True)
+        page = request(code=probe.OPERATIONS.index(probe.READ), text=path, first=65536)
+        events = []
+        for listener in (None, SimpleNamespace(watching=False)):
+            with self.assertRaises(ValueError):
+                probe.serve(page, state, [probe.READ], events, listener=listener)
+        state.engine_manifest.assert_not_called()
+        probe.serve(page, state, [probe.READ], events, listener=watch)
+        state.read_settings.assert_not_called()
+        state.engine_manifest.assert_called_once_with(path.decode(), 65536)
+        self.assertEqual(page[0], 3)
+        self.assertEqual(probe.WIRE.unpack_from(page, 4)[2:], (len(message), 0, 0))
+        self.assertEqual(page[32:32+len(message)], message.encode())
+        self.assertEqual(events, [{"operation": probe.READ, "path": path.decode(),
+                                   "limit": 65536, "error": message}])
+
+    def test_invalid_settings_arguments_fail_before_io(self):
+        path = b"/state/dimension-settings/settings.bin"
+        state = Mock(spec=probe.StateGrant, starting=True, settings_locked=True)
+        watch = SimpleNamespace(watching=True)
+        allowed = reliquary.SETTINGS_OPS["server"]
+        for op, text, a, b in ((probe.WRITE, path, 0, 0), (probe.WRITE, path, len(path), 0),
+                               (probe.WRITE, path + b"body", len(path), 2), (probe.REGULAR, path, 1, 0),
+                               (probe.READ, path, 262144, 1), (probe.HELD, path, 1, 0),
+                               (probe.HELD, b"", 1, 1)):
+            with self.subTest(op=op, first=a, second=b), self.assertRaises(ValueError):
+                probe.serve(request(1, probe.OPERATIONS.index(op), text, first=a, second=b),
+                            state, allowed, [], listener=watch)
+        for op in probe.SETTINGS_ONLY:
+            with self.assertRaisesRegex(ValueError, "denied"):
+                probe.serve(request(code=probe.OPERATIONS.index(op)), state,
+                            reliquary.CATALOG_OPS["server"], [], listener=watch)
+        state.settings_locked = False
+        with self.assertRaisesRegex(ValueError, "locked startup"):
+            probe.serve(request(code=probe.OPERATIONS.index(probe.WRITE), text=path+b"x", first=len(path)),
+                        state, allowed, [], listener=watch)
+        self.assertFalse(state.method_calls)
+
+    def test_wall_time_needs_signed_request_and_locked_state(self):
+        op = "std_time.now"
+        allowed = reliquary.TIMED_OPS["server"]
+        page = request(code=probe.OPERATIONS.index(op), text=b"")
+        with probe.StateGrant(self.root, "private") as state:
+            with self.assertRaisesRegex(ValueError, "locked"):
+                probe.serve(page, state, allowed, [])
+            state.request("file.is_private_directory", "/state")
+            state.request("file.acquire_file_lock", "/state/.server.lock", True)
+            with self.assertRaisesRegex(ValueError, "denied"):
+                probe.serve(page, state, SERVER, [])
+            for bad in (dict(text=b"nonempty"), dict(text=b"", first=1), dict(text=b"", second=1)):
+                with self.assertRaises(ValueError):
+                    probe.serve(request(code=probe.OPERATIONS.index(op), **bad), state, allowed, [])
+            # Wall time can move backwards. Never clamp it to the previous sample.
+            events = []
+            with patch.object(probe.time, "time_ns", side_effect=[2000001, 1999999]):
+                probe.serve(page, state, allowed, events)
+                probe.serve(request(2, probe.OPERATIONS.index(op), b""), state, allowed, events)
+            self.assertEqual([v["value"] for v in events], [2, 1])
+
+    def test_occupied_probe_cannot_choose_a_network_endpoint(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            ip, port = reservation.getsockname()
+            with patch.object(probe.socket, "socket") as create:
+                for host, number, depth in (("localhost", port, 512), (ip, port+1, 512), (ip, port, 1)):
+                    with self.assertRaises(ValueError):
+                        probe.occupied_error(reservation, host, number, depth)
+                with self.assertRaises(ValueError):
+                    probe.occupied_error(None, ip, port, 512)
+                create.assert_not_called()
+            self.assertEqual(probe.occupied_error(reservation, ip, port, 512), (0, "net: Address already in use"))
+            self.assertEqual(reservation.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 0)
+
+    @patch.object(probe.select, "select", return_value=([1], [], []))
+    def test_ready_handle_order_and_field_limits(self, _ready):
+        io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 0\nok 1\nok 2\nok text:\nok 1\nok 1\n"))
+        desktop = probe.Desktop(io)
+        allowed = reliquary.TIMED_OPS["desktop"]
+        desktop.request(DESKTOP[0], probe.PROVIDER, 0, 0)
+        desktop.request(DESKTOP[1], "Antimatter", 1200, 800)
+        self.assertEqual(desktop.request("webview.v1.poll", "", 1, 0), (2, ""))
+        for name, field, handle in (("event_text", "detail", 1), ("event_text", "kind", 2),
+                                    ("event_number", "detail", 2), ("release_event", "", 1)):
+            with self.assertRaises(ValueError):
+                desktop.request("webview.v1."+name, field, handle, 0)
+        events = []
+        page = request(code=probe.OPERATIONS.index("webview.v1.event_text"), text=b"detail", first=2)
+        probe.serve(page, desktop, allowed, events)
+        self.assertEqual((page[0], events[0]["value"], events[0]["field"]), (2, "", "detail"))
+        desktop.request("webview.v1.release_event", "", 2, 0)
+        with self.assertRaises(ValueError):
+            desktop.request("webview.v1.event_text", "detail", 2, 0)
+        page = request(2, probe.OPERATIONS.index("webview.v1.set_minimum_window_size"), b"", first=1, second=640)
+        with self.assertRaises(ValueError):
+            probe.serve(page, desktop, allowed, events)
+        struct.pack_into("<q", page, 1192, 480)
+        probe.serve(page, desktop, allowed, events)
+        self.assertEqual(page[0], 2)
+
+    @patch.object(probe.select, "select", return_value=([1], [], []))
+    def test_smoke_pins_navigation_operation_and_script_before_dispatch(self, _select):
+        address = "http://127.0.0.1:34567/"
+        script = "return document.title"
+        replies = b"ok 4\nok 3\nok 1\nok 1\nok 7\n"
+        io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(replies))
+        smoke = dict(reliquary.SMOKE, script_sha256=reliquary.digest(script.encode()))
+        desktop = probe.Desktop(io, address, smoke)
+        desktop.window, desktop.phase = 1, "minimum"
+        navigate, evaluate = "webview.v1.navigate", "webview.v1.evaluate_function"
+        for url in (probe.ADDRESS, address + "assets/", address + "\nshow", "https://example.org/"):
+            with self.assertRaises(ValueError):
+                desktop.request(navigate, url, 1, 0)
+        self.assertEqual(io.stdin.getvalue(), b"")
+        self.assertEqual(desktop.request(navigate, address, 1, 0), (4, ""))
+        for op, arg in ((navigate, address), (evaluate, script), ("webview.v1.show", "")):
+            with self.assertRaises(ValueError):
+                desktop.request(op, arg, 1, 0)
+        desktop.request("webview.v1.poll", "", 1, 0)
+        desktop.fields = {"kind": 3, "operation": 4, "window": 1, "payload_json": json.dumps(address)}
+        desktop.request("webview.v1.release_event", "", 3, 0)
+        desktop.request("webview.v1.show", "", 1, 0)
+        for body in ("", script + "\n", "return 'ready'"):
+            with self.assertRaises(ValueError):
+                desktop.request(evaluate, body, 1, 0)
+        self.assertEqual(desktop.request(evaluate, script, 1, 0), (7, ""))
+        self.assertEqual(io.stdin.getvalue().decode().splitlines(), [
+            f"navigate {address}", "poll", "release_event 3", "show", "evaluate_function " + script.encode().hex()])
+
+    @patch.object(probe.select, "select", return_value=([1], [], []))
+    def test_smoke_refuses_unmatched_navigation_and_unexpected_delay(self, _select):
+        address = "http://127.0.0.1:34567/"
+        for field, wrong in (("operation", 99), ("window", 2), ("payload_json", json.dumps(probe.ADDRESS))):
+            io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 1\n"))
+            desktop = probe.Desktop(io, address, reliquary.SMOKE)
+            desktop.window, desktop.phase, desktop.pending, desktop.event = 1, "navigation", 4, 3
+            desktop.fields = {"kind": 3, "operation": 4, "window": 1, "payload_json": json.dumps(address)}
+            desktop.fields[field] = wrong
+            with self.assertRaises(ValueError):
+                desktop.request("webview.v1.release_event", "", 3, 0)
+        with patch.object(probe.time, "sleep") as sleep:
+            with self.assertRaises(ValueError):
+                desktop.request("TIME_SLEEP", "", 25, 0)
+            desktop.phase = "retry"
+            for ms in (-1, 0, 24, 26, 1000):
+                with self.assertRaises(ValueError):
+                    desktop.request("TIME_SLEEP", "", ms, 0)
+            desktop.request("TIME_SLEEP", "", 25, 0)
+            with self.assertRaises(ValueError):
+                desktop.request("TIME_SLEEP", "", 25, 0)
+            sleep.assert_called_once_with(0.025)
+
+    def test_namespace_failure_stops_before_listener_or_guest(self):
+        report = {"linux_probe": {"schema": "a2e.linux.probe.v3", "operations": reliquary.LOOPBACK_OPS},
+                  "roles": {"server": {"sha256": "a" * 64}}}
+        with patch.object(probe, "private_loopback", side_effect=ValueError("isolation failed")), \
+                patch.object(probe.socket, "socket") as socket_open, patch.object(probe.subprocess, "Popen") as start:
+            with self.assertRaisesRegex(ValueError, "isolation failed"):
+                probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                            "server", "listener", ["a2e-nil"], reliquary.snapshot)
+            socket_open.assert_not_called()
+            start.assert_not_called()
+
+    def test_desktop_rejects_host_paths_wrong_order_and_stale_window(self):
+        io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 12\nok 46\nok 1\n"))
+        desktop = probe.Desktop(io)
+        configure, window, show, close = DESKTOP
+        with patch.object(probe.select, "select", return_value=([io.stdout], [], [])):
+            with self.assertRaises(ValueError):
+                desktop.request(configure, "/tmp/provider.so", 0, 0)
+            with self.assertRaises(ValueError):
+                desktop.request(window, "Antimatter", 1200, 800)
+            self.assertEqual(desktop.request(configure, probe.PROVIDER, 0, 0), (12, ""))
+            self.assertEqual(desktop.request(window, "Antimatter", 1200, 800), (46, ""))
+            with self.assertRaises(ValueError):
+                desktop.request(show, "", 47, 0)
+            self.assertEqual(desktop.request(close, "", 46, 0), (1, ""))
+            with self.assertRaises(ValueError):
+                desktop.request(show, "", 46, 0)
+        self.assertEqual(io.stdin.getvalue(), b"configure\nwindow 1200 800 Antimatter\nclose\n")
+
+    def test_wrong_adapter_or_provider_identity_refused_before_process_start(self):
+        provider = "lib/libnilwebview.so"
+        adapter = "libexec/probe-webview"
+        report = {"runtime": {provider: reliquary.digest(b"provider")},
+                  "linux_probe": {"adapter_sha256": reliquary.digest(b"adapter")}}
+        for name in (provider, adapter):
+            (self.root / name).parent.mkdir()
+        for changed in (adapter, provider):
+            for name, data in ((adapter, b"adapter"), (provider, b"provider")):
+                (self.root / name).write_bytes(data + (b"!" if name == changed else b""))
+            with self.subTest(changed=changed), patch.object(probe.subprocess, "Popen") as start:
+                with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                    with probe.webview(self.root, report, self.root, reliquary.snapshot):
+                        self.fail("mismatched provider or adapter was launched")
+                start.assert_not_called()
+
+    def test_short_private_x11_socket_path_and_wayland_binding(self):
+        report = {"runtime": {"lib/libnilwebview.so": reliquary.digest(b"p")},
+                  "linux_probe": {"adapter_sha256": reliquary.digest(b"a")}}
+        inherited = self.root / ("long-" * 22)
+        inherited.mkdir()
+        for display in ({"DISPLAY": ":99"}, {}, {"WAYLAND_DISPLAY": "wayland-1"}):
+            env = dict(display, XDG_RUNTIME_DIR=str(inherited), TMPDIR=str(inherited))
+            with self.subTest(display=display), patch.dict(os.environ, env, clear=True), \
+                    patch.object(probe.subprocess, "Popen") as start:
+                start.return_value.__enter__.return_value.wait.return_value = 0
+                with probe.webview(self.root, report, self.root, Mock(side_effect=[b"p", b"a"])):
+                    runtime = Path(start.call_args.kwargs["env"]["XDG_RUNTIME_DIR"])
+                    if "WAYLAND_DISPLAY" in display:
+                        self.assertEqual(runtime, inherited)
+                    else:
+                        self.assertLess(len(os.fsencode(runtime)), 40)
+                        self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(runtime.exists(), "WAYLAND_DISPLAY" in display)
+                self.assertTrue(inherited.exists())
+
+    def test_success_from_wrong_task_is_not_a_probe_result(self):
+        report = {"linux_probe": {"operations": reliquary.PROBE_OPS},
+                  "roles": {"server": {"sha256": "a" * 64}}}
+        reply = {"role": "server", "function": "main", "execution": "anpg-native-nil",
+                 "sha256": "a" * 64}
+        for change in ({"role": "desktop"}, {"function": "helper"}, {"sha256": "b" * 64}):
+            with self.subTest(change=change), patch.object(probe.subprocess, "Popen") as start:
+                task = start.return_value.__enter__.return_value
+                task.poll.return_value = task.returncode = 0
+                task.communicate.return_value = json.dumps(dict(reply, **change)).encode(), b""
+                with self.assertRaisesRegex(ValueError, "different edition"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                "server", "fresh", ["a2e-nil"], reliquary.snapshot)

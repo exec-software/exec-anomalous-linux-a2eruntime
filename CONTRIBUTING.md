@@ -14,9 +14,12 @@ See seed.md for the current state and next work.
 3. Update this repository's documentation when behavior changes.
 4. Run the checks below and `git diff --check` before submitting a change.
 
-There is no build yet. Before code lands, the loader/shim architecture
-note in seed.md must be settled; after that, the repository's own check
-target will live here.
+Run the offline checks with `python3 -m unittest discover -s tests -v`.
+For changes to the loader or packaging, follow [the paired build](README.md),
+including both the upstream profile check and the live delivery rejection
+tests. Include signed invalid payloads as well as corrupted signatures.
+Run the desktop comparison when changing application startup. Record
+any skipped checks and keep the distinction between guest and host explicit.
 
 ## Issues and pull requests
 
