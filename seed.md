@@ -123,9 +123,13 @@ publishes a pinned conversation, reopens it under the server lock and
 serves the same bytes after restart. The reopened WebView requests the
 saved list and displays A2E notebook. Linux matched 54 of 58 responses
 exactly and the remaining four passed the setup timestamp checks.
-Next, exercise an edit to an existing conversation and refuse a stale
-revision. Keep renderer autosave, event streaming and personal profiles
-separate.
+[ADR 0031](docs/adr/0031-conversation-edit.md) covers v23. The guest
+saves a message to the original thread. A stale edit returns the same
+accepted message without a second write. The reopened WebView reads
+revision 2. Linux matched 58 of 62 responses exactly and the remaining
+four passed the setup timestamp checks. Next, exercise a conversation
+save originating in the renderer. Keep model requests, event streaming
+and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

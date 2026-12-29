@@ -41,19 +41,20 @@ typedef struct {
     uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received, slot;
     int64_t listener, removal;
     uint32_t global_count, cells_used, cell_limit, send_state, turn, clients;
+    /* Keep hot stack and text arena fields together for short x86 offsets. */
+    uint8_t *strings;
+    uint32_t text_limit, served, history_recovered;
+    Value stack[STACK];
     Span current;
     Instruction *last;
-    Value stack[STACK];
     Span instance, config[CONFIG], argv[STACK];
     Index db;
     Frame frames[DEPTH];
     /* Split a single instruction pool between the active functions. */
     Instruction code[CODE];
     struct { Span name; Value value; } globals[GLOBALS];
-    uint8_t *strings;
     const uint8_t *setup_witness;
     Span setup_identity;
-    uint32_t text_limit, served, history_recovered;
     Span reply[REPLY];
     int64_t peers[SESSION_CLIENTS + SURFACE_POSTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
@@ -409,7 +410,8 @@ static int request(Machine *m) {
     /* The larger asset text pool does not raise the NILData output budget. */
     if (left > (1u << 20)) left = 1u << 20;
     if (!nil_data_request(span(op), span(source), span(arg), index.num, m->strings + m->used,
-                          left, &used, m->reply, REPLY, &count) || used > left || count > REPLY) return 0;
+                          left, &used, m->reply, REPLY, &count, PROBE_LIVE == PROBE_HISTORY_EDIT) ||
+        used > left || count > REPLY) return 0;
     m->used += used;
     for (uint32_t i = 0; i < count; ++i)
         if (!push_string(m, m->reply[i])) return 0;
@@ -735,8 +737,9 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
             if (args[2].kind != NIL_BOOL || !bytes_text(m,args[1],&text)) return 0;
             second = args[2].num;
             if (PROBE_LIVE >= PROBE_EDIT) {
-                int history = PROBE_LIVE == PROBE_HISTORY_SAVE;
-                if (m->send_state != STORE_PENDING || second != (history ? 0 : 1) || m->network_step != TOTAL_STEPS - 3) return 0;
+                int history = PROBE_LIVE >= PROBE_HISTORY_SAVE;
+                if (m->send_state != STORE_PENDING || second != (PROBE_LIVE != PROBE_HISTORY_SAVE) ||
+                    m->network_step != TOTAL_STEPS - 3) return 0;
                 if (PROBE_LIVE != PROBE_EDIT && (text.n - 1 >= STATE_BYTES ||
                     !IS(span(args[0]),history ? "/state/conversations.json" : "/state/user.json"))) return 0;
                 m->send_state = PROBE_LIVE == PROBE_EDIT ? REMOVE_PENDING : POST_READY;
@@ -940,7 +943,8 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
     } else if (op == PROBE_READ && (state == 2 || m->send_state == HISTORY_PENDING)) {
         if (m->send_state == HISTORY_PENDING) {
             if (state != 2 || page->length - 1 >= STATE_BYTES) return 0;
-            m->send_state = m->network_step ? POST_READY : NEED_SNAPSHOT;
+            m->send_state = !m->network_step ? NEED_SNAPSHOT :
+                            PROBE_LIVE == PROBE_HISTORY_EDIT && m->turn == 2 ? STORE_PENDING : POST_READY;
         }
         if (page->first || first < page->length || !bytes_array(m,page->text,page->length,0)) return 0;
         result = m->stack[--m->sp];
@@ -1334,16 +1338,18 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!aggregate(m, RECORD, a[0], 0)) return 14;
         } else if (((op == OP_SET_FIELD) || (op == OP_GET_FIELD)) && n == 1) {
             if (!member(m, a[0], (op == OP_SET_FIELD), available)) return 14;
-        } else if ((op == OP_SET_INDEX) && !n && available >= 3) {
-            Value item = m->stack[--m->sp], i = m->stack[--m->sp], v = m->stack[--m->sp];
-            if (v.kind != ARRAY || i.kind != NIL_INT || i.num < 0 ||
-                i.num >= m->cells[v.id].value.num || !element(&item,span(v))) return 14;
-            m->cells[m->cells[v.id].first+i.num].value = item;
-        } else if ((op == OP_GET_INDEX) && !n && available >= 2) {
-            Value i = m->stack[--m->sp], v = m->stack[--m->sp];
-            if (v.kind != ARRAY || i.kind != NIL_INT || i.num < 0 ||
-                i.num >= m->cells[v.id].value.num ||
-                !push(m, m->cells[m->cells[v.id].first+i.num].value)) return 14;
+        } else if (!n && (op == OP_GET_INDEX || op == OP_SET_INDEX)) {
+            uint32_t store = op == OP_SET_INDEX;
+            if (available < 2 + store) return 16;
+            m->sp -= 2 + store;
+            Value *args = m->stack + m->sp;
+            if (args[0].kind != ARRAY || args[1].kind != NIL_INT ||
+                (uint64_t)args[1].num >= (uint64_t)m->cells[args[0].id].value.num) return 14;
+            Value *item = &m->cells[m->cells[args[0].id].first + args[1].num].value;
+            if (store) {
+                if (!element(&args[2],span(args[0]))) return 14;
+                *item = args[2];
+            } else m->stack[m->sp++] = *item;
         } else if ((op == OP_LEN) && !n && available) {
             Value *v = &m->stack[m->sp-1];
             if (v->kind != ARRAY) return 14;
@@ -1369,18 +1375,21 @@ static __attribute__((noinline)) int interpret(Machine *m) {
         } else if (available && (n == 3 || n == 1) && m->stack[m->sp-1].kind == VARIANT &&
                    ((op == OP_IS_VARIANT) || (op == OP_UNWRAP_VARIANT))) {
             Value *v = &m->stack[m->sp-1];
-            if (n == 3 && !same(span(*v),a[1])) {
-                /* An inferred None has no type arguments or payload to
-                 * unwrap. It can still be tested by a typed Option method. */
+            Value inner = m->cells[v->id].value;
+            if (n == 3 && (!v->length || !same(span(*v),a[1]))) {
+                /* Conditional expressions may infer either Option arm.
+                 * Bind its constructor and any payload to the method's
+                 * argument before even a negative variant test. */
                 Span prefix = LITERAL("nil::std::core::Option<");
-                if (v->length || op != OP_IS_VARIANT || !IS(m->cells[v->id].name,"Option::None") ||
-                    a[1].n <= prefix.n + 1 || a[1].p[a[1].n-1] != '>' ||
+                if (v->length || a[1].n <= prefix.n + 1 || a[1].p[a[1].n-1] != '>' ||
                     !same((Span){a[1].p,prefix.n},prefix)) return 14;
                 Span arg = {a[1].p + prefix.n, a[1].n - prefix.n - 1};
-                if (!(IS(a[0],"Option::None") && IS(a[2],"void")) &&
-                    !(IS(a[0],"Option::Some") && same(a[2],arg))) return 14;
+                if (!IS(m->cells[v->id].name,inner.kind ? "Option::Some" : "Option::None") ||
+                    (inner.kind && !payload_type(inner,arg))) return 14;
+                if (op == OP_IS_VARIANT && IS(a[0],"Option::None")) {
+                    if (!IS(a[2],"void")) return 14;
+                } else if (!same(a[2],arg) || (op == OP_IS_VARIANT && !IS(a[0],"Option::Some"))) return 14;
             }
-            Value inner = m->cells[v->id].value;
             if (op == OP_IS_VARIANT) {
                 int matches = same(m->cells[v->id].name,a[0]);
                 if (matches && n == 3 && !(inner.kind ? payload_type(inner,a[2]) : IS(a[2],"void"))) return 14;

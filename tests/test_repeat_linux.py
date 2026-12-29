@@ -195,6 +195,51 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             linux._history(self.root)
 
+    def test_conversation_edit_replaces_once_and_stale_save_cannot_republish(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.SAVED_HISTORY))
+        expected = linux.preference_bytes(linux.EDITED_HISTORY)
+        self.assertEqual(sha256(expected).hexdigest(),
+                         "5fc159b3c629afbab11a3b1cffeeaccec473d56c28eddcbea5de7b242f3bf7db")
+        body = linux.preference_body(linux.EDITED_HISTORY)
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(stale, *, replace):
+            def publish(port, target, request, limit):
+                self.assertEqual((port, target, limit), (45678, "/api/bridge", 1024))
+                content = "Replace this with a stale note." if stale else "Keep this note after restart."
+                self.assertTrue(request.endswith(
+                    b'{"channel":"conversations:save","args":[{"revision":1,"threads":[{"id":"desk-1",'
+                    b'"title":"A2E notebook","messages":[{"id":"note-1","role":"user","content":"'
+                    + content.encode() + b'"}],"createdAt":1700000000000,"pinnedAt":1700000000001,"revision":1}]}]}'))
+                if replace:
+                    fresh = path.with_suffix(".new")
+                    fresh.touch(mode=0o600)
+                    fresh.write_bytes(expected)
+                    fresh.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, body, b"headers" + body
+
+            with patch.object(linux, "_request", side_effect=publish):
+                return linux._history_exchange(self.root, 45678, "conversations:save", os.getpid(),
+                                               edited=True, stale=stale)
+
+        with self.assertRaises(ValueError):
+            exchange(True, replace=False)
+        success = exchange(False, replace=True)
+        rejected = exchange(True, replace=False)
+        self.assertEqual(success["response_sha256"], rejected["response_sha256"])
+        self.assertNotEqual(success["request_sha256"], rejected["request_sha256"])
+        record = linux._history(self.root, edited=True)
+        check_repeat.check_history(record, edited=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record)
+        with self.assertRaises(ValueError):
+            exchange(False, replace=True)
+        with self.assertRaisesRegex(ValueError, "stale save changed"):
+            exchange(True, replace=True)  # Even identical bytes in another inode are a second publication.
+
     def test_preference_publication_requires_the_initial_snapshot_and_a_new_revision(self):
         seed = b'{"showOnStartup":true}\n'
         prefs = dict(setup=dict(bytes=40, sha256="hash", modified_ms=235, value=dict(completedAt=234)))
@@ -804,23 +849,43 @@ class RendererSessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(actions + [actions[-1]])
 
-        for phase, channels in linux.HISTORY.items():
+        for phase, channels in linux.HISTORY_PHASES.items():
             recovery = (check_repeat.history_events("history_read", "conversations:load")
-                        if phase == "history_read" else [dict(operation="file.exists", value=0, error="")])
+                        if phase != "history_save" else [dict(operation="file.exists", value=0, error="")])
             trace = [dict(operation="file.exists"), dict(operation="file.create_private_directory"),
                      dict(operation="file.is_private_directory"),
                      dict(operation="file.acquire_file_lock", value=2, error=""), clock,
                      *recovery, dict(operation="net.listen"), acquire]
-            for name in channels:
-                actions = check_repeat.history_events(phase, name)
+            for n, name in enumerate(channels):
+                actions = check_repeat.history_events(phase, name, stale=phase == "history_edit" and n == 1)
                 trace.extend(events[start:offset] + actions + events[offset+2:])
             check_repeat.check_lambda_services(trace, channels, completion=phase)
             for invalid in (trace[:3] + trace[4:], trace[:5] + trace[6:], trace[:5] + recovery + trace[5:],
                             trace[:3] + [dict(trace[3], value=12)] + trace[4:]):
                 with self.subTest(phase=phase), self.assertRaises(ValueError):
                     check_repeat.check_lambda_services(invalid, channels, completion=phase)
+            if phase == "history_edit":
+                writes = [row for row in trace if row["operation"] == "file.write_bytes_durable"]
+                self.assertEqual(len(writes), 1)
+                self.assertIs(writes[0]["replace"], True)
+                reads = [i for i, row in enumerate(trace) if row["operation"] == "file.read_regular_bytes"]
+                self.assertEqual([trace[i]["bytes"] for i in reads], [205, 205, 276])
+                at = reads[-1] + 1
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(trace[:at] + writes + trace[at:], channels, completion=phase)
             if phase == "history_read":
                 recovery_prefix = trace[:9]
+                updated = check_repeat.history_events(phase, "conversations:load", edited=True)
+                revised = trace[:5] + updated + trace[8:]
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(revised, channels, completion=phase, edited_history=True)
+                i = max(i for i, row in enumerate(revised) if row["operation"] == "file.read_regular_bytes")
+                revised[i] = updated[-1]
+                check_repeat.check_lambda_services(revised, channels, completion=phase, edited_history=True)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(revised, channels, completion=phase)
+                check_repeat.check_lambda_services(revised[:9] + events, order, restored_history=True,
+                                                   edited_history=True)
                 check_repeat.check_lambda_services(recovery_prefix + events, order, restored_history=True)
                 with self.assertRaises(ValueError):
                     check_repeat.check_lambda_services(recovery_prefix + events, order)

@@ -1409,13 +1409,15 @@ class SignedTests(unittest.TestCase):
             static = dict(policy, live=scope)
             surface = self.lambda_policy(static)
             layout = self.layout_policy(surface)
+            completion = self.completion_policy(layout)
+            history = self.history_policy(completion)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
-                                     (self.completion_policy(layout), 3), (self.history_policy(self.completion_policy(layout)), 3)):
+                                     (completion, 3), (history, 3), (self.message_policy(history), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
-                               conversation_restart="history" in live)
+                               conversation_restart="history" in live, conversation_edit="history_edit" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1573,6 +1575,47 @@ class SignedTests(unittest.TestCase):
                        "createdAt": 1700000000000, "pinnedAt": 1700000000001},
         }
         return dict(completion, schema="a2e.linux.probe.v22", live=dict(live, history=history))
+
+    @staticmethod
+    def message_policy(history):
+        live = history["live"]
+        edit = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 1, "request_limit": 1024, "response_limit": 1024,
+            "message": {"id": "note-1", "role": "user", "content": "Keep this note after restart."},
+            "stale_content": "Replace this with a stale note.",
+        }
+        return dict(history, schema="a2e.linux.probe.v23", live=dict(live, history_edit=edit))
+
+    def test_v23_pins_the_message_and_stale_alternative_to_the_same_revision(self):
+        _, profile, renderer = self.install_profile()
+        previous = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        policy = self.report["linux_probe"] = self.message_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], conversation_edit=True)
+        with self.assertRaisesRegex(ValueError, "conversation edit requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], conversation_edit=True)
+        edit = live["history_edit"]
+        changes = [{k: v for k, v in edit.items() if k != key} for key in edit]
+        changes.extend(dict(edit, **{k: v}) for k, v in (
+            ("save", live["history"]["save"]), ("clients", 4.0), ("waits", 10), ("base_revision", True),
+            ("base_revision", 2), ("request_limit", 1025), ("response_limit", 2048), ("member", "index.html"),
+            ("extra", 1), ("stale_content", edit["message"]["content"])))
+        changes.extend(dict(edit, message=dict(edit["message"], **{k: v})) for k, v in (
+            ("id", "note-2"), ("content", "other"), ("role", "assistant"), ("extra", 1)))
+        for changed in [previous["live"], *(dict(live, history_edit=change) for change in changes)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(edit=changed.get("history_edit")):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], conversation_edit=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], conversation_restart=True)
 
     def test_v22_binds_one_history_patch_and_the_readback_without_new_operations(self):
         _, profile, renderer = self.install_profile()
@@ -1995,6 +2038,11 @@ class SignedTests(unittest.TestCase):
             history = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(history, self.history_policy(self.completion_policy(layout)))
             check_live(stage / re.DATA / "renderer", history["live"], session["session"], conversation_restart=True)
+            install_probe(stage, self.report, conversation_edit=True)
+            edited = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(edited, self.message_policy(history))
+            self.assertEqual(edited["operations"], history["operations"])
+            check_live(stage / re.DATA / "renderer", edited["live"], session["session"], conversation_edit=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

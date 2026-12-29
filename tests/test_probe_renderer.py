@@ -92,6 +92,21 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(request(server, "/api/bridge")[0], 403)
         self.assertEqual(server.receipt()["setup_requests"], 0)
 
+    def test_header_refusal_finishes_even_when_the_post_body_is_still_arriving(self):
+        with Renderer(FILES, SETUP) as server:
+            url = urlsplit(server.address)
+            with socket.create_connection((url.hostname, url.port), timeout=2) as client:
+                header = (f"POST /api/bridge HTTP/1.1\r\nHost: {url.netloc}\r\nOrigin: null\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 6144\r\n\r\n")
+                client.sendall(header.encode() + b"x" * 6144)
+                with client.makefile("rb") as stream:
+                    headers, body = stream.read().split(b"\r\n\r\n")
+                self.assertTrue(headers.startswith(b"HTTP/1.1 403 Forbidden"))
+                self.assertIn(f"Content-Length: {len(body)}".encode(), headers)
+                self.assertEqual(json.loads(body)["ok"], False)
+        self.assertEqual(server.receipt()["rejected"], 1)
+        self.assertEqual(server.receipt()["setup_requests"], 0)
+
     def test_ambiguous_or_oversized_requests_are_never_served(self):
         with Renderer(FILES, None) as server:
             target = urlsplit(server.address)

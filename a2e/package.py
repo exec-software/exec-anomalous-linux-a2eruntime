@@ -166,7 +166,8 @@ def signing_key(path, create):
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
                   lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
-                  conversation_restart=False):
+                  conversation_restart=False, conversation_edit=False):
+    conversation_restart = conversation_restart or conversation_edit
     setup_completion = setup_completion or conversation_restart
     lambda_layout = lambda_layout or lambda_edit or setup_completion
     lambda_desktop = lambda_desktop or lambda_layout
@@ -230,7 +231,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
         renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
         first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
-        lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart)
+        lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart,
+        conversation_edit=conversation_edit)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -298,7 +300,7 @@ def seal(stage, report, key_path, create):
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
             lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
-            conversation_restart=False):
+            conversation_restart=False, conversation_edit=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -366,7 +368,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       renderer_session=renderer_session, live_renderer=live_renderer,
                       first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
                       lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
-                      conversation_restart=conversation_restart)
+                      conversation_restart=conversation_restart, conversation_edit=conversation_edit)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -402,10 +404,13 @@ if __name__ == "__main__":
                           help="sign v21 for one name, setup completion and read-back (includes v19)")
     variants.add_argument("--conversation-restart", action="store_true",
                           help="sign v22 to save a pinned conversation and restore it in the WebView (includes v21)")
+    variants.add_argument("--conversation-edit", action="store_true",
+                          help="sign v23 to save a user message and verify stale-save handling (includes v22)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
             renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
             live_renderer=args.live_renderer, first_run_profile=args.first_run_profile,
             lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout, lambda_edit=args.lambda_edit,
-            setup_completion=args.setup_completion, conversation_restart=args.conversation_restart)
+            setup_completion=args.setup_completion, conversation_restart=args.conversation_restart,
+            conversation_edit=args.conversation_edit)

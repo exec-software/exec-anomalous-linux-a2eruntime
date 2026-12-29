@@ -176,6 +176,37 @@ class LiveTests(unittest.TestCase):
                         self.assertEqual(state.readback, {load: expected(load)} if phase == "read" else {})
                     client.close()
 
+    def test_history_edit_client_submits_two_changes_based_on_revision_one(self):
+        channel = "conversations:save"
+        plan = dict(member=SCRIPT, save=[channel, channel])
+        saved = b'{"revision":2}'
+        for wrong in (None, 0, 1):
+            state = Mock(setup_phase="history_edit", readback={})
+            state.history_response.return_value = b'{"ok":true,"result":' + saved + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for i, content in enumerate(("Keep this note after restart.", "Replace this with a stale note.")):
+                    message = dict(id="note-1", role="user", content=content)
+                    thread = dict(id="desk-1", title="A2E notebook", messages=[message], createdAt=1700000000000,
+                                  pinnedAt=1700000000001, revision=1)
+                    request = dict(channel=channel, args=[dict(revision=1, threads=[thread])])
+                    body = json.dumps(request, separators=(",", ":")).encode()
+                    if i == wrong:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=body, result=b'{"revision":3}')
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=body, result=saved)
+                else:
+                    self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
     def test_browser_order_setup_and_exact_guest_headers(self):
         first = Event()
         resume = Event()

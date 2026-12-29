@@ -312,7 +312,7 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
-    def test_conversation_restart_requires_the_exact_checkpoint_and_browser_delivery(self):
+    def conversation_desktop(self):
         again, verify, user, _ = self.completed_desktop()
         renderer = again["renderer"]
         renderer["bridge_sha256"]["user:get"] = sha256(user).hexdigest()
@@ -340,6 +340,13 @@ class LiveWebViewTests(unittest.TestCase):
             verify()
         renderer["bridge_sha256"]["conversations:load"] = sha256(body).hexdigest()
         verify()
+        return again, verify
+
+    def test_conversation_restart_requires_the_exact_checkpoint_and_browser_delivery(self):
+        again, verify = self.conversation_desktop()
+        renderer = again["renderer"]
+        scope = self.policy["history"]
+        data = linux.preference_bytes(linux.SAVED_HISTORY)
         for change in (dict(member=CSS), dict(save=scope["save"][::-1]), dict(read=scope["save"]),
                        dict(save_clients=3), dict(read_waits=8), dict(read_limit=768), dict(request_limit=256),
                        dict(response_limit=4096), dict(max_bytes=769), dict(drain_ms=10001),
@@ -354,6 +361,39 @@ class LiveWebViewTests(unittest.TestCase):
                 verify()
         renderer["history_requests"] = 1
         renderer["bridge_sha256"]["conversations:load"] = sha256(data).hexdigest()
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_conversation_edit_requires_the_exact_note_and_revision_two_browser_reply(self):
+        again, verify = self.conversation_desktop()
+        renderer = again["renderer"]
+        scope = dict(member=SCRIPT, clients=4, waits=8, base_revision=1, request_limit=1024, response_limit=1024,
+                     save=["conversations:save", "conversations:save"],
+                     message=dict(id="note-1", role="user", content="Keep this note after restart."),
+                     stale_content="Replace this with a stale note.")
+        self.policy["history_edit"] = scope
+        with self.assertRaises(ValueError):
+            verify()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v23"
+        with self.assertRaises(ValueError):
+            verify()
+        data = linux.preference_bytes(linux.EDITED_HISTORY)
+        again["live_server"]["history"] = dict(bytes=276, mode=0o600, modified_ms=205,
+                                                 value=linux.EDITED_HISTORY, sha256=sha256(data).hexdigest())
+        with self.assertRaises(ValueError):
+            verify()
+        body = linux.preference_body(linux.EDITED_HISTORY)
+        renderer["bridge_sha256"]["conversations:load"] = sha256(body).hexdigest()
+        renderer["bytes"] += len(body) - len(linux.preference_body(linux.SAVED_HISTORY))
+        verify()
+        for change in (dict(member=CSS), dict(clients=3), dict(waits=9), dict(base_revision=True),
+                       dict(request_limit=512), dict(response_limit=2048), dict(save=scope["save"][:1]),
+                       dict(message=scope["message"] | dict(role="assistant")),
+                       dict(stale_content=scope["message"]["content"]), dict(extra=True)):
+            self.policy["history_edit"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        del self.policy["history_edit"]
         with self.assertRaises(ValueError):
             verify()
 
@@ -388,6 +428,30 @@ class LiveWebViewTests(unittest.TestCase):
         second["renderer"]["bridge_sha256"]["conversations:load"] = "empty"
         with self.assertRaises(ValueError):
             live.check_restart(first, second)
+
+        source = sha256(linux.preference_body(linux.SAVED_HISTORY)).hexdigest()
+        restored = sha256(linux.preference_body(linux.EDITED_HISTORY)).hexdigest()
+        edited = dict(bytes=276, mode=0o600, modified_ms=203, value=linux.EDITED_HISTORY,
+                      sha256=sha256(linux.preference_bytes(linux.EDITED_HISTORY)).hexdigest())
+        first["history_save"]["services"][-1]["body_sha256"] = source
+        first["history_read"]["history"] = second["live_server"]["history"] = edited
+        first["history_read"]["services"][-1]["body_sha256"] = restored
+        second["renderer"]["bridge_sha256"]["conversations:load"] = restored
+        change = deepcopy(first["history_read"])
+        change["anpg"]["monotonic_ms"] = [67, 68, 69, 70]
+        change["services"].append(change["services"][-1].copy())
+        first["history_edit"] = change
+        live.check_restart(first, second)
+        for i in (-1, -2):
+            reply = change["services"][i]
+            reply["body_sha256"] = source
+            with self.assertRaises(ValueError):
+                live.check_restart(first, second)
+            reply["body_sha256"] = restored
+        for invalid in (dict(history=record), dict(history=dict(edited, modified_ms=202)),
+                        dict(anpg=dict(monotonic_ms=[66, 68, 69, 71]))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                live.check_restart(dict(first, history_edit=change | invalid), second)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

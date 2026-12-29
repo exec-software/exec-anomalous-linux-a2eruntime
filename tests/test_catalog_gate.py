@@ -51,7 +51,8 @@ SETUP_DIGEST = sha256(SAVED_SETUP).hexdigest().encode()
 REVISION = b"0123456789abcdef" * 4
 USER_PATH = b"/state/user.json"
 HISTORY_PATH = b"/state/conversations.json"
-HISTORY_MODES = ("history-save", "history-read")
+HISTORY_RESTART_MODES = ("history-save", "history-read")
+HISTORY_MODES = (*HISTORY_RESTART_MODES, "history-edit")
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -259,6 +260,23 @@ def history_turns(save):
         load.insert(-3, (history_read(), Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"\xff" * 768)))
     return (browser_turn(0, b"GET /", ("index", b"index.html")) +
             browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) + load)
+
+
+def history_edit_turns():
+    """Recover, replace once, then read the replacement during a stale save."""
+    original = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
+    updated = b"\xff" * 768
+    events = [(history_read(), original)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+    first = browser_turn(2, bridge_post("conversations:save", 1024))
+    first[-3:-3] = [
+        (history_read(), original),
+        (history_write(replace=True), Exchange(probe.WRITE, HISTORY_PATH + updated, len(HISTORY_PATH), 1, value=1)),
+    ]
+    stale = browser_turn(3, bridge_post("conversations:save", 1024))
+    stale.insert(-3, (history_read(), replace(original, data=updated)))
+    return events + first + stale
 
 
 def health_program(turn):
@@ -651,7 +669,7 @@ class CatalogGateTests(unittest.TestCase):
         for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
                                ("layout-reopen", 10240), ("layout-edit", 10240),
                                ("setup-save", 10240), ("setup-read", 10240),
-                               ("history-save", 10240), ("history-read", 10240)):
+                               ("history-save", 10240), ("history-read", 10240), ("history-edit", 10240)):
             with self.subTest(mode=mode):
                 # The return instruction is appended by edition().
                 body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
@@ -903,7 +921,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_history_recovery_reads_once_before_listen_without_authorizing_a_send(self):
         reply = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
         read_length = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"), op("LEN")]
-        for mode in ("layout-reopen", "history-read"):
+        for mode in ("layout-reopen", "history-read", "history-edit"):
             self.assertEqual(self.invoke(read_length, reply, mode=mode), 768)
             self.invoke(history_read(32505855), mode=mode, failure=15)
             self.invoke([*read_length, *history_read()], reply, mode=mode, failure=15)
@@ -921,7 +939,7 @@ class CatalogGateTests(unittest.TestCase):
                                      mode="history-read", corrupt=choose_slots(0, 1, 2)), 1)
 
     def test_history_requires_fixed_peers_and_distinct_save_and_restart_slots(self):
-        for mode, clients in zip(HISTORY_MODES, (4, 3)):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
             events = history_turns(clients == 4)
             body, replies = health_program(events)
             self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode=mode,
@@ -937,7 +955,7 @@ class CatalogGateTests(unittest.TestCase):
             self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 2), failure=15)
 
     def test_history_enforces_slot_specific_request_and_response_limits(self):
-        for mode, clients in zip(HISTORY_MODES, (4, 3)):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
             events = history_turns(clients == 4)
             # Only the final save receives more than 256 bytes. Its receive
             # count is capped at the ordinary wire buffer, even in session mode.
@@ -953,7 +971,7 @@ class CatalogGateTests(unittest.TestCase):
                         mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
 
     def test_history_rejects_wrong_file_arguments_and_out_of_order_requests(self):
-        for mode, clients in zip(HISTORY_MODES, (4, 3)):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
             save = clients == 4
             events = history_turns(save)
             before, replies = health_program(events[:-4])
@@ -973,7 +991,7 @@ class CatalogGateTests(unittest.TestCase):
                     self.invoke([*before, *call], *replies, mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
 
     def test_history_rejects_failed_create_or_invalid_read_before_send(self):
-        for mode, clients in zip(HISTORY_MODES, (4, 3)):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
             events = history_turns(clients == 4)
             body, replies = health_program(events[:-3])
             row = replies.pop()
@@ -985,6 +1003,56 @@ class CatalogGateTests(unittest.TestCase):
             for reply in wrong:
                 self.invoke([*body, op("PUSH_CONST", "1")], *replies, reply, mode=mode,
                             corrupt=choose_slots(*range(clients)), failure=15)
+
+    def test_history_edit_recovers_then_replaces_once_and_replies_to_a_stale_save(self):
+        events = history_edit_turns()
+        body, replies = health_program(events)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="history-edit",
+                                     corrupt=choose_slots(*range(4))), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="history-edit",
+                    corrupt=choose_slots(*range(4)), failure=15)
+        self.invoke(body, mode="history-edit", role="desktop", denied="startup requires server role")
+        self.invoke(body, mode="history-edit", session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                    denied="bad renderer session")
+        first = next(i for i, (_, row) in enumerate(events) if row.target == "net.received" and row.data.startswith(b"POST"))
+        body, replies = health_program(events[:first + 1])
+        self.invoke(body, *replies, mode="history-edit", corrupt=choose_slots(0, 1, 3), failure=15)
+
+    def test_history_edit_reads_before_each_reply_and_only_replaces_after_the_first_read(self):
+        events = history_edit_turns()
+        first, stale = [i for i, (_, row) in enumerate(events) if i and row.target == probe.READ]
+        read_wrong = [history_read(32505855), read(32505856)]
+        write_wrong = [history_write(), user_write(), history_write(0, True), history_write(769, True)]
+        replace_once = history_write(replace=True)
+        for offset, calls in ((first, [*read_wrong, replace_once, net_call("send_some", PEER - 2, "large", 0)]),
+                              (first + 1, [history_read(), *write_wrong, net_call("send_some", PEER - 2, "large", 0)]),
+                              (first + 2, [history_read(), replace_once, net_call("send_some", PEER - 2, "oversize", 0)]),
+                              (stale, [*read_wrong, replace_once, net_call("send_some", PEER - 3, "large", 0)]),
+                              (stale + 1, [history_read(), history_write(), replace_once,
+                                           net_call("send_some", PEER - 3, "oversize", 0)])):
+            body, replies = health_program(events[:offset])
+            for call in calls:
+                with self.subTest(offset=offset, call=call[-1]):
+                    self.invoke([*body, *call], *replies, mode="history-edit",
+                                corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_history_edit_rejects_bad_file_replies_and_excessive_receives(self):
+        events = history_edit_turns()
+        for i, (call, row) in enumerate(events):
+            if row.target == "net.receive" and row.first in (PEER - 2, PEER - 3):
+                failures = [replace(row, value=1025)]
+            elif row.target == probe.READ:
+                failures = [replace(row, data=b""), replace(row, data=b"x" * 769),
+                            replace(row, status=3, data=b"unavailable")]
+            elif row.target == probe.WRITE:
+                failures = [replace(row, value=0), replace(row, value=0, data=b"failed", status=3)]
+            else:
+                continue
+            body, replies = health_program(events[:i])
+            for bad in failures:
+                with self.subTest(index=i, target=row.target, status=bad.status):
+                    self.invoke([*body, *call], *replies, bad, mode="history-edit",
+                                corrupt=choose_slots(*range(4)), failure=15)
 
     def test_literal_search_counts_bytes_and_clamps_start_like_the_sdk(self):
         def find(needle, start):
@@ -1252,7 +1320,8 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("history-read", 1920, 288), ("history-save", 1920, 288),
+        for mode, count, limit in (("history-edit", 1920, 288), ("history-read", 1920, 288),
+                                   ("history-save", 1920, 288),
                                    ("setup-read", 1920, 288), ("setup-save", 1920, 288),
                                    ("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
                                     ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
@@ -1490,7 +1559,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
                             ("layout-reopen", 51200), ("layout-edit", 51200),
                             ("setup-save", 51200), ("setup-read", 51200),
-                            ("history-save", 51200), ("history-read", 51200)):
+                            ("history-save", 51200), ("history-read", 51200), ("history-edit", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -1509,7 +1578,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
                             ("layout-reopen", 3276800), ("layout-edit", 3276800),
                             ("setup-save", 3276800), ("setup-read", 3276800),
-                            ("history-save", 3276800), ("history-read", 3276800)):
+                            ("history-save", 3276800), ("history-read", 3276800), ("history-edit", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -1522,7 +1591,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
                             ("layout-reopen", 32768), ("layout-edit", 32768),
                             ("setup-save", 32768), ("setup-read", 32768),
-                            ("history-save", 32768), ("history-read", 32768)):
+                            ("history-save", 32768), ("history-read", 32768), ("history-edit", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

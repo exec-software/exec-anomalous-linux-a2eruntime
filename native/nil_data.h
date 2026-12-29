@@ -8,5 +8,5 @@
  * reply spans refer into its first *used bytes. Discard all spans on refusal. */
 int nil_data_request(Span op, Span source, Span argument, int64_t index,
                      uint8_t *output, uint32_t capacity, uint32_t *used,
-                     Span *items, uint32_t item_cap, uint32_t *count);
+                     Span *items, uint32_t item_cap, uint32_t *count, _Bool history_edit);
 #endif

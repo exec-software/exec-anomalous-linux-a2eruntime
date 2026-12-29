@@ -215,7 +215,8 @@ class StateGrantTests(unittest.TestCase):
 
     def lock_startup(self, scenario="startup"):
         grant = self.first_launch.enter_context(StateGrant(
-            self.parent, scenario, conversation_restart=getattr(self, "conversation_restart", False)))
+            self.parent, scenario, conversation_restart=getattr(self, "conversation_restart", False),
+            conversation_edit=getattr(self, "conversation_edit", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1693,6 +1694,89 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(final.history_evidence(), self.history)
             with self.assertRaises(ValueError):
                 final.reopen()
+
+    edited_body = (b'{"activeThreadId":"desk-1","drafts":{},"pinned":[],"revision":2,"threads":['
+                   b'{"createdAt":1700000000000,"id":"desk-1","messages":[{"content":"Keep this note after restart.",'
+                   b'"id":"note-1","role":"user"}],"pinnedAt":1700000000001,"revision":2,"title":"A2E notebook"}],'
+                   b'"version":1}')
+
+    def begin_history_edit(self, editor, *, stale=False):
+        path = self.history_file
+        self.http_request(editor, "conversations:save")
+        for _ in range(2):
+            self.assertEqual(editor.request(EXISTS, path), (1, ""))
+        self.assertEqual(editor.request("file.is_private_regular_file", path), (1, ""))
+        self.assertEqual(editor.read_history(path, 32505856), self.edited_body if stale else self.history_body)
+
+    def test_history_edit_reads_both_revisions_and_keeps_one_file_after_a_stale_save(self):
+        self.conversation_edit = True
+        path = self.state / "conversations.json"
+        channel = "conversations:save"
+        with self.save_history() as editor:
+            self.assertEqual(editor.setup_phase, "history_edit")
+            self.start_live_restart(editor)
+            original = path.stat()
+            with self.assertRaises(ValueError):
+                editor.write_history(self.history_file, self.edited_body, True)
+            self.begin_history_edit(editor)
+            stale = self.edited_body.replace(b"Keep this note after restart.", b"Replace this with a stale note.")
+            for target, body, replace in ((self.history_file, self.edited_body, False),
+                                          (self.history_file, self.edited_body, 1),
+                                          (self.history_file, self.history_body, True),
+                                          (self.history_file, stale, True),
+                                          ("/state/user.json", self.edited_body, True)):
+                with self.assertRaises(ValueError):
+                    editor.write_history(target, body, replace)
+            with self.assertRaises(ValueError):
+                editor.history_response(channel)
+            self.assertEqual(path.read_bytes(), self.history_body)
+            self.assertEqual(editor.write_history(self.history_file, self.edited_body, True), (1, ""))
+            expected = b'{"ok":true,"result":' + self.edited_body + b'}'
+            self.assertEqual(editor.history_response(channel), expected)
+            self.http_response(editor)
+            self.assertEqual(path.read_bytes(), self.edited_body)
+            saved = path.stat()
+            self.assertFalse(os.path.samestat(saved, original))
+            with self.assertRaises(ValueError):
+                editor.settings_evidence()
+            with patch("os.write", side_effect=AssertionError("unexpected stale write")):
+                self.begin_history_edit(editor, stale=True)
+                for body in (self.edited_body, stale):
+                    with self.assertRaises(ValueError):
+                        editor.write_history(self.history_file, body, True)
+                self.assertEqual(editor.history_response(channel), expected)
+                self.http_response(editor)
+                self.assertEqual(editor.settings_evidence(), self.settings)
+                self.assertEqual(editor.preferences_evidence(), self.preferences)
+                self.history = editor.history_evidence()
+                self.assertEqual(self.history, dict(value=json.loads(self.edited_body), bytes=276, mode=0o600,
+                                 sha256=sha256(self.edited_body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
+        self.history_body = self.edited_body
+        with editor.reopen() as reader:
+            reader.readback["conversations:load"] = self.read_history(reader)
+        with reader.reopen() as final:
+            self.start_live_restart(final, full=True)
+            self.restore_desk(final, self.desk_path, self.desk())
+            self.assertEqual(final.settings_evidence(), self.settings)
+            self.assertEqual(final.history_evidence(), self.history)
+        current = path.stat()
+        self.assertTrue(os.path.samestat(saved, current))
+        self.assertEqual((current.st_mtime_ns, current.st_ctime_ns), (saved.st_mtime_ns, saved.st_ctime_ns))
+
+    def test_history_edit_refuses_an_identical_file_substitution_between_read_and_replace(self):
+        self.conversation_edit = True
+        with self.save_history() as editor:
+            self.start_live_restart(editor)
+            self.begin_history_edit(editor)
+            path = self.state / "conversations.json"
+            path.rename(self.state / "old")
+            path.write_bytes(self.history_body)
+            path.chmod(0o600)
+            replacement = path.stat()
+            with self.assertRaises(ValueError):
+                editor.write_history(self.history_file, self.edited_body, True)
+            self.assertTrue(os.path.samestat(replacement, path.stat()))
+            self.assertEqual(path.read_bytes(), self.history_body)
 
     def test_history_readback_must_match_before_launching_the_reopened_desktop(self):
         with self.save_history() as reader:
