@@ -1416,14 +1416,15 @@ class SignedTests(unittest.TestCase):
             draft = self.draft_policy(checkpoint)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
-                                     (draft, 3), (self.clear_policy(draft), 3)):
+                                     (draft, 3), (self.clear_policy(draft), 3),
+                                     (self.stale_policy(self.clear_policy(draft)), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
                                conversation_restart="history" in live, conversation_edit="history_edit" in live,
                                renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
-                               clear_draft="history_clear" in live)
+                               clear_draft="history_clear" in live, stale_draft="history_stale" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1638,6 +1639,56 @@ class SignedTests(unittest.TestCase):
             reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
         )
         return dict(draft, schema="a2e.linux.probe.v26", live=live)
+
+    @staticmethod
+    def stale_policy(cleared):
+        live = deepcopy(cleared["live"])
+        live["history_stale"] = {
+            "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 3, "current_revision": 4, "thread_revision": 2,
+            "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
+            "body_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+        }
+        live["checkpoint"].update(
+            revision=5,
+            body_sha256="5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e",
+            reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
+        )
+        return dict(cleared, schema="a2e.linux.probe.v27", live=live)
+
+    def test_v27_binds_the_delayed_save_to_the_cleared_revision(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        previous = self.clear_policy(self.draft_policy(self.checkpoint_policy(self.message_policy(history))))
+        policy = self.report["linux_probe"] = self.stale_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], stale_draft=True)
+        with self.assertRaisesRegex(ValueError, "stale draft requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], stale_draft=True)
+        stale = live["history_stale"]
+        mutations = [{k: v for k, v in stale.items() if k != key} for key in stale]
+        mutations.extend(dict(stale, **{k: v}) for k, v in (
+            ("base_revision", 3.0), ("base_revision", 4), ("current_revision", 3), ("current_revision", 4.0),
+            ("thread_revision", True), ("thread_revision", 3), ("save", stale["save"][::-1]),
+            ("save", live["history_clear"]["save"]), ("mode", "snapshot"), ("clients", 5), ("waits", 8.0),
+            ("request_limit", 2048), ("response_limit", 1025), ("member", "index.html"), ("extra", 0),
+            ("body_sha256", live["checkpoint"]["body_sha256"]), ("body_sha256", live["history_clear"]["body_sha256"])))
+        for changed in [previous["live"], {k: v for k, v in live.items() if k != "history_clear"},
+                        dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        dict(live, checkpoint=dict(live["checkpoint"], body_sha256=stale["body_sha256"])),
+                        *(dict(live, history_stale=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(stale=changed.get("history_stale"), checkpoint=changed["checkpoint"]):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], stale_draft=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], clear_draft=True)
 
     def test_v26_binds_the_clear_retry_and_the_distinct_reopened_save(self):
         _, profile, renderer = self.install_profile()
@@ -2207,6 +2258,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(cleared, self.clear_policy(draft))
             self.assertEqual(cleared["operations"], draft["operations"])
             check_live(stage / re.DATA / "renderer", cleared["live"], session["session"], clear_draft=True)
+            install_probe(stage, self.report, stale_draft=True)
+            stale = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(stale, self.stale_policy(cleared))
+            self.assertEqual(stale["operations"], cleared["operations"])
+            check_live(stage / re.DATA / "renderer", stale["live"], session["session"], stale_draft=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

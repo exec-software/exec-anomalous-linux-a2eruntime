@@ -82,14 +82,38 @@ def draft_records():
 
 
 DRAFT_BASE, DRAFT_FILE, DRAFT_CHECKPOINT = draft_records()
-DRAFT_LOAD = b'{"ok":true,"result":' + DRAFT_FILE + b'}'
 # The clear request uses the restored thread's field order from CHECKPOINT.
 # Only the first revision is the store revision. The thread stays at 2.
 CLEAR_SAVE = CHECKPOINT.replace(b'"revision":2', b'"revision":3', 1)
 CLEAR_FILE = DRAFT_BASE.replace(b'"revision":2', b'"revision":4', 1)
 CLEAR_RECEIPT = DRAFT_RECEIPT.replace(b'"revision":3', b'"revision":4', 1)
-CLEAR_LOAD = b'{"ok":true,"result":' + CLEAR_FILE + b'}'
 CLEAR_CHECKPOINT = CHECKPOINT.replace(b'"revision":2', b'"revision":4', 1)
+# The stale writer submits the old WebView request unchanged. Linux restores
+# the draft at revision 5 even though revision 4 had already cleared it.
+STALE_FILE = DRAFT_FILE.replace(b'"revision":3', b'"revision":5', 1)
+STALE_RECEIPT = DRAFT_RECEIPT.replace(b'"revision":3', b'"revision":5', 1)
+STALE_CHECKPOINT = DRAFT_CHECKPOINT.replace(b'"revision":3', b'"revision":5', 1)
+
+
+@dataclass(frozen=True)
+class DraftCase:
+    name: str
+    revision: int
+    prior: bytes
+    save: bytes
+    record: bytes
+    receipt: bytes
+    checkpoint: bytes
+    repeat: bool = False
+
+    @property
+    def load(self):
+        return b'{"ok":true,"result":' + self.record + b'}'
+
+
+DRAFT = DraftCase("draft", 3, DRAFT_BASE, DRAFT_SAVE, DRAFT_FILE, DRAFT_RECEIPT, DRAFT_CHECKPOINT)
+CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, repeat=True)
+STALE = DraftCase("stale", 5, CLEAR_FILE, DRAFT_CHECKPOINT, STALE_FILE, STALE_RECEIPT, STALE_CHECKPOINT)
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -330,8 +354,8 @@ def checkpoint_turns():
     return events + layout + save
 
 
-def draft_turns(mode, *, clear=False):
-    """Publish or clear a draft, then use the same snapshot across restarts."""
+def draft_turns(mode, case):
+    """Publish, clear or replay a draft and use the same snapshot across restarts."""
     def read_record(data):
         call = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"),
                 service("text.from_bytes", 1, "i64"), op("STORE_LOCAL", "record"), op("LOAD_LOCAL", "record")]
@@ -344,10 +368,7 @@ def draft_turns(mode, *, clear=False):
         return events
 
     editing = mode == "history-edit"
-    prefix = "clear" if clear else "draft"
-    base, record = (DRAFT_FILE, CLEAR_FILE) if clear else (DRAFT_BASE, DRAFT_FILE)
-    receipt = CLEAR_RECEIPT if clear else DRAFT_RECEIPT
-    events = [read_record(base if editing else record)]
+    events = [read_record(case.prior if editing else case.record)]
     events += browser_turn(0, b"GET /", ("index", b"index.html"))
     events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
     if mode == "checkpoint":
@@ -355,23 +376,22 @@ def draft_turns(mode, *, clear=False):
         layout = browser_turn(3, bridge_post("surface:open-layout"))
         layout.insert(-3, (layout_read(), layout_snapshot(b"{}")))
         events += layout
-        request = bridge_post(size=1024, body=CLEAR_CHECKPOINT if clear else DRAFT_CHECKPOINT)
-        last = post(4, request, prefix + "_receipt", receipt)
+        request = bridge_post(size=1024, body=case.checkpoint)
+        last = post(4, request, case.name + "_receipt", case.receipt)
     else:
         if editing:
-            request = bridge_post(size=1024, body=CLEAR_SAVE if clear else DRAFT_SAVE)
-            save = post(2, request, prefix + "_receipt", receipt)
-            publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", prefix + "_file"),
+            request = bridge_post(size=1024, body=case.save)
+            save = post(2, request, case.name + "_receipt", case.receipt)
+            publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", case.name + "_file"),
                        service("text.to_bytes", 1, "array<u8>"), *write(True)[3:]]
-            save[-3:-3] = [read_record(base),
-                           (publish, Exchange(probe.WRITE, HISTORY_PATH + record, len(HISTORY_PATH), 1, value=1))]
+            save[-3:-3] = [read_record(case.prior),
+                           (publish, Exchange(probe.WRITE, HISTORY_PATH + case.record, len(HISTORY_PATH), 1, value=1))]
             events += save
-        if editing and clear:
-            last = post(3, request, "clear_receipt", CLEAR_RECEIPT)
+        if editing and case.repeat:
+            last = post(3, request, case.name + "_receipt", case.receipt)
         else:
-            last = post(3 if editing else 2, bridge_post("conversations:load"), prefix + "_load",
-                        CLEAR_LOAD if clear else DRAFT_LOAD)
-    last.insert(-3, read_record(record))
+            last = post(3 if editing else 2, bridge_post("conversations:load"), case.name + "_load", case.load)
+    last.insert(-3, read_record(case.record))
     return events + last
 
 
@@ -450,14 +470,14 @@ def edition(body, kind, *, types=None, helpers=()):
               "layout": LAYOUT_NAME, "state": b"/state", "user": b"user.json", "setup": b"setup.json",
               "user_path": USER_PATH, "history": HISTORY_PATH, "digest": SETUP_DIGEST, "revision": REVISION,
               "json_op": b"from_json", "checkpoint": CHECKPOINT, "deeper": b"[" + CHECKPOINT + b"]",
-              "draft_save": DRAFT_SAVE, "draft_checkpoint": DRAFT_CHECKPOINT, "draft_file": DRAFT_FILE,
-              "draft_receipt": DRAFT_RECEIPT, "draft_load": DRAFT_LOAD,
-              "clear_save": CLEAR_SAVE, "clear_checkpoint": CLEAR_CHECKPOINT, "clear_file": CLEAR_FILE,
-              "clear_receipt": CLEAR_RECEIPT, "clear_load": CLEAR_LOAD,
               "framed": "π\0π".encode(), "pi": "π".encode(), "nul": b"\x00",
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+    for case in (DRAFT, CLEAR, STALE):
+        values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
+                       case.name + "_file": case.record, case.name + "_receipt": case.receipt,
+                       case.name + "_load": case.load})
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
     if types is not None:
@@ -1156,23 +1176,25 @@ class CatalogGateTests(unittest.TestCase):
                                 corrupt=choose_slots(*range(4)), failure=15)
 
     def test_draft_reuses_edit_then_read_and_checkpoint_without_changing_the_thread(self):
-        self.check_draft_sessions(clear=False)
+        self.check_draft_sessions(DRAFT)
 
     def test_clear_draft_replays_the_save_then_reopens_the_cleared_record_read_only(self):
-        self.check_draft_sessions(clear=True)
+        self.check_draft_sessions(CLEAR)
 
-    def check_draft_sessions(self, *, clear):
-        snapshot = CLEAR_FILE if clear else DRAFT_FILE
+    def test_stale_draft_load_and_reopened_checkpoint_read_only_the_restored_record(self):
+        self.check_draft_sessions(STALE)
+
+    def check_draft_sessions(self, case):
         load = b'{"channel":"conversations:load","args":[]}'
-        last = {"history-edit": CLEAR_SAVE if clear else load, "history-read": load,
-                "checkpoint": CLEAR_CHECKPOINT if clear else DRAFT_CHECKPOINT}
+        last = {"history-edit": case.save if case.repeat else load, "history-read": load,
+                "checkpoint": case.checkpoint}
         for mode, clients in (("history-edit", 4), ("history-read", 3), ("checkpoint", 5)):
             with self.subTest(mode=mode):
-                events = draft_turns(mode, clear=clear)
+                events = draft_turns(mode, case)
                 body, replies = health_program(events)
                 record = self.invoke([*body, op("LOAD_LOCAL", "record")], *replies, mode=mode,
                                      kind="text", corrupt=choose_slots(*range(clients)))
-                self.assertEqual(record.encode(), snapshot)
+                self.assertEqual(record.encode(), case.record)
                 # Neither the second POST (load or stale save) nor either
                 # restarted server can replace the newly published record.
                 before, received = health_program(events[:-3])
@@ -1183,37 +1205,42 @@ class CatalogGateTests(unittest.TestCase):
                 self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], last[mode])
 
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
-        self.check_draft_replacement(clear=False)
+        self.check_draft_replacement(DRAFT)
 
     def test_clear_draft_requires_a_read_before_replacement_and_returns_the_same_receipt_twice(self):
-        self.check_draft_replacement(clear=True)
+        self.check_draft_replacement(CLEAR)
 
-    def check_draft_replacement(self, *, clear):
-        events = draft_turns("history-edit", clear=clear)
+    def test_stale_draft_replays_revision_three_against_four_and_publishes_five_once(self):
+        self.assertEqual(json.loads(STALE.save)["args"][0]["revision"], 3)
+        self.assertEqual(json.loads(STALE.prior)["revision"], 4)
+        self.assertEqual(json.loads(STALE.prior)["drafts"], {})
+        self.assertEqual(json.loads(STALE.record)["drafts"], json.loads(DRAFT_FILE)["drafts"])
+        self.check_draft_replacement(STALE)
+
+    def check_draft_replacement(self, case):
+        events = draft_turns("history-edit", case)
         write_slot = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
         before, replies = health_program(events[:write_slot])
         request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *replies, mode="history-edit",
                               kind="text", corrupt=choose_slots(0, 1, 2))
-        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], CLEAR_SAVE if clear else DRAFT_SAVE)
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], case.save)
         self.invoke([*before, *history_write()], *replies, mode="history-edit",
                     corrupt=choose_slots(0, 1, 2), failure=15)
         body, answers = health_program(events[:write_slot - 1])
         self.invoke([*body, *events[write_slot][0]], *answers, mode="history-edit",
                     corrupt=choose_slots(0, 1, 2), failure=15)
-        receipt = CLEAR_RECEIPT if clear else DRAFT_RECEIPT
-        self.assertEqual(events[write_slot + 1][1].payload, receipt)
-        self.assertEqual(json.loads(receipt)["result"]["revision"], 4 if clear else 3)
-        self.assertEqual(json.loads(receipt)["result"]["threads"][0]["revision"], 2)
-        if clear:
-            self.assertEqual(events[-3][1].payload, receipt)
-            self.assertEqual([row.data for _, row in events if row.target == probe.READ],
-                             [DRAFT_FILE, DRAFT_FILE, CLEAR_FILE])
-            self.assertEqual([row.payload for _, row in events if row.target == probe.WRITE],
-                             [HISTORY_PATH + CLEAR_FILE])
-            # Sending the second receipt without rereading revision 4 is forbidden.
-            body, answers = health_program(events[:-4])
-            self.invoke([*body, *events[-3][0]], *answers, mode="history-edit",
-                        corrupt=choose_slots(0, 1, 2, 3), failure=15)
+        self.assertEqual(events[write_slot + 1][1].payload, case.receipt)
+        self.assertEqual(json.loads(case.receipt)["result"]["revision"], case.revision)
+        self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], 2)
+        self.assertEqual(events[-3][1].payload, case.receipt if case.repeat else case.load)
+        self.assertEqual([row.data for _, row in events if row.target == probe.READ],
+                         [case.prior, case.prior, case.record])
+        self.assertEqual([row.payload for _, row in events if row.target == probe.WRITE],
+                         [HISTORY_PATH + case.record])
+        # The second response requires an independent read of the published generation.
+        body, answers = health_program(events[:-4])
+        self.invoke([*body, *events[-3][0]], *answers, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2, 3), failure=15)
 
     def test_draft_messages_match_captured_linux_bytes_and_guest_json_limits(self):
         for raw, digest in ((DRAFT_BASE, "5fc159b3c629afbab11a3b1cffeeaccec473d56c28eddcbea5de7b242f3bf7db"),
@@ -1224,14 +1251,20 @@ class CatalogGateTests(unittest.TestCase):
                             (CLEAR_SAVE, "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f"),
                             (CLEAR_FILE, "0703cde2cfc5cd7d71f8d5119feaf91bff83f8d9811b1180c0a198363005573b"),
                             (CLEAR_RECEIPT, "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f"),
-                            (CLEAR_CHECKPOINT, "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665")):
+                            (CLEAR_CHECKPOINT, "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665"),
+                            (STALE_FILE, "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed"),
+                            (STALE_RECEIPT, "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c"),
+                            (STALE_CHECKPOINT, "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")):
             self.assertEqual(sha256(raw).hexdigest(), digest)
         for mode, key, raw in (("history-edit", "draft_save", DRAFT_SAVE),
                                ("history-read", "draft_file", DRAFT_FILE),
                                ("checkpoint", "draft_checkpoint", DRAFT_CHECKPOINT),
                                ("history-edit", "clear_save", CLEAR_SAVE),
                                ("history-read", "clear_file", CLEAR_FILE),
-                               ("checkpoint", "clear_checkpoint", CLEAR_CHECKPOINT)):
+                               ("checkpoint", "clear_checkpoint", CLEAR_CHECKPOINT),
+                               ("history-edit", "stale_save", DRAFT_CHECKPOINT),
+                               ("history-read", "stale_file", STALE_FILE),
+                               ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX")]

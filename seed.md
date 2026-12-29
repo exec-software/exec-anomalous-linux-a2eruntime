@@ -143,10 +143,18 @@ clears the saved draft and retries the same request. The store reaches
 revision 4 exactly once. The original note remains at thread revision 2
 and the reopened WebView checkpoints the cleared state. Linux matched 67
 of 71 responses exactly and four passed the existing timestamp checks.
-Next, test whether a stale save that still contains the draft can bring
-it back after the clear. Keep the note, thread revision and file identity
-under observation. The model-free profile disables typing. Keep model
-requests, event streaming and personal profiles separate.
+[ADR 0035](docs/adr/0035-stale-draft.md) covers the v27 diagnostic.
+A delayed revision 3 save restores the cleared draft at revision 5 on
+both paths. Both preserve the note at thread revision 2. Linux matched
+71 of 75 responses exactly and four passed the existing timestamp checks.
+The flag `stale_draft_restored` records an application bug.
+
+Next, compare a corrected build with this reference. Check that a stale
+save preserves both an empty draft map and newer unsent text. Require an
+unchanged file through restart in both cases and verify that a fresh edit
+can still succeed. Keep v27 reproducible on the affected build. The
+model-free profile disables typing. Keep model requests, event streaming
+and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

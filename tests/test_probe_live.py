@@ -277,6 +277,38 @@ class LiveTests(unittest.TestCase):
                 self.assertFalse(state.readback)
                 client.close()
 
+    def test_delayed_save_replays_revision_three_then_loads_the_restored_revision_five(self):
+        save, load = "conversations:save", "conversations:load"
+        plan = dict(member=SCRIPT, save=[save, load])
+        body = checkpoint_exchange(revision=3)[0]
+        receipt = b'{"revision":5,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        snapshot = dict(json.loads(body)["args"][0], version=1, revision=5)
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(sha256(data).hexdigest(), "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed")
+        results = {save: receipt, load: data}
+        for wrong in (None, save, load):
+            state = Mock(setup_phase="history_stale", readback={})
+            state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for channel, request_body in ((save, body), (load, query(load))):
+                    if channel == wrong:
+                        prior = results[channel].replace(b'"revision":5', b'"revision":3')
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=request_body, result=prior)
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=request_body, result=results[channel])
+                else:
+                    self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
     def test_browser_order_setup_and_exact_guest_headers(self):
         first = Event()
         resume = Event()
@@ -529,16 +561,23 @@ class LiveTests(unittest.TestCase):
     def test_renderer_must_keep_the_draft_cleared_at_store_revision_four(self):
         self.check_renderer_checkpoint(4)
 
+    def test_renderer_requires_revision_five_even_when_the_draft_equals_revision_three(self):
+        self.check_renderer_checkpoint(5)
+
     def test_checkpoint_requires_a_known_integer_revision(self):
-        for rev in (1, 5, 3.0, True, "4", None):
+        for rev in (1, 6, 3.0, 5.0, True, "4", None):
             with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
                 checkpoint_exchange(revision=rev)
 
     def check_renderer_checkpoint(self, revision):
         name = "conversations:save"
         body, reply = checkpoint_exchange(revision=revision)
-        self.assertEqual((len(body), len(reply)), (369 if revision == 3 else 316, 99))
-        if revision == 4:
+        self.assertEqual((len(body), len(reply)), (369 if revision in (3, 5) else 316, 99))
+        if revision == 5:
+            self.assertEqual(sha256(body).hexdigest(), "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")
+            self.assertEqual(sha256(reply).hexdigest(), "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c")
+            self.assertEqual(body, checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":5'))
+        elif revision == 4:
             self.assertEqual(sha256(body).hexdigest(), "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665")
             self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
             self.assertEqual(body, clear_request().replace(b'"revision":3', b'"revision":4'))
@@ -593,11 +632,11 @@ class LiveTests(unittest.TestCase):
             if revision == 4:
                 resurrected = checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":4')
                 self.assertEqual(setup_request(server, resurrected)[0], 403)
-            if revision == 3:
+            if revision in (3, 5):
                 for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
-                                body.replace(b'"revision":3', b'"revision":2')):
+                                body.replace(f'"revision":{revision}'.encode(), b'"revision":2')):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
-            for prior in {2, 3, 4} - {revision}:
+            for prior in {2, 3, 4, 5} - {revision}:
                 self.assertEqual(setup_request(server, checkpoint_exchange(revision=prior)[0])[0], 403)
             for invalid in (draft_request(), clear_request(),
                             body + b" ", body.replace(b"note-1", b"note-2"), query(name),

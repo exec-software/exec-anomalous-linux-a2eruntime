@@ -219,7 +219,8 @@ class StateGrantTests(unittest.TestCase):
             conversation_edit=getattr(self, "conversation_edit", False),
             renderer_checkpoint=getattr(self, "renderer_checkpoint", False),
             conversation_draft=getattr(self, "conversation_draft", False),
-            clear_draft=getattr(self, "clear_draft", False)))
+            clear_draft=getattr(self, "clear_draft", False),
+            stale_draft=getattr(self, "stale_draft", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1723,6 +1724,9 @@ class StateGrantTests(unittest.TestCase):
     def test_history_clear_replays_the_receipt_then_restores_the_note_without_a_draft(self):
         self.check_edited_history(checkpoint=True, draft=True, clear=True)
 
+    def test_history_stale_reproduces_the_draft_returning_after_a_clear(self):
+        self.check_edited_history(checkpoint=True, draft=True, clear=True, stale=True)
+
     def finish_history_edit(self):
         self.conversation_edit = True
         path = self.state / "conversations.json"
@@ -1776,13 +1780,21 @@ class StateGrantTests(unittest.TestCase):
     draft_receipt = (b'{"ok":true,"result":{"revision":3,"threads":['
                      b'{"id":"desk-1","revision":2,"title":"A2E notebook"}]}}')
 
-    def publish_history_draft(self, editor, prior):
+    stale_body = draft_body.replace(b'"revision":3', b'"revision":5', 1)
+    stale_receipt = draft_receipt.replace(b'"revision":3', b'"revision":5', 1)
+
+    def publish_history_draft(self, editor, prior, *, stale=False):
         path = self.state / "conversations.json"
-        target, body = self.history_file, self.draft_body
+        target = self.history_file
+        body = self.stale_body if stale else self.draft_body
+        receipt = self.stale_receipt if stale else self.draft_receipt
+        previous = self.clear_body if stale else self.edited_body
+        wrong_generation = self.draft_body if stale else self.stale_body
+        self.assertEqual(self.history_body, previous)
         save, load = "conversations:save", "conversations:load"
         with editor.reopen() as writer:
-            self.assertEqual(writer.setup_phase, "history_draft")
-            self.assertEqual(writer.history_revision, 3)
+            self.assertEqual(writer.setup_phase, "history_stale" if stale else "history_draft")
+            self.assertEqual(writer.history_revision, 5 if stale else 3)
             self.assertFalse(writer.checkpoint)
             self.assertTrue(writer.recovery_pending)
             self.start_live_restart(writer)
@@ -1796,7 +1808,8 @@ class StateGrantTests(unittest.TestCase):
             # Only the store revision advances. The original thread, its
             # message and the exact unsent draft must remain intact.
             for name, data, replace in ((target, body, False), (target, body, 1), (target, bytearray(body), True),
-                                        (target, self.edited_body, True), (target, body + b" ", True),
+                                        (target, previous, True), (target, wrong_generation, True),
+                                        (target, body + b" ", True),
                                         (target, body.replace(b"Keep this draft.", b"Send this draft."), True),
                                         (target, body.replace(b"Keep this note", b"Drop this note"), True),
                                         (target, body.replace(b'"revision":2', b'"revision":3'), True),
@@ -1805,13 +1818,13 @@ class StateGrantTests(unittest.TestCase):
                 with self.subTest(target=name, data=data, replace=replace), self.assertRaises(ValueError):
                     writer.write_history(name, data, replace)
             self.assertTrue(os.path.samestat(prior, path.stat()))
-            self.assertEqual(path.read_bytes(), self.edited_body)
+            self.assertEqual(path.read_bytes(), previous)
             self.assertEqual(writer.write_history(target, body, True), (1, ""))
             saved = path.stat()
             self.assertFalse(os.path.samestat(saved, prior))
             self.assertEqual(stat.S_IMODE(saved.st_mode), 0o600)
             self.assertEqual(path.read_bytes(), body)
-            self.assertEqual(writer.history_response(save), self.draft_receipt)
+            self.assertEqual(writer.history_response(save), receipt)
             with self.assertRaises(ValueError):
                 writer.history_response(load)
             with patch("os.write", side_effect=AssertionError("draft was published twice")):
@@ -1902,26 +1915,34 @@ class StateGrantTests(unittest.TestCase):
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         return writer, saved
 
-    def check_edited_history(self, checkpoint, draft=False, clear=False):
+    def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False):
         self.renderer_checkpoint = checkpoint
         self.conversation_draft = draft
         self.clear_draft = clear
+        self.stale_draft = stale
         path = self.state / "conversations.json"
         editor, saved = self.finish_history_edit()
         if draft:
             editor, saved = self.publish_history_draft(editor, saved)
         if clear:
             editor, saved = self.clear_history_draft(editor, saved)
+        if stale:
+            editor, saved = self.publish_history_draft(editor, saved, stale=True)
         with editor.reopen() as reader:
             reply = self.read_history(reader)
         if draft:
             # A receipt or a valid reply for the previous revision cannot
             # serve as the fresh load witness for the restored WebView.
-            receipt = self.clear_receipt if clear else self.draft_receipt
-            prior = self.draft_body if clear else self.edited_body
-            changed = (reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear else
-                       reply.replace(b"Keep this draft.", b"Send this draft."))
-            for wrong in (receipt, b'{"ok":true,"result":' + prior + b'}', changed):
+            # A stale replay also has to distinguish the restored file from
+            # the old revision 3 that contains exactly the same draft text.
+            wrong_replies = [self.draft_receipt, b'{"ok":true,"result":' + self.edited_body + b'}']
+            if clear:
+                wrong_replies.extend((self.clear_receipt, b'{"ok":true,"result":' + self.draft_body + b'}'))
+            if stale:
+                wrong_replies.extend((self.stale_receipt, b'{"ok":true,"result":' + self.clear_body + b'}'))
+            wrong_replies.append(reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear and not stale
+                                 else reply.replace(b"Keep this draft.", b"Send this draft."))
+            for wrong in wrong_replies:
                 reader.readback["conversations:load"] = wrong
                 with self.assertRaises(ValueError):
                     reader.reopen()
@@ -1964,20 +1985,31 @@ class StateGrantTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), self.draft_body)
 
     def test_history_draft_rejects_a_substituted_base_after_reading_it(self):
+        self.check_substituted_draft_base(stale=False)
+
+    def test_history_stale_rejects_a_substituted_clear_after_reading_it(self):
+        self.check_substituted_draft_base(stale=True)
+
+    def check_substituted_draft_base(self, *, stale):
         self.conversation_draft = True
-        editor, _ = self.finish_history_edit()
+        self.stale_draft = stale
+        editor, prior = self.finish_history_edit()
+        if stale:
+            editor, saved = self.publish_history_draft(editor, prior)
+            editor, _ = self.clear_history_draft(editor, saved)
         with editor.reopen() as writer:
+            self.assertEqual(writer.setup_phase, "history_stale" if stale else "history_draft")
             self.start_live_restart(writer)
             self.begin_history_edit(writer)
             path = self.state / "conversations.json"
             path.rename(self.state / "old")
-            path.write_bytes(self.edited_body)
+            path.write_bytes(self.history_body)
             path.chmod(0o600)
             substitute = path.stat()
             with self.assertRaises(ValueError):
-                writer.write_history(self.history_file, self.draft_body, True)
+                writer.write_history(self.history_file, self.stale_body if stale else self.draft_body, True)
             self.assertTrue(os.path.samestat(substitute, path.stat()))
-            self.assertEqual(path.read_bytes(), self.edited_body)
+            self.assertEqual(path.read_bytes(), self.history_body)
 
     def test_history_draft_checkpoint_rechecks_the_published_file_after_reading(self):
         self.conversation_draft = True

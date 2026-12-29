@@ -167,7 +167,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
                   lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                   conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                  conversation_draft=False, clear_draft=False):
+                  conversation_draft=False, clear_draft=False, stale_draft=False):
+    clear_draft = clear_draft or stale_draft
     conversation_draft = conversation_draft or clear_draft
     renderer_checkpoint = renderer_checkpoint or conversation_draft
     conversation_edit = conversation_edit or renderer_checkpoint
@@ -237,7 +238,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
         lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart,
         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
-        conversation_draft=conversation_draft, clear_draft=clear_draft)
+        conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -306,7 +307,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
             lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
             conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-            conversation_draft=False, clear_draft=False):
+            conversation_draft=False, clear_draft=False, stale_draft=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -376,7 +377,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
                       conversation_restart=conversation_restart, conversation_edit=conversation_edit,
                       renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
-                      clear_draft=clear_draft)
+                      clear_draft=clear_draft, stale_draft=stale_draft)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -420,6 +421,8 @@ if __name__ == "__main__":
                           help="sign v25 to save and restore an unsent draft before WebView autosave (includes v24)")
     variants.add_argument("--clear-draft", action="store_true",
                           help="sign v26 to clear a draft, retry and verify the saved note after restart")
+    variants.add_argument("--stale-draft", action="store_true",
+                          help="sign v27 to reproduce a cleared draft reappearing after a delayed WebView save")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
@@ -428,4 +431,4 @@ if __name__ == "__main__":
             lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout, lambda_edit=args.lambda_edit,
             setup_completion=args.setup_completion, conversation_restart=args.conversation_restart,
             conversation_edit=args.conversation_edit, renderer_checkpoint=args.renderer_checkpoint,
-            conversation_draft=args.conversation_draft, clear_draft=args.clear_draft)
+            conversation_draft=args.conversation_draft, clear_draft=args.clear_draft, stale_draft=args.stale_draft)

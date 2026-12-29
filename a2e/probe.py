@@ -671,7 +671,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
         # Finish both roles and close their descriptors before restarting.
         fresh = StateGrant(root / "live-server", "live", conversation_restart=version >= 22,
                            conversation_edit=version >= 23, renderer_checkpoint=version >= 24,
-                           conversation_draft=version >= 25, clear_draft=version == 26)
+                           conversation_draft=version >= 25, clear_draft=version >= 26, stale_draft=version == 27)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -702,8 +702,10 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                     phases.append("history_edit")
                 if version >= 25:
                     phases.append("history_draft")
-                if version == 26:
+                if version >= 26:
                     phases.append("history_clear")
+                if version == 27:
+                    phases.append("history_stale")
                 phases.append("history_read")
             for phase in phases:
                 policy = live[phase if phase in HISTORY_EDITS else
@@ -717,9 +719,11 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                 for key in ("layout", "settings", "preferences", "history"):
                     if key in previous:
                         if key == "history" and phase in HISTORY_EDITS:
-                            base = policy["base_revision"]
-                            require(previous[key]["value"]["revision"] == base
-                                    and result[key]["value"]["revision"] == base + 1,
+                            # A delayed request intentionally has an older
+                            # base than the file the application must read.
+                            current = policy.get("current_revision", policy["base_revision"])
+                            require(previous[key]["value"]["revision"] == current
+                                    and result[key]["value"]["revision"] == current + 1,
                                     "conversation did not advance exactly once")
                         else:
                             require(previous[key] == result[key], "unexpected state change during completion")
@@ -751,7 +755,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 27)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 28)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -872,7 +876,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid conversation draft")
             else:
                 require("history_draft" not in limits, "unsigned conversation draft")
-            if version == 26:
+            if version >= 26:
                 clear = {
                     "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
                     "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
@@ -883,8 +887,19 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid draft clear")
             else:
                 require("history_clear" not in limits, "unsigned draft clear")
+            if version == 27:
+                stale = {
+                    "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 3, "current_revision": 4, "thread_revision": 2,
+                    "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
+                    "body_sha256": sha256(checkpoint_exchange(revision=3)[0]).hexdigest(),
+                }
+                require(json.dumps(limits.get("history_stale"), sort_keys=True) == json.dumps(stale, sort_keys=True),
+                        "invalid stale draft")
+            else:
+                require("history_stale" not in limits, "unsigned stale draft")
             if version >= 24:
-                revision = {24: 2, 25: 3, 26: 4}[version]
+                revision = {24: 2, 25: 3, 26: 4, 27: 5}[version]
                 request_body, reply_body = checkpoint_exchange(revision=revision)
                 expected = {
                     "channel": "conversations:save", "mode": "receipt", "revision": revision,

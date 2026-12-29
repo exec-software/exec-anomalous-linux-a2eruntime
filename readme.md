@@ -19,6 +19,7 @@ programs feed two launch paths.
 | Checkpoint from the WebView in the v24 test | An unchanged save returns a compact receipt and keeps revision 2 | The reopened WebView submits the save and receives the guest server’s receipt on the same connection |
 | Restore a draft in the v25 test | An unsent draft advances the store to revision 3 and leaves the thread at revision 2 | The reopened WebView loads the draft and checkpoints it without another write |
 | Clear the draft in the v26 test | Clearing twice advances the store once, to revision 4 | The guest keeps the note at thread revision 2 and the reopened WebView shows an empty composer |
+| Replay a stale draft in the v27 diagnostic | An old save restores the deleted draft at revision 5 | The guest reproduces the application bug and the reopened WebView shows the old text |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -87,8 +88,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [conversation restart](docs/adr/0030-conversation-restart.md),
 [conversation edits](docs/adr/0031-conversation-edit.md),
 [renderer checkpoints](docs/adr/0032-renderer-checkpoint.md),
-[unsent drafts](docs/adr/0033-conversation-draft.md)
-and [clearing a draft](docs/adr/0034-clear-draft.md).
+[unsent drafts](docs/adr/0033-conversation-draft.md),
+[clearing a draft](docs/adr/0034-clear-draft.md)
+and [replaying a stale draft](docs/adr/0035-stale-draft.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -573,6 +575,30 @@ revision 4. Look for `guest.history_clear.history.value.drafts` equal to
 The [nine-launch comparison](docs/adr/0034-clear-draft.md) covers 71
 HTTP exchanges on each side. The clear and retry use the application
 API on a disposable profile. The WebView supplies the final checkpoint.
+
+## Reproduce a stale draft save
+
+The v27 diagnostic reproduces a bug in the reference Antimatter build.
+Use a fresh pair directory with the same Linux application as v26.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --stale-draft
+python3 -B tests/check_live.py --stale-draft "$PAIR" > "$PAIR/stale.json"
+```
+
+The test clears the draft twice as in v26. A scripted client then replays
+the exact revision 3 save previously captured from the v25 WebView.
+Look at `guest.history_clear.history.value` and
+`guest.history_stale.history.value`. The empty draft map at revision 4
+now contains **Keep this draft.** at revision 5. The note stays at thread
+revision 2. Another server reads the file and the reopened WebView sends
+its own revision 5 checkpoint without changing the file.
+
+When both `matches_linux` and `stale_draft_restored` are true, the two
+paths reproduced the same unwanted behavior. A build that preserves the
+clear will fail this diagnostic. Keep v26 as the control. The
+[comparison](docs/adr/0035-stale-draft.md) uses ten server launches and
+75 HTTP exchanges per side, with no model or personal data.
 
 ## Execute a function without the Linux VM
 
