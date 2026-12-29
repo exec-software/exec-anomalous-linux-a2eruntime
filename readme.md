@@ -21,6 +21,7 @@ programs feed two launch paths.
 | Clear the draft in the v26 test | Clearing twice advances the store once, to revision 4 | The guest keeps the note at thread revision 2 and the reopened WebView shows an empty composer |
 | Replay a stale draft in the v27 diagnostic | An old save restores the deleted draft at revision 5 | The guest reproduces the application bug and the reopened WebView shows the old text |
 | Keep the draft cleared in the v28 test | The corrected build ignores the same old save | The guest reads the cleared store twice and reopens at revision 4 without another write |
+| Keep a message bookmark in the v29 test | Two delayed saves leave the bookmark and unsent draft intact | The guest publishes revision 4 once and the reopened WebView returns the same saved state |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -627,6 +628,32 @@ The [NILData and WebView checks](docs/adr/0038-array-append-and-checkpoint.md)
 also cover appending a message bookmark and carrying an exact save up to
 the signed 1,024-byte limit. The v28 profile continues to require the
 original cleared draft and empty message pin list.
+
+## Verify that a message bookmark survives delayed saves
+
+Use a fresh pair with an Antimatter build that preserves newer message
+bookmarks when an old checkpoint arrives. The two editions and renderer
+must come from the same Linux package.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --message-bookmark
+python3 -B tests/check_live.py --message-bookmark "$PAIR" > "$PAIR/bookmark.json"
+```
+
+The [v29 comparison](docs/adr/0039-message-bookmark.md) follows v25
+through the draft save. A scripted client bookmarks the saved note,
+then submits the old revision 3 save with an empty bookmark list. A new
+server receives the same delayed save and returns the full conversation.
+A separate server reads it again. The reopened Linux WebView supplies
+the final save to the guest.
+
+Require both `matches_linux` and `message_bookmark_preserved` to be
+`true`. The conversation file must stay at 476 bytes and revision 4
+from `history_bookmark` through `history_stale`, `history_read` and
+the reopened WebView. Check the message bookmark in `pinned`, the
+thread pin in `threads[0].pinnedAt`, the original note at thread
+revision 2 and the unsent text in `drafts`. The compact receipts
+alone cannot establish that the bookmark survived.
 
 ## Execute a function without the Linux VM
 

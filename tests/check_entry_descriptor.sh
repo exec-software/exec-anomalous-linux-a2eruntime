@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 29)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 30)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,8 +244,9 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
+                        change = "bookmark" if revision == 29 else "clear"
                         for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
-                                                             (26, "clear", 3, "conversations:save"),
+                                                             (26, change, 3, "conversations:save"),
                                                              (27, "stale", 3, "conversations:load")):
                             if revision < minimum:
                                 continue
@@ -257,7 +258,12 @@ for role in ("server", "desktop"):
                                     (name == "clear" and turn["drafts"] != {}) or
                                     (name == "stale" and turn["current_revision"] != 4)):
                                 raise ValueError(f"wrong conversation {name} session")
-                            read_only = revision == 28 and name == "stale"
+                            if name == "bookmark" and (
+                                    turn["bookmark"]["messageId"] != edit["message"]["id"] or
+                                    turn["bookmark"]["threadId"] != history["thread"]["id"] or
+                                    turn["delayed_sha256"] != policy["live"]["history_stale"]["body_sha256"]):
+                                raise ValueError("wrong message bookmark target or delayed save")
+                            read_only = revision in (28, 29) and name == "stale"
                             if (read_only and turn.get("allow_replace") is not False or
                                     not read_only and "allow_replace" in turn):
                                 raise ValueError("wrong delayed save write permission")
@@ -276,7 +282,7 @@ for role in ("server", "desktop"):
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4}[revision] or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -296,7 +302,7 @@ fn main() {
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
                   "layout-edit-server", "setup-save-server", "setup-read-server",
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
-                  "history-clear-server", "history-stale-server", "checkpoint-server"] {
+                  "history-clear-server", "history-bookmark-server", "history-stale-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -319,7 +325,8 @@ fn main() {
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
-                                  "history-clear-server" | "history-stale-server" | "checkpoint-server") {
+                                  "history-clear-server" | "history-bookmark-server" | "history-stale-server" |
+                                  "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

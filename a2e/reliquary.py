@@ -219,7 +219,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                  first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                 conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False):
+                 conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
+                 message_bookmark=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -251,7 +252,10 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not clear_draft or conversation_draft, "clearing requires a signed conversation draft")
     require(not stale_draft or clear_draft, "stale draft requires a signed clear")
     require(not preserve_clear or stale_draft, "preserving a clear requires a signed stale draft")
-    version = (28 if preserve_clear else 27 if stale_draft else 26 if clear_draft else 25 if conversation_draft else
+    require(not message_bookmark or (conversation_draft and not clear_draft),
+            "message bookmark requires a signed draft without a clear")
+    version = (29 if message_bookmark else 28 if preserve_clear else 27 if stale_draft else
+               26 if clear_draft else 25 if conversation_draft else
                24 if renderer_checkpoint else 23 if conversation_edit else
                22 if conversation_restart else 21 if setup_completion else
                20 if lambda_edit else 19 if lambda_layout else
@@ -404,15 +408,30 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 body_sha256="b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665",
                 reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
             )
-        if stale_draft:
-            # Both outcomes use the exact v25 WebView request against revision 4.
+        if message_bookmark:
+            policy["live"]["history_bookmark"] = {
+                "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+                "request_limit": 1024, "response_limit": 1024,
+                "bookmark": {"id": "pin-note-1", "threadId": "desk-1", "messageId": "note-1",
+                             "createdAt": 1700000000002, "snippet": "Keep this note after restart.", "sourceName": "Ada"},
+                "body_sha256": "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6",
+                "delayed_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+            }
+            policy["live"]["checkpoint"].update(
+                revision=4,
+                body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
+                reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+            )
+        if stale_draft or message_bookmark:
+            # Replay the exact v25 WebView request against revision 4.
             policy["live"]["history_stale"] = {
                 "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
                 "member": members[0], "base_revision": 3, "current_revision": 4, "thread_revision": 2,
                 "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
                 "body_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
             }
-            if preserve_clear:
+            if preserve_clear or message_bookmark:
                 policy["live"]["history_stale"]["allow_replace"] = False
         if stale_draft and not preserve_clear:
             policy["live"]["checkpoint"].update(
@@ -505,17 +524,18 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
-                 "a2e.linux.probe.v28"),
+                 "a2e.linux.probe.v28", "a2e.linux.probe.v29"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
+            message_bookmark = probe["schema"] == "a2e.linux.probe.v29"
             preserve_clear = probe["schema"] == "a2e.linux.probe.v28"
             stale_draft = preserve_clear or probe["schema"] == "a2e.linux.probe.v27"
             clear_draft = stale_draft or probe["schema"] == "a2e.linux.probe.v26"
-            conversation_draft = clear_draft or probe["schema"] == "a2e.linux.probe.v25"
+            conversation_draft = message_bookmark or clear_draft or probe["schema"] == "a2e.linux.probe.v25"
             renderer_checkpoint = conversation_draft or probe["schema"] == "a2e.linux.probe.v24"
             conversation_edit = renderer_checkpoint or probe["schema"] == "a2e.linux.probe.v23"
             conversation_restart = conversation_edit or probe["schema"] == "a2e.linux.probe.v22"
@@ -568,7 +588,8 @@ def check_roles(report, spans):
                                   lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
                                   conversation_restart=conversation_restart, conversation_edit=conversation_edit,
                                   renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
-                                  clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear)
+                                  clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
+                                  message_bookmark=message_bookmark)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

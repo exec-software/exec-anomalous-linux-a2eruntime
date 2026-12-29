@@ -155,6 +155,12 @@ The same private file survives the delayed save, load, independent read
 and WebView checkpoint. A2E removes write access for the replay. A
 successful comparison requires the application to complete both calls.
 
+[ADR 0039](docs/adr/0039-message-bookmark.md) covers the signed v29
+comparison. A delayed draft checkpoint can also discard a newer message
+bookmark. The corrected server retains the bookmark and unsent draft
+through two delayed saves, a full load, an independent read and the
+reopened WebView. The v28 empty-draft control stays available.
+
 Next, promote the separate newer-text and fresh-edit experiments into
 a paired test. Keep the newer unsent text at revision 4 through a stale
 save, then require one replacement for a fresh edit and verify it after
