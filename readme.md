@@ -16,6 +16,7 @@ programs feed two launch paths.
 | Complete setup in the v21 test | A name-only edit and setup completion survive restart | The guest saves both private files. A second server reads them and the reopened WebView skips the wizard |
 | Restore a conversation in the v22 test | The server saves one pinned thread and reads it after restart | A new guest server reads the same bytes and the reopened WebView shows A2E notebook |
 | Edit a conversation in the v23 test | A stale save returns the accepted message without rewriting the file | The guest replaces the original once and reopens the same revision 2 message |
+| Checkpoint from the WebView in the v24 test | An unchanged save returns a compact receipt and keeps revision 2 | The reopened WebView submits the save and receives the guest server’s receipt on the same connection |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -82,7 +83,8 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [versioned layout edits](docs/adr/0028-lambda-edit.md),
 [setup completion](docs/adr/0029-setup-completion.md),
 [conversation restart](docs/adr/0030-conversation-restart.md)
-and [conversation edits](docs/adr/0031-conversation-edit.md).
+[conversation edits](docs/adr/0031-conversation-edit.md)
+and [renderer checkpoints](docs/adr/0032-renderer-checkpoint.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -502,6 +504,28 @@ The [comparison](docs/adr/0031-conversation-edit.md) covers seven
 server launches and 62 HTTP responses. The four setup timestamp checks
 remain the only normalization. All conversation responses must match
 Linux exactly.
+
+## Compare a WebView autosave
+
+Use a fresh pair with the same application as v23.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --renderer-checkpoint
+python3 -B tests/check_live.py --renderer-checkpoint "$PAIR" > "$PAIR/checkpoint.json"
+```
+
+After the v23 steps, the reopened WebView sends its own
+`conversations:save` with the stored message and the `"receipt"` argument.
+The guest server must reread the unchanged file and return revision 2 and
+the metadata for **A2E notebook**. The independent Linux run compares
+the HTTP bytes and checks for even a redundant file replacement.
+
+Look for `guest.reopen.renderer.checkpoint_requests` equal to 1 and the
+`conversations:save` reply digest under `bridge_sha256`. The final server
+handles 22 requests in the reference build, including the autosave. The
+[full comparison](docs/adr/0032-renderer-checkpoint.md) covers 63 exchanges.
+Only the first exact autosave is admitted. Duplicates and changed content
+remain blocked. This test uses disposable profiles and sends no model prompt.
 
 ## Execute a function without the Linux VM
 

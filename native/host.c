@@ -225,7 +225,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
+    int live = argc > 2 && !strcmp(argv[1], "--checkpoint-probe-fd") ? PROBE_CHECKPOINT :
+               argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
                argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
                argc > 2 && !strcmp(argv[1], "--history-read-probe-fd") ? PROBE_HISTORY_READ :
                argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
@@ -332,7 +333,8 @@ int main(int argc, char **argv) {
              * selector is read from the control page on each request. */
             memcpy(PROBE_BINDINGS, &PROBE_PAGE->session.bindings, sizeof *PROBE_BINDINGS);
             unsigned clients = session ? PROBE_BINDINGS->clients : 1;
-            if (session && (clients < 2 || clients > SESSION_CLIENTS || (live >= PROBE_EDIT && clients != 2) ||
+            if (session && (clients < 2 || clients > SESSION_CLIENTS ||
+                            (live >= PROBE_EDIT && live != PROBE_CHECKPOINT && clients != 2) ||
                             memcmp(PROBE_BINDINGS->names[0], "index.html", 11))) refuse("bad renderer session");
             const char *previous = NULL;
             for (unsigned i = session ? 1 : 0; i < clients; ++i) {
@@ -357,7 +359,8 @@ int main(int argc, char **argv) {
         PROBE_WIDE_LOCALS = wide_health || wide_movie;
         PROBE_LIVE = live;
         unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
-        unsigned posts = live == PROBE_EDIT ? EDIT_POSTS : live == PROBE_LAYOUT ? SURFACE_POSTS :
+        unsigned posts = live == PROBE_EDIT ? EDIT_POSTS :
+                         live == PROBE_LAYOUT || live == PROBE_CHECKPOINT ? SURFACE_POSTS :
                          live == PROBE_HISTORY_READ ? 1 : live >= PROBE_LAMBDA ? 2 : 0;
         unsigned post_mask = ((1u << posts) - 1u) << gets;
         *PROBE_NETWORK = (ProbeNetwork){
@@ -366,9 +369,12 @@ int main(int argc, char **argv) {
             .long_posts = post_mask & (3u << (gets + 2)),
             .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
         };
-        /* Fixed bridge slots never extend the renderer binding table
-         * beyond the index and the first signed member. */
-        if (live == PROBE_HISTORY_EDIT) {
+        if (live == PROBE_CHECKPOINT) {
+            /* Reopen the full renderer. Only the final POST may carry
+             * the checkpoint body and it must reread the saved history. */
+            PROBE_NETWORK->initial[2] = HISTORY_PENDING;
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_EDIT) {
             /* Both saves read the current record. Only the first can
              * replace it. The second must return the reconciled result. */
             PROBE_NETWORK->initial[0] = PROBE_NETWORK->initial[1] = HISTORY_PENDING;

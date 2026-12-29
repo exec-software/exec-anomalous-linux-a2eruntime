@@ -118,8 +118,13 @@ def _read(client, host, setup, profile=None, guest_channels=(), history=None):
         return _PROFILE
     if history is not None and query == {"channel": "conversations:load", "args": []}:
         return _HISTORY
+    # Retain the original wire bytes. LiveRenderer compares the entire
+    # body with the one signed checkpoint before reserving a guest slot.
+    if (history is not None and "conversations:save" in guest_channels and type(query) is dict
+            and query.get("channel") == "conversations:save"):
+        return "conversations:save", body
     for channel in guest_channels:
-        if channel != "surface:commit-layout" and query == {"channel": channel, "args": []}:
+        if channel not in ("surface:commit-layout", "conversations:save") and query == {"channel": channel, "args": []}:
             return channel
     raise ValueError("unavailable bridge request")
 

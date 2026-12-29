@@ -342,14 +342,14 @@ static const char *kind(const Parser *p) {
 
 int nil_data_request(Span op, Span source, Span argument, int64_t index,
                      uint8_t *output, uint32_t capacity, uint32_t *used,
-                     Span *items, uint32_t item_cap, uint32_t *count, _Bool history_edit) {
+                     Span *items, uint32_t item_cap, uint32_t *count, _Bool message_envelope) {
     if (!used || !count || !output || !items || item_cap < 2 || !op.p ||
         (source.n && !source.p) || (argument.n && !argument.p) ||
         op.n > MAX_INPUT || source.n > MAX_INPUT || argument.n > MAX_INPUT || capacity > (1u << 20)) return 0;
     Parser p = {.input=source, .out=output, .capacity=capacity, .count=2, .item_cap=item_cap};
-    /* Only the signed edit server parses message fields nested inside
+    /* Only the edit and checkpoint servers parse message fields inside
      * the bridge envelope, args, patch, threads and messages. */
-    p.max_depth = MAX_DEPTH + history_edit;
+    p.max_depth = MAX_DEPTH + message_envelope;
     items[0] = (Span){output, 0};
     /* The SDK's caller budget is an additional ceiling. It never changes
      * storage, node, nesting or input limits in this interpreter. */

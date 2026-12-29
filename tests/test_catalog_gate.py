@@ -53,6 +53,12 @@ USER_PATH = b"/state/user.json"
 HISTORY_PATH = b"/state/conversations.json"
 HISTORY_RESTART_MODES = ("history-save", "history-read")
 HISTORY_MODES = (*HISTORY_RESTART_MODES, "history-edit")
+CHECKPOINT = (
+    b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"createdAt":1700000000000,'
+    b'"id":"desk-1","messages":[{"content":"Keep this note after restart.","id":"note-1","role":"user"}],'
+    b'"pinnedAt":1700000000001,"revision":2,"title":"A2E notebook"}],"activeThreadId":"desk-1",'
+    b'"pinned":[],"drafts":{}},"receipt"]}'
+)
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -132,8 +138,9 @@ def browser_turn(turn, request, snapshot=None):
     return events[3:] if turn else events
 
 
-def bridge_post(name="surface:get", size=256):
-    body = json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+def bridge_post(name="surface:get", size=256, *, body=None):
+    if body is None:
+        body = json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
     header = b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nX-Test: "
     tail = f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
     return header.ljust(size-len(tail), b"x") + tail
@@ -279,6 +286,19 @@ def history_edit_turns():
     return events + first + stale
 
 
+def checkpoint_turns():
+    """Recovery, index, surface read, layout reopen and one unchanged checkpoint."""
+    record = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
+    events = [(history_read(), record)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, bridge_post())
+    layout = browser_turn(2, bridge_post("surface:open-layout"))
+    layout.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+    save = browser_turn(3, bridge_post(size=1024, body=CHECKPOINT))
+    save.insert(-3, (history_read(), record))
+    return events + layout + save
+
+
 def health_program(turn):
     body, replies = [], []
     for instructions, exchange in turn:
@@ -353,6 +373,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
               "layout": LAYOUT_NAME, "state": b"/state", "user": b"user.json", "setup": b"setup.json",
               "user_path": USER_PATH, "history": HISTORY_PATH, "digest": SETUP_DIGEST, "revision": REVISION,
+              "json_op": b"from_json", "checkpoint": CHECKPOINT, "deeper": b"[" + CHECKPOINT + b"]",
               "framed": "π\0π".encode(), "pi": "π".encode(), "nul": b"\x00",
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
@@ -392,7 +413,7 @@ class CatalogGateTests(unittest.TestCase):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
         session = mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit",
-                           "setup-save", "setup-read", *HISTORY_MODES)
+                           "setup-save", "setup-read", "checkpoint", *HISTORY_MODES)
         asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
@@ -667,7 +688,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
         padding = op("LABEL", "pad")
         for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
-                               ("layout-reopen", 10240), ("layout-edit", 10240),
+                               ("layout-reopen", 10240), ("layout-edit", 10240), ("checkpoint", 10240),
                                ("setup-save", 10240), ("setup-read", 10240),
                                ("history-save", 10240), ("history-read", 10240), ("history-edit", 10240)):
             with self.subTest(mode=mode):
@@ -822,7 +843,7 @@ class CatalogGateTests(unittest.TestCase):
             checksum = [*array_bytes(size), service("checksum.sha256_hex", 1, TEXT_RESULT),
                         op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
             reply = Exchange("checksum.sha256_hex", data, data=digest.encode())
-            for mode in ("layout", "layout-reopen", "layout-edit"):
+            for mode in ("layout", "layout-reopen", "layout-edit", "checkpoint"):
                 self.assertEqual(self.invoke(checksum, reply, mode=mode, kind="text"), digest)
             self.invoke(checksum, mode="lambda", failure=15)
         self.invoke([*array_bytes(3073), service("checksum.sha256_hex", 1, TEXT_RESULT)], mode="layout", failure=15)
@@ -921,7 +942,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_history_recovery_reads_once_before_listen_without_authorizing_a_send(self):
         reply = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
         read_length = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"), op("LEN")]
-        for mode in ("layout-reopen", "history-read", "history-edit"):
+        for mode in ("layout-reopen", "history-read", "history-edit", "checkpoint"):
             self.assertEqual(self.invoke(read_length, reply, mode=mode), 768)
             self.invoke(history_read(32505855), mode=mode, failure=15)
             self.invoke([*read_length, *history_read()], reply, mode=mode, failure=15)
@@ -1054,6 +1075,72 @@ class CatalogGateTests(unittest.TestCase):
                     self.invoke([*body, *call], *replies, bad, mode="history-edit",
                                 corrupt=choose_slots(*range(4)), failure=15)
 
+    def test_checkpoint_reorders_assets_around_the_three_fixed_posts(self):
+        for assets in (18, 19):
+            names = (b"index.html", *list(MAX_ASSETS.values())[:assets])
+            events = checkpoint_turns()
+            slots = [0, assets + 1, assets + 2, assets + 3]
+            for slot in range(assets, 0, -1):
+                events += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+                slots.append(slot)
+            body, replies = health_program(events)
+            self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="checkpoint",
+                                         session_names=names, corrupt=choose_slots(*slots)), 1)
+            self.invoke([*body, *net_call("wait", 100)], *replies, mode="checkpoint",
+                        session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_checkpoint_is_the_only_long_post_and_cannot_skip_either_surface_read(self):
+        events = checkpoint_turns()
+        posts = [i for i, (_, row) in enumerate(events) if row.target == "net.received" and row.data.startswith(b"POST")]
+        for turn, i in enumerate(posts, 1):
+            # The count for an excessive checkpoint fails at receive.
+            # Other bridge slots are classified at net.received.
+            data = bridge_post(size=1025 if turn == 3 else 257)
+            bad = browser_turn(turn, data)[:12 if turn == 3 else 13]
+            body, replies = health_program(events[:i - 12] + bad)
+            self.invoke(body, *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for i, slots in ((posts[0], (0, 4)), (posts[1], (0, 2, 4)), (posts[2], (0, 2, 3, 3))):
+            body, replies = health_program(events[:i + 1])
+            self.invoke(body, *replies, mode="checkpoint", corrupt=choose_slots(*slots), failure=15)
+        # v23 has no such POST. It must still reject its receive count.
+        body, replies = health_program(events[:posts[2]])
+        self.invoke(body, *replies, mode="layout-reopen", corrupt=choose_slots(0, 2, 3), failure=15)
+
+    def test_checkpoint_requires_an_independent_history_read_and_forbids_writes(self):
+        events = checkpoint_turns()
+        before, replies = health_program(events[:-4])
+        commands = [history_write(), history_write(replace=True), user_write(), layout_create(1), layout_read(),
+                    read(32505856), history_read(32505855), net_call("send_some", PEER - 3, "large", 0)]
+        for call in commands:
+            self.invoke([*before, *call], *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        # The bridge read must never stand in for startup recovery.
+        before, replies = health_program(events[1:-4])
+        self.invoke([*before, *history_read()], *replies, mode="checkpoint",
+                    corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        before, replies = health_program(events[:-3])
+        for call in (history_read(), history_write(), history_write(replace=True), layout_create(1),
+                     net_call("send_some", PEER - 3, "oversize", 0)):
+            self.invoke([*before, *call], *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        reply = replies.pop()
+        for bad in (replace(reply, data=b""), replace(reply, data=b"x" * 769),
+                    replace(reply, status=3, data=b"unavailable")):
+            self.invoke(before, *replies, bad, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_checkpoint_and_edit_are_the_only_seven_level_message_modes(self):
+        self.assertEqual(len(CHECKPOINT), 316)
+        self.assertEqual(sha256(CHECKPOINT).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+
+        def parse(name):
+            return [op("PUSH_CONST_STR", key) for key in ("json_op", name, "relative")] + [
+                op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
+                op("PUSH_CONST", "1"), op("GET_INDEX"), op("STRLEN")]
+
+        for mode in ("checkpoint", "history-edit"):
+            self.assertEqual(self.invoke(parse("checkpoint"), mode=mode), len(CHECKPOINT))
+            self.invoke(parse("deeper"), mode=mode, failure=15)
+        for mode in (None, "session", "layout", "layout-reopen", "history-save", "history-read"):
+            self.invoke(parse("checkpoint"), mode=mode, failure=15)
+
     def test_literal_search_counts_bytes_and_clamps_start_like_the_sdk(self):
         def find(needle, start):
             return [op("PUSH_CONST_STR", "framed"), op("PUSH_CONST_STR", needle), op("PUSH_CONST", str(start)),
@@ -1181,13 +1268,13 @@ class CatalogGateTests(unittest.TestCase):
             for data in (b"", row.data[:-1] + b"G", b"a" * oversize):
                 self.invoke([*body, *call], *replies, replace(row, data=data), mode="setup-save",
                             corrupt=choose_slots(*range(4)), failure=15)
-        for mode in ("layout", "layout-reopen", "layout-edit"):
+        for mode in ("layout", "layout-reopen", "layout-edit", "checkpoint"):
             self.invoke(versioned_read(), mode=mode, failure=15)
             self.invoke(owned_replace(), mode=mode, failure=15)
 
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
-        for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "checkpoint"):
             self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
             self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
             for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
@@ -1202,7 +1289,7 @@ class CatalogGateTests(unittest.TestCase):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
         for mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit",
-                     "setup-save", "setup-read", *HISTORY_MODES):
+                     "setup-save", "setup-read", "checkpoint", *HISTORY_MODES):
             self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
             self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
@@ -1320,7 +1407,8 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("history-edit", 1920, 288), ("history-read", 1920, 288),
+        for mode, count, limit in (("checkpoint", 1920, 288), ("history-edit", 1920, 288),
+                                   ("history-read", 1920, 288),
                                    ("history-save", 1920, 288),
                                    ("setup-read", 1920, 288), ("setup-save", 1920, 288),
                                    ("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
@@ -1557,7 +1645,7 @@ class CatalogGateTests(unittest.TestCase):
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
                             ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
-                            ("layout-reopen", 51200), ("layout-edit", 51200),
+                            ("layout-reopen", 51200), ("layout-edit", 51200), ("checkpoint", 51200),
                             ("setup-save", 51200), ("setup-read", 51200),
                             ("history-save", 51200), ("history-read", 51200), ("history-edit", 51200)):
             with self.subTest(mode=mode):
@@ -1576,7 +1664,7 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
                             ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
-                            ("layout-reopen", 3276800), ("layout-edit", 3276800),
+                            ("layout-reopen", 3276800), ("layout-edit", 3276800), ("checkpoint", 3276800),
                             ("setup-save", 3276800), ("setup-read", 3276800),
                             ("history-save", 3276800), ("history-read", 3276800), ("history-edit", 3276800)):
             with self.subTest(mode=mode):
@@ -1589,7 +1677,7 @@ class CatalogGateTests(unittest.TestCase):
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
         for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
                             ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
-                            ("layout-reopen", 32768), ("layout-edit", 32768),
+                            ("layout-reopen", 32768), ("layout-edit", 32768), ("checkpoint", 32768),
                             ("setup-save", 32768), ("setup-read", 32768),
                             ("history-save", 32768), ("history-read", 32768), ("history-edit", 32768)):
             with self.subTest(mode=mode):

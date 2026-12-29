@@ -14,8 +14,9 @@ import subprocess
 import sys
 import tempfile
 
-from repeat_linux import (COMMIT, COMMITTED, COMPLETION, CONFLICT, EDITED, EDITED_HISTORY, EMPTY_HISTORY,
-                          HISTORY, HISTORY_PATCH, HISTORY_PHASES, OPEN_LAYOUT, SAVED_HISTORY, SURFACE_BODIES,
+from repeat_linux import (CHECKPOINT, CHECKPOINT_PAYLOAD, CHECKPOINT_REPLY, COMMIT, COMMITTED, COMPLETION,
+                          CONFLICT, EDITED, EDITED_HISTORY, EMPTY_HISTORY, HISTORY, HISTORY_PATCH, HISTORY_PHASES,
+                          OPEN_LAYOUT, SAVED_HISTORY, SURFACE_BODIES,
                           SURFACE_FILES, check_linux, edited_layout, layout_evidence, layout_store,
                           message_patch, preference_body, preference_bytes, read_renderer, reopened_body)
 
@@ -118,12 +119,19 @@ def timed_response(linux, channel, records, guest):
 
 
 def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, layout=None, reopen=False,
-                    edit=False, version=1, completion=None, preferences=None, edited_history=False):
+                    edit=False, version=1, completion=None, preferences=None, edited_history=False,
+                    renderer_checkpoint=False):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     port = reference["port"]
     requests = [(asset, index)] if index is not None else [(None, None)] * 2
     if assets is not None:
         requests.extend(assets.items())
+    if renderer_checkpoint:
+        require(completion == "restart" and reopen and edited_history and not edit and assets is not None
+                and [k for k in assets if k in (OPEN_LAYOUT, CHECKPOINT)] == [OPEN_LAYOUT, CHECKPOINT]
+                and assets[CHECKPOINT] == CHECKPOINT_REPLY, "missing or misplaced renderer checkpoint")
+    elif assets is not None:
+        require(CHECKPOINT not in assets, "unexpected renderer checkpoint")
     if completion in COMPLETION:
         require(reopen and len(requests) == 2 and not edit, "invalid setup session")
         for channel in COMPLETION[completion]:
@@ -163,7 +171,8 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
     for i, (peer, linux, (name, body)) in enumerate(zip(handles[1:], reference["exchanges"], requests, strict=True)):
         timed = name in COMPLETION.get(completion, ())
         history = name in HISTORY_PHASES.get(completion, ())
-        if timed or history or name in SURFACE_BODIES or name == COMMIT:
+        checkpoint = renderer_checkpoint and name == CHECKPOINT
+        if timed or history or checkpoint or name in SURFACE_BODIES or name == COMMIT:
             payload = '{"channel":"' + name + '","args":[]}'
             read_back = reopen and name == OPEN_LAYOUT
             if timed:
@@ -171,6 +180,9 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
                     payload = '{"channel":"user:set","args":[{"name":"Ada"}]}'
                 expected_body = body
                 linux = timed_response(linux, name, reference["preferences"], preferences)
+            elif checkpoint:
+                payload = CHECKPOINT_PAYLOAD.decode()
+                expected_body = CHECKPOINT_REPLY
             elif history:
                 if name == "conversations:save":
                     patch = message_patch(stale=i == clients - 1) if edited_history else HISTORY_PATCH
@@ -187,7 +199,7 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
             request = (f"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
                        f"Content-Type: application/json\r\nContent-Length: {len(payload.encode())}\r\n"
                        f"Connection: close\r\n\r\n{payload}")
-            require(len(request.encode()) <= (4096 if name == COMMIT else 1024 if history else 256)
+            require(len(request.encode()) <= (4096 if name == COMMIT else 1024 if history or checkpoint else 256)
                     and linux.get("channel") == name and "value" in linux and body == expected_body
                     and reliquary.canonical(linux.get("value")) == reliquary.canonical(json.loads(body)["result"]),
                     "wrong Linux desktop bridge exchange")
@@ -456,10 +468,15 @@ def check_history_startup(events, settings_lock, *, saved, edited=False):
 
 
 def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=False,
-                          completion=None, preferences=None, seed=None, restored_history=False, edited_history=False):
+                          completion=None, preferences=None, seed=None, restored_history=False, edited_history=False,
+                          renderer_checkpoint=False):
     """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
     begin = next((i for i, row in enumerate(events) if row["operation"] == "net.wait"), None)
     require(begin is not None, "missing guest HTTP phase")
+    if renderer_checkpoint:
+        require(restored_history and edited_history and completion is None
+                and [name for name in order if name in (OPEN_LAYOUT, CHECKPOINT)] == [OPEN_LAYOUT, CHECKPOINT],
+                "expected one renderer checkpoint after opening the layout")
     require(not any(row["operation"] in ("file.create_verified_rooted_file",
                                          "file.read_verified_rooted_snapshot_with_permissions",
                                          "file.rooted_stage_removal_open", "file.rooted_stage_unlink_file")
@@ -496,10 +513,13 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
         if name == "index.html":
             reads[:0] = ["file.inspect_rooted_directory", "file.probe_verified_rooted_path"]
         elif (name in SURFACE_BODIES or name == COMMIT or name in COMPLETION.get(completion, ())
-              or name in HISTORY_PHASES.get(completion, ())):
+              or name in HISTORY_PHASES.get(completion, ()) or (renderer_checkpoint and name == CHECKPOINT)):
             offset = cursor + len(request)
             if name in COMPLETION.get(completion, ()):
                 expected = preference_events(name, preferences, seed, events[begin+len(request)], events[offset:])
+            elif renderer_checkpoint and name == CHECKPOINT:
+                # The compact receipt uses the save path but may only inspect the accepted revision.
+                expected = history_events("history_edit", name, stale=True)
             elif name in HISTORY_PHASES.get(completion, ()):
                 expected = history_events(completion, name, edited=edited_history,
                                           stale=completion == "history_edit" and i == len(order) - 1)
@@ -570,10 +590,13 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
         elif "guest_bridge" in policy:
             order = ["index.html", *assets]
             channels = list(SURFACE_BODIES) + ([COMMIT] if layout is not None and not reopen else [])
+            checkpoint = reopen and "checkpoint" in policy
+            if checkpoint:
+                channels.append(CHECKPOINT)
             require([name for name in order if name in channels] == channels
                     and len(sends) == len(order), "incomplete Lambda desktop sequence")
             check_lambda_services(events, order, layout=layout, restored_history=reopen and "history" in policy,
-                                  edited_history=reopen and "history_edit" in policy,
+                                  edited_history=reopen and "history_edit" in policy, renderer_checkpoint=checkpoint,
                                   modified_ms=run["layout"]["modified_ms"] if reopen else None)
             static = {name: data for name, data in assets.items() if name not in channels}
             sends = [i for i, name in zip(sends, order, strict=True) if name not in channels]
@@ -634,7 +657,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
                                  "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16",
                                  "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
                                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22",
-                                 "a2e.linux.probe.v23"),
+                                 "a2e.linux.probe.v23", "a2e.linux.probe.v24"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

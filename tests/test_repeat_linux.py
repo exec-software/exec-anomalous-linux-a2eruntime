@@ -240,6 +240,61 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stale save changed"):
             exchange(True, replace=True)  # Even identical bytes in another inode are a second publication.
 
+    def test_renderer_checkpoint_uses_the_compact_reply_and_never_rewrites_the_file(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        data = linux.preference_bytes(linux.EDITED_HISTORY)
+        path.write_bytes(data)
+        locks = self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+        expected = linux.CHECKPOINT_REPLY
+
+        def exchange(reply=expected, *, mutate=None):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                post = request.partition(b"\r\n\r\n")[2]
+                self.assertEqual(len(post), 316)
+                self.assertEqual(sha256(post).hexdigest(),
+                                 "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+                if mutate:
+                    mutate()
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._renderer_checkpoint(self.root, 45678, os.getpid())
+
+        result = exchange()
+        self.assertEqual((result["channel"], result["body_bytes"]), ("conversations:save", 99))
+        self.assertEqual(result["value"], dict(revision=2, threads=[dict(id="desk-1", revision=2, title="A2E notebook")]))
+        for wrong in (linux.preference_body(linux.EDITED_HISTORY), expected + b" ", expected.replace(b":2", b":1")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                exchange(wrong)
+
+        def republish():
+            replacement = path.with_suffix(".new")
+            replacement.touch(mode=0o600)
+            replacement.write_bytes(data)
+            replacement.replace(path)
+
+        for mutate in (republish, lambda: os.utime(path, ns=(1, 1))):
+            with self.assertRaises(ValueError):
+                exchange(mutate=mutate)
+        locks.side_effect = [[(1, 2), (1, 3)], [(1, 2), (1, 4)]]
+        with self.assertRaises(ValueError):
+            exchange()
+
+    def test_renderer_checkpoint_requires_one_post_after_layout_reopen(self):
+        asset = "assets/main-9s5300I9.js"
+        surface, opened = linux.SURFACE_BODIES
+        save = linux.CHECKPOINT
+        for valid in ([asset, surface, opened, save], [surface, opened, save, asset]):
+            self.assertEqual(linux._static_members(valid, renderer_checkpoint=True), [asset])
+            with self.assertRaises(ValueError):
+                linux._static_members(valid)
+        for bad in ([surface, asset, opened], [asset, surface, save, opened], [surface, opened, save, asset, save]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                linux._static_members(bad, renderer_checkpoint=True)
+
     def test_preference_publication_requires_the_initial_snapshot_and_a_new_revision(self):
         seed = b'{"showOnStartup":true}\n'
         prefs = dict(setup=dict(bytes=40, sha256="hash", modified_ms=235, value=dict(completedAt=234)))
@@ -886,6 +941,18 @@ class RendererSessionTests(unittest.TestCase):
                     check_repeat.check_lambda_services(revised, channels, completion=phase)
                 check_repeat.check_lambda_services(revised[:9] + events, order, restored_history=True,
                                                    edited_history=True)
+                options = dict(restored_history=True, edited_history=True, renderer_checkpoint=True)
+                saved = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True)
+                prefix = revised[:9] + events + events[start:offset]
+                names = [*order, linux.CHECKPOINT]
+                check_repeat.check_lambda_services(prefix + saved + events[offset+2:], names, **options)
+                for wrong in (saved[:-1], saved + [dict(operation="file.write_bytes_durable")],
+                              saved[:-1] + [dict(saved[-1], bytes=205)]):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(prefix + wrong + events[offset+2:], names, **options)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(prefix + saved + events[offset+2:], names + [linux.CHECKPOINT],
+                                                       **options)
                 check_repeat.check_lambda_services(recovery_prefix + events, order, restored_history=True)
                 with self.assertRaises(ValueError):
                     check_repeat.check_lambda_services(recovery_prefix + events, order)

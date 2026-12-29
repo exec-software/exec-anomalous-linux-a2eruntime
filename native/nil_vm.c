@@ -410,7 +410,8 @@ static int request(Machine *m) {
     /* The larger asset text pool does not raise the NILData output budget. */
     if (left > (1u << 20)) left = 1u << 20;
     if (!nil_data_request(span(op), span(source), span(arg), index.num, m->strings + m->used,
-                          left, &used, m->reply, REPLY, &count, PROBE_LIVE == PROBE_HISTORY_EDIT) ||
+                          left, &used, m->reply, REPLY, &count,
+                          PROBE_LIVE == PROBE_HISTORY_EDIT || PROBE_LIVE == PROBE_CHECKPOINT) ||
         used > left || count > REPLY) return 0;
     m->used += used;
     for (uint32_t i = 0; i < count; ++i)
@@ -503,7 +504,7 @@ static __attribute__((noinline)) int health_reply(Machine *m, const SocketStep *
          * here so later controller messages cannot switch the snapshot. */
         m->slot = PROBE_LIVE ? page->session.slot : m->turn;
         if (m->slot >= m->clients || (!m->turn && m->slot) ||
-            (PROBE_LIVE >= PROBE_EDIT && m->slot != m->turn)) return 0;
+            (PROBE_LIVE >= PROBE_EDIT && PROBE_LIVE != PROBE_CHECKPOINT && m->slot != m->turn)) return 0;
         uint32_t bit = 1u << m->slot;
         if (m->served & bit) return 0;
         /* Each POST requires every preceding POST slot. Static files
@@ -801,7 +802,8 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
                         if (PROBE_LIVE == PROBE_HISTORY_SAVE || m->history_recovered) return 0;
                         m->history_recovered = 1;
                         m->send_state = HISTORY_PENDING;
-                    } else if (m->send_state != HISTORY_PENDING || m->network_step != TOTAL_STEPS - 3) return 0;
+                    } else if (m->send_state != HISTORY_PENDING || m->network_step != TOTAL_STEPS - 3 ||
+                               (PROBE_LIVE == PROBE_CHECKPOINT && !m->history_recovered)) return 0;
                 } else if (m->send_state == HISTORY_PENDING ||
                            (m->network_step == TOTAL_STEPS - 3 && PROBE_LIVE >= PROBE_HISTORY_SAVE)) return 0;
             }
@@ -819,7 +821,8 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
                         m->send_state >= POST_READY ? sizeof page->text :
                         large ? ASSET_RESPONSE : sizeof page->bulk;
     uint32_t limit = bulk_send ? max_send : op == PROBE_CREATE ? LAYOUT_REQUEST :
-                     op == PROBE_DIGEST && PROBE_LIVE >= PROBE_LAYOUT && PROBE_LIVE <= PROBE_EDIT ?
+                     op == PROBE_DIGEST && ((PROBE_LIVE >= PROBE_LAYOUT && PROBE_LIVE <= PROBE_EDIT) ||
+                                            PROBE_LIVE == PROBE_CHECKPOINT) ?
                      LAYOUT_BYTES : sizeof page->text;
     uint8_t *payload = bulk_send || op == PROBE_CREATE || text.n > sizeof page->text ? bulk : page->text;
     if (text.n > limit ||

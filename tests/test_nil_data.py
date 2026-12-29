@@ -28,14 +28,15 @@ class NilDataTests(unittest.TestCase):
                                 c.POINTER(c.c_uint32), c.POINTER(Span), c.c_uint32, c.POINTER(c.c_uint32), c.c_bool]
         cls.request.restype = c.c_int
 
-    def reply(self, op, source="", argument="", index=0, capacity=4096, *, history_edit=False):
+    def reply(self, op, source="", argument="", index=0, capacity=4096, *, message_envelope=False):
         buffers = [c.create_string_buffer(text.encode()) for text in (op, source, argument)]
         spans = [Span(c.addressof(buf), len(buf) - 1) for buf in buffers]
         out = c.create_string_buffer(capacity + 1)
         out[capacity] = b"!"
         items = (Span * 16)()
         used, count = c.c_uint32(), c.c_uint32()
-        ok = self.request(*spans, index, out, capacity, c.byref(used), items, len(items), c.byref(count), history_edit)
+        ok = self.request(*spans, index, out, capacity, c.byref(used), items, len(items),
+                          c.byref(count), message_envelope)
         self.assertEqual(out[capacity], b"!")
         if not ok:
             return None
@@ -47,21 +48,22 @@ class NilDataTests(unittest.TestCase):
             values.append(c.string_at(item.p, item.n).decode())
         return values
 
-    def test_only_edit_server_can_parse_the_extra_message_level(self):
+    def test_message_envelopes_allow_one_extra_level(self):
         note = dict(id="note-1", role="user", content="Keep this note after restart.")
         patch = dict(revision=1, threads=[dict(id="desk-1", messages=[note])])
-        body = dict(channel="conversations:save", args=[patch])
-        document = json.dumps(body, separators=(",", ":"))
-        canonical = json.dumps(body, separators=(",", ":"), sort_keys=True)
-        for op in ("from_json", "bounded_json:1024:from_json"):
-            self.assertIsNone(self.reply(op, document))
-            self.assertEqual(self.reply(op, document, history_edit=True), ["", canonical])
-            self.assertIsNone(self.reply(op, "[" + document + "]", history_edit=True))
-            self.assertIsNone(self.reply(op, document[:-1], history_edit=True))
-        self.assertIsNone(self.reply("from_json", "[" + "0," * 4095 + "0]", history_edit=True))
-        self.assertIsNone(self.reply("from_json", json.dumps(dict.fromkeys(range(17))), history_edit=True))
-        self.assertIsNone(self.reply("from_json", " " * 65535 + "{}", history_edit=True))
-        self.assertIsNone(self.reply("from_json", document, capacity=20, history_edit=True))
+        for args in ([patch], [dict(patch, revision=2), "receipt"]):
+            body = dict(channel="conversations:save", args=args)
+            document = json.dumps(body, separators=(",", ":"))
+            canonical = json.dumps(body, separators=(",", ":"), sort_keys=True)
+            for op in ("from_json", "bounded_json:1024:from_json"):
+                self.assertIsNone(self.reply(op, document))
+                self.assertEqual(self.reply(op, document, message_envelope=True), ["", canonical])
+                self.assertIsNone(self.reply(op, "[" + document + "]", message_envelope=True))
+                self.assertIsNone(self.reply(op, document[:-1], message_envelope=True))
+                self.assertIsNone(self.reply(op, document, capacity=20, message_envelope=True))
+        self.assertIsNone(self.reply("from_json", "[" + "0," * 4095 + "0]", message_envelope=True))
+        self.assertIsNone(self.reply("from_json", json.dumps(dict.fromkeys(range(17))), message_envelope=True))
+        self.assertIsNone(self.reply("from_json", " " * 65535 + "{}", message_envelope=True))
 
     def test_flag_requires_the_exact_boolean_spelling(self):
         for flag in ("true", "false"):

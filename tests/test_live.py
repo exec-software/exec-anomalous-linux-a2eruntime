@@ -364,7 +364,7 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
-    def test_conversation_edit_requires_the_exact_note_and_revision_two_browser_reply(self):
+    def edited_desktop(self):
         again, verify = self.conversation_desktop()
         renderer = again["renderer"]
         scope = dict(member=SCRIPT, clients=4, waits=8, base_revision=1, request_limit=1024, response_limit=1024,
@@ -386,6 +386,11 @@ class LiveWebViewTests(unittest.TestCase):
         renderer["bridge_sha256"]["conversations:load"] = sha256(body).hexdigest()
         renderer["bytes"] += len(body) - len(linux.preference_body(linux.SAVED_HISTORY))
         verify()
+        return again, verify
+
+    def test_conversation_edit_requires_the_exact_note_and_revision_two_browser_reply(self):
+        _, verify = self.edited_desktop()
+        scope = self.policy["history_edit"]
         for change in (dict(member=CSS), dict(clients=3), dict(waits=9), dict(base_revision=True),
                        dict(request_limit=512), dict(response_limit=2048), dict(save=scope["save"][:1]),
                        dict(message=scope["message"] | dict(role="assistant")),
@@ -394,6 +399,47 @@ class LiveWebViewTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify()
         del self.policy["history_edit"]
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_renderer_checkpoint_is_one_signed_post_after_open_layout(self):
+        again, verify = self.edited_desktop()
+        renderer = again["renderer"]
+        scope = dict(channel="conversations:save", mode="receipt", revision=2, requests=1,
+                     request_limit=1024, response_limit=1024,
+                     body_sha256="912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231",
+                     reply_sha256="5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
+        self.policy["checkpoint"] = scope
+        with self.assertRaises(ValueError):
+            verify()  # Under v23 the renderer cannot self-authorize the checkpoint.
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v24"
+        self.policy["layout"]["reopen"].update(clients=7, waits=14)
+        with self.assertRaises(ValueError):
+            verify()
+        order = renderer["order"]
+        renderer.update(checkpoint_requests=1, bytes=renderer["bytes"] + 99, requests=renderer["requests"] + 1)
+        renderer["bridge_sha256"][linux.CHECKPOINT] = scope["reply_sha256"]
+        for position in range(len(order) + 1):
+            renderer["order"] = [*order[:position], linux.CHECKPOINT, *order[position:]]
+            if position <= order.index(linux.OPEN_LAYOUT):
+                with self.subTest(position=position), self.assertRaises(ValueError):
+                    verify()
+            else:
+                self.assertEqual(verify()[linux.CHECKPOINT], linux.CHECKPOINT_REPLY)
+        for change in (dict(requests=True), dict(revision=1), dict(mode="write"), dict(request_limit=2048),
+                       dict(response_limit=100), dict(body_sha256="bad"), dict(reply_sha256="bad"), dict(extra=0)):
+            self.policy["checkpoint"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["checkpoint"] = scope
+        for change in (dict(checkpoint_requests=True), dict(checkpoint_requests=0), dict(checkpoint_requests=2),
+                       dict(order=renderer["order"] + [linux.CHECKPOINT]), dict(bytes=renderer["bytes"] - 99),
+                       dict(bridge_sha256=renderer["bridge_sha256"] | {linux.CHECKPOINT: scope["body_sha256"]})):
+            again["renderer"] = renderer | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        again["renderer"] = renderer
+        self.policy["layout"]["reopen"].update(clients=6, waits=12)
         with self.assertRaises(ValueError):
             verify()
 
@@ -452,6 +498,16 @@ class LiveWebViewTests(unittest.TestCase):
                         dict(anpg=dict(monotonic_ms=[66, 68, 69, 71]))):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 live.check_restart(dict(first, history_edit=change | invalid), second)
+        digest = sha256(linux.CHECKPOINT_REPLY).hexdigest()
+        renderer = second["renderer"]
+        renderer.update(checkpoint_requests=1, order=[linux.OPEN_LAYOUT, linux.CHECKPOINT, FONT])
+        renderer["bridge_sha256"][linux.CHECKPOINT] = digest
+        sends = [dict(operation="net.send_some", body_sha256=name) for name in ("desk", digest, "font")]
+        second["live_server"]["services"].extend(sends)
+        live.check_restart(first, second)
+        sends[1]["body_sha256"] = restored
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

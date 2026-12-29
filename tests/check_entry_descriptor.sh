@@ -56,17 +56,21 @@ def capture(role, descriptor, fd=None, mode="", *, default=None):
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
              "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15,
              "layout": 15, "layout-reopen": 15, "layout-edit": 15, "setup-save": 15, "setup-read": 15,
-             "history-save": 15, "history-read": 15, "history-edit": 15}
+             "history-save": 15, "history-read": 15, "history-edit": 15, "checkpoint": 15}
     active = modes[mode.removeprefix("wide-")]
     wide = mode.startswith("wide-") or active >= 12
     live = {"live": 1, "lambda": 2, "layout": 3, "layout-reopen": 4, "layout-edit": 5,
-            "setup-save": 6, "setup-read": 7, "history-save": 8, "history-read": 9, "history-edit": 10}.get(mode, 0)
+            "setup-save": 6, "setup-read": 7, "history-save": 8, "history-read": 9, "history-edit": 10,
+            "checkpoint": 11}.get(mode, 0)
     expected = active | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError(f"wrong probe activation mode for {label}")
     # Clients, POST mask, maximum receive, mask of POSTs above 256 bytes.
     network = {"history-save": (4, 0b1100, 1024, 0b1000), "history-read": (3, 0b100, 256, 0),
                "history-edit": (4, 0b1100, 1024, 0b1100)}
+    if mode == "checkpoint":
+        gets = len(policy["live"]["members"]) + 1
+        network[mode] = (gets + 3, 0b111 << gets, 1024, 0b100 << gets)
     if mode in network and struct.unpack("<4I", Path(label + ".network").read_bytes()) != network[mode]:
         raise ValueError(f"wrong conversation history network limits for {label}")
     if revision >= 19:
@@ -103,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 24)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 25)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -232,7 +236,7 @@ for role in ("server", "desktop"):
                             for mode in ("history-save", "history-read"):
                                 with channel(session=[history["member"]]) as history_fd:
                                     capture(role, base, history_fd, mode)
-                        if revision == 23:
+                        if revision >= 23:
                             edit = policy["live"]["history_edit"]
                             if (edit["member"] != live[0] or edit["clients"] != 4 or edit["waits"] != 8 or
                                     edit["request_limit"] != 1024 or edit["response_limit"] != 1024 or
@@ -240,6 +244,17 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
+                        if revision == 24:
+                            checkpoint = policy["live"]["checkpoint"]
+                            reopen = policy["live"]["layout"]["reopen"]
+                            clients = 1 + len(live) + 3
+                            if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
+                                    checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
+                                    checkpoint["revision"] != 2 or checkpoint["requests"] != 1 or
+                                    checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
+                                raise ValueError("wrong conversation checkpoint session")
+                            with channel(session=live) as checkpoint_fd:
+                                capture(role, base, checkpoint_fd, "checkpoint")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -253,7 +268,7 @@ fn main() {
                   "repeat-server", "index-server", "asset-server", "session-server", "live-server",
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
                   "layout-edit-server", "setup-save-server", "setup-read-server",
-                  "history-save-server", "history-read-server", "history-edit-server"] {
+                  "history-save-server", "history-read-server", "history-edit-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -275,7 +290,7 @@ fn main() {
                                   "asset-server" | "session-server" | "live-server" | "lambda-server" |
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
-                                  "history-read-server" | "history-edit-server") {
+                                  "history-read-server" | "history-edit-server" | "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

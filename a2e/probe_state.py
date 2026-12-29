@@ -165,6 +165,20 @@ def _history_bytes(revision):
     return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
 
 
+def checkpoint_exchange(history=None):
+    """Expected wire bytes only. The WebView and guest supply the actual pair."""
+    snapshot = _history_bytes(2)
+    if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
+        raise ValueError("checkpoint requires the verified revision 2 reply")
+    stored = json.loads(snapshot)
+    patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned", "drafts")}
+    thread, = stored["threads"]
+    row = {key: thread[key] for key in ("id", "revision", "title")}
+    request = {"channel": "conversations:save", "args": [patch, "receipt"]}
+    reply = {"ok": True, "result": {"revision": stored["revision"], "threads": [row]}}
+    return tuple(json.dumps(value, separators=(",", ":")).encode() for value in (request, reply))
+
+
 def _desk_edits(data):
     """Retain the generated view id, timestamp and lattice byte for byte."""
     def compact(value):
@@ -370,7 +384,10 @@ def _acquire(directory, create, name=_LOCK):
 
 
 class StateGrant:
-    def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False):
+    def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
+                 renderer_checkpoint=False):
+        self._renderer_checkpoint = renderer_checkpoint
+        conversation_edit = conversation_edit or renderer_checkpoint
         self.conversation_edit = conversation_edit
         conversation_restart = conversation_restart or conversation_edit
         if conversation_restart and scenario not in _LIVE_SCENARIOS:
@@ -483,7 +500,8 @@ class StateGrant:
                     self.readback.get("conversations:load") != self._expected_history_reply())):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
-                           conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit)
+                           conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit,
+                           renderer_checkpoint=self._renderer_checkpoint)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -514,6 +532,10 @@ class StateGrant:
         return self.setup_phase in ("history_save", "history_edit", "history_read")
 
     @property
+    def checkpoint(self):
+        return self._renderer_checkpoint and self.setup_phase == "complete"
+
+    @property
     def restored_layout(self):
         # The old bytes are only an independent expectation for the HTTP
         # reply. The guest must read its copy from the reopened descriptor.
@@ -541,6 +563,12 @@ class StateGrant:
             if not self._surface:
                 raise ValueError("edit requires a Lambda desktop")
             self._surface.extend(["surface:commit-layout"] * 2)
+        if self.checkpoint:
+            if (not self.restored_layout or not self._surface or not self._history
+                    or self._history[1] != _history_bytes(2)
+                    or self.readback.get("conversations:load") != self._expected_history_reply()):
+                raise ValueError("checkpoint requires the restored revision")
+            self._surface.append("conversations:save")
         if self.short_history:
             if not self._surface or not lambda_layout or not self._user:
                 raise ValueError("conversation requires a completed profile")
@@ -586,7 +614,7 @@ class StateGrant:
         if self._scenario in _LIVE_SCENARIOS:
             self._pending_reads = set(members)
         steps = list(_PROFILE_STEPS)
-        # The two POSTs can arrive between static files. Bind their
+        # The POSTs can arrive between static files. Bind their
         # settings reads to the actual turns at net.received.
         for i, name in enumerate((*members, *(self._surface or ()))):
             steps.extend(_HTTP_REQUEST)
@@ -1038,7 +1066,7 @@ class StateGrant:
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
-        elif self.short_history and path == _HISTORY_PATH:
+        elif (self.short_history or self.checkpoint) and path == _HISTORY_PATH:
             self._startup_identity()
             self._verify_setup()
             value = int(self._history is not None)
@@ -1096,7 +1124,7 @@ class StateGrant:
         if (steps[cursor - 1:cursor] != (("net.received", ""),)
                 or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
             raise ValueError("surface read outside guest request")
-        if self.short_history:
+        if self.short_history or (self.checkpoint and channel == "conversations:save"):
             if layout is not None:
                 raise ValueError("unexpected conversation payload")
             exists = ("file.exists", _HISTORY_PATH)
@@ -1113,7 +1141,7 @@ class StateGrant:
                     raise ValueError("wrong conversation revision before edit")
                 if first:
                     actions += (("file.write_bytes_durable", _HISTORY_PATH),)
-            elif channel == "conversations:save":
+            elif self.setup_phase == "history_save" and channel == "conversations:save":
                 actions += (("file.write_bytes_durable", _HISTORY_PATH),)
         elif self.short_setup:
             if layout is not None:
@@ -1182,7 +1210,8 @@ class StateGrant:
         return 1, ""
 
     def read_history(self, path, limit):
-        if (self.setup_phase not in ("history_edit", "history_read") or path != _HISTORY_PATH or type(limit) is not int
+        if ((self.setup_phase not in ("history_edit", "history_read") and not self.checkpoint)
+                or path != _HISTORY_PATH or type(limit) is not int
                 or limit != 32505856 or not self._history or not 0 < len(self._history[1]) <= 768):
             raise ValueError("unexpected conversation read")
         self._relay_request("file.read_regular_bytes", path)
