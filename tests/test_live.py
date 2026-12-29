@@ -402,7 +402,7 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
-    def test_renderer_checkpoint_is_one_signed_post_after_open_layout(self):
+    def checkpoint_desktop(self):
         again, verify = self.edited_desktop()
         renderer = again["renderer"]
         scope = dict(channel="conversations:save", mode="receipt", revision=2, requests=1,
@@ -426,6 +426,12 @@ class LiveWebViewTests(unittest.TestCase):
                     verify()
             else:
                 self.assertEqual(verify()[linux.CHECKPOINT], linux.CHECKPOINT_REPLY)
+        return again, verify
+
+    def test_renderer_checkpoint_is_one_signed_post_after_open_layout(self):
+        again, verify = self.checkpoint_desktop()
+        scope = self.policy["checkpoint"]
+        renderer = again["renderer"]
         for change in (dict(requests=True), dict(revision=1), dict(mode="write"), dict(request_limit=2048),
                        dict(response_limit=100), dict(body_sha256="bad"), dict(reply_sha256="bad"), dict(extra=0)):
             self.policy["checkpoint"] = scope | change
@@ -440,6 +446,43 @@ class LiveWebViewTests(unittest.TestCase):
                 verify()
         again["renderer"] = renderer
         self.policy["layout"]["reopen"].update(clients=6, waits=12)
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_draft_changes_only_store_revision_and_binds_both_distinct_save_requests(self):
+        again, verify = self.checkpoint_desktop()
+        renderer = again["renderer"]
+        scope = dict(member=SCRIPT, save=["conversations:save", "conversations:load"], clients=4, waits=8,
+                     base_revision=2, thread_revision=2, request_limit=1024, response_limit=1024, mode="receipt",
+                     draft=dict(text="Keep this draft.", attachments=[]),
+                     body_sha256="0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c")
+        self.policy["history_draft"] = scope
+        with self.assertRaises(ValueError):
+            verify()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v25"
+        checkpoint = self.policy["checkpoint"] | dict(
+            revision=3, body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+            reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858")
+        self.policy["checkpoint"] = checkpoint
+        with self.assertRaises(ValueError):
+            verify()
+        data = linux.preference_bytes(linux.DRAFT_HISTORY)
+        again["live_server"]["history"] = dict(bytes=329, mode=0o600, modified_ms=206,
+                                                 value=linux.DRAFT_HISTORY, sha256=sha256(data).hexdigest())
+        renderer["bridge_sha256"]["conversations:load"] = sha256(linux.preference_body(linux.DRAFT_HISTORY)).hexdigest()
+        renderer["bytes"] += 329 - 276
+        with self.assertRaises(ValueError):
+            verify()
+        renderer["bridge_sha256"][linux.CHECKPOINT] = checkpoint["reply_sha256"]
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.DRAFT_REPLY)
+        for change in (dict(base_revision=3), dict(thread_revision=3), dict(clients=5), dict(save=scope["save"][::-1]),
+                       dict(mode="full"), dict(body_sha256=checkpoint["body_sha256"]),
+                       dict(draft=dict(text="Keep this draft.", attachments=["extra"]))):
+            self.policy["history_draft"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history_draft"] = scope
+        self.policy["checkpoint"] = checkpoint | dict(body_sha256=scope["body_sha256"])
         with self.assertRaises(ValueError):
             verify()
 
@@ -508,6 +551,26 @@ class LiveWebViewTests(unittest.TestCase):
         sends[1]["body_sha256"] = restored
         with self.assertRaises(ValueError):
             live.check_restart(first, second)
+
+        compact = sha256(linux.DRAFT_REPLY).hexdigest()
+        full = sha256(linux.preference_body(linux.DRAFT_HISTORY)).hexdigest()
+        record = dict(bytes=329, mode=0o600, modified_ms=204, value=linux.DRAFT_HISTORY,
+                      sha256=sha256(linux.preference_bytes(linux.DRAFT_HISTORY)).hexdigest())
+        draft = deepcopy(change)
+        draft["anpg"]["monotonic_ms"] = [70, 71, 72, 73]
+        draft["history"] = second["live_server"]["history"] = first["history_read"]["history"] = record
+        first["history_read"]["anpg"]["monotonic_ms"] = [74, 75, 76, 77]
+        first["history_read"]["services"][-1]["body_sha256"] = full
+        draft["services"][-2]["body_sha256"] = compact
+        draft["services"][-1]["body_sha256"] = full
+        first["history_draft"] = draft
+        sends[1]["body_sha256"] = compact
+        renderer["bridge_sha256"].update({"conversations:load": full, linux.CHECKPOINT: compact})
+        live.check_restart(first, second)
+        for change in (dict(history=edited), dict(services=draft["services"][:-1]),
+                       dict(services=draft["services"][:-2] + draft["services"][-2:][::-1])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                live.check_restart(dict(first, history_draft=draft | change), second)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

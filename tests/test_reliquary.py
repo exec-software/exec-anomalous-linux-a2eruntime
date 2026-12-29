@@ -1413,13 +1413,14 @@ class SignedTests(unittest.TestCase):
             history = self.history_policy(completion)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
                                      (completion, 3), (history, 3), (self.message_policy(history), 3),
-                                     (self.checkpoint_policy(self.message_policy(history)), 3)):
+                                     (self.checkpoint_policy(self.message_policy(history)), 3),
+                                     (self.draft_policy(self.checkpoint_policy(self.message_policy(history))), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
                                conversation_restart="history" in live, conversation_edit="history_edit" in live,
-                               renderer_checkpoint="checkpoint" in live)
+                               renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1601,6 +1602,56 @@ class SignedTests(unittest.TestCase):
             "reply_sha256": "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda",
         }
         return dict(edited, schema="a2e.linux.probe.v24", live=live)
+
+    @staticmethod
+    def draft_policy(checkpoint):
+        live = deepcopy(checkpoint["live"])
+        live["history_draft"] = {
+            "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 2, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024,
+            "draft": {"text": "Keep this draft.", "attachments": []},
+            "body_sha256": "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c",
+        }
+        live["checkpoint"].update(
+            revision=3,
+            body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+            reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858",
+        )
+        return dict(checkpoint, schema="a2e.linux.probe.v25", live=live)
+
+    def test_v25_preserves_thread_revision_and_binds_both_draft_saves(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        previous = self.checkpoint_policy(self.message_policy(history))
+        policy = self.report["linux_probe"] = self.draft_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], conversation_draft=True)
+        with self.assertRaisesRegex(ValueError, "draft requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], conversation_draft=True)
+        options = live["history_draft"]
+        mutations = [{k: v for k, v in options.items() if k != key} for key in options]
+        mutations.extend(dict(options, **{k: v}) for k, v in (
+            ("base_revision", True), ("base_revision", 2.0), ("base_revision", 3), ("thread_revision", 3),
+            ("save", options["save"][::-1]), ("mode", "snapshot"), ("clients", 5), ("waits", 8.0),
+            ("body_sha256", live["checkpoint"]["body_sha256"]), ("member", "index.html"), ("extra", 0),
+            ("request_limit", 2048), ("response_limit", 1025), ("draft", {"text": "Keep this draft."}),
+            ("draft", dict(options["draft"], attachments=["anything"])), ("draft", dict(options["draft"], text=""))))
+        for changed in [previous["live"], dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        dict(live, checkpoint=dict(live["checkpoint"], body_sha256=options["body_sha256"])),
+                        *(dict(live, history_draft=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(draft=changed.get("history_draft"), checkpoint=changed["checkpoint"]):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], conversation_draft=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], renderer_checkpoint=True)
 
     def test_v24_binds_one_unchanged_renderer_checkpoint_to_the_reopened_browser(self):
         _, profile, renderer = self.install_profile()
@@ -2093,6 +2144,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(checkpoint, self.checkpoint_policy(edited))
             self.assertEqual(checkpoint["operations"], edited["operations"])
             check_live(stage / re.DATA / "renderer", checkpoint["live"], session["session"], renderer_checkpoint=True)
+            install_probe(stage, self.report, conversation_draft=True)
+            draft = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(draft, self.draft_policy(checkpoint))
+            self.assertEqual(draft["operations"], checkpoint["operations"])
+            check_live(stage / re.DATA / "renderer", draft["live"], session["session"], conversation_draft=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

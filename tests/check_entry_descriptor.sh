@@ -32,8 +32,8 @@ env = {"PATH": os.environ["PATH"], "HOME": str(Path.cwd()), "ANTIMATTER_INSTANCE
        "ANTIMATTER_STATE_DIR": "/test/state"}
 
 
-def capture(role, descriptor, fd=None, mode="", *, default=None):
-    label = f"{mode}-{role}" if mode else role
+def capture(role, descriptor, fd=None, mode="", *, default=None, phase=None):
+    label = f"{phase or mode}-{role}" if mode else role
     function = "main"
     if default:
         label = f"{default}-{role}"
@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 25)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 26)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,13 +244,28 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
-                        if revision == 24:
+                        if revision == 25:
+                            draft = policy["live"]["history_draft"]
+                            if (draft["member"] != live[0] or draft["clients"] != 4 or draft["waits"] != 8 or
+                                    draft["request_limit"] != 1024 or draft["response_limit"] != 1024 or
+                                    draft["base_revision"] != 2 or draft["thread_revision"] != 2 or
+                                    draft["mode"] != "receipt" or draft["save"] != ["conversations:save", "conversations:load"]):
+                                raise ValueError("wrong conversation draft session")
+                            # A separate launch, using the same private read/replace/read protocol.
+                            with channel(session=[draft["member"]]) as draft_fd:
+                                capture(role, base, draft_fd, "history-edit", phase="history-draft")
+                            for field in ("wire", "active", "network", "limits"):
+                                if (Path(f"history-draft-server.{field}").read_bytes() !=
+                                        Path(f"history-edit-server.{field}").read_bytes()):
+                                    raise ValueError(f"changed launch contract for conversation draft: {field}")
+                        if revision >= 24:
                             checkpoint = policy["live"]["checkpoint"]
                             reopen = policy["live"]["layout"]["reopen"]
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != 2 or checkpoint["requests"] != 1 or
+                                    checkpoint["revision"] != (3 if revision == 25 else 2) or
+                                    checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
                             with channel(session=live) as checkpoint_fd:
@@ -268,7 +283,8 @@ fn main() {
                   "repeat-server", "index-server", "asset-server", "session-server", "live-server",
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
                   "layout-edit-server", "setup-save-server", "setup-read-server",
-                  "history-save-server", "history-read-server", "history-edit-server", "checkpoint-server"] {
+                  "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
+                  "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -290,7 +306,8 @@ fn main() {
                                   "asset-server" | "session-server" | "live-server" | "lambda-server" |
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
-                                  "history-read-server" | "history-edit-server" | "checkpoint-server") {
+                                  "history-read-server" | "history-edit-server" | "history-draft-server" |
+                                  "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

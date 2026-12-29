@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveRenderer, SetupListener
-from a2e.probe_state import checkpoint_exchange
+from a2e.probe_state import checkpoint_exchange, draft_request
 from test_probe_renderer import request, setup_request
 
 
@@ -205,6 +205,43 @@ class LiveTests(unittest.TestCase):
                     exchange(client, channel, commit=body, result=saved)
                 else:
                     self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_scripted_draft_save_returns_only_a_receipt_then_loads_the_whole_store(self):
+        save, load = "conversations:save", "conversations:load"
+        plan = dict(member=SCRIPT, save=[save, load])
+        body = draft_request()
+        self.assertEqual(len(body), 369)
+        self.assertEqual(sha256(body).hexdigest(), "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], mode), (2, 2, "receipt"))
+        record = dict(patch, revision=3, version=1)
+        data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(len(data), 329)
+        self.assertEqual(sha256(data).hexdigest(), "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293")
+        receipt = b'{"revision":3,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        results = {save: receipt, load: data}
+        for wrong in (None, save, load):
+            state = Mock(setup_phase="history_draft", readback={})
+            state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for channel, request_body in ((save, body), (load, query(load))):
+                    if channel == wrong:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=request_body, result=data if wrong == save else receipt)
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=request_body, result=results[channel])
+                else:
+                    self.assertTrue(client.complete)
+                # Only the later, independent read server can seed the WebView.
                 self.assertFalse(state.readback)
                 client.close()
 
@@ -452,11 +489,21 @@ class LiveTests(unittest.TestCase):
             server.receipt()
 
     def test_only_one_unchanged_checkpoint_reaches_the_guest_after_load(self):
+        self.check_renderer_checkpoint(draft=False)
+
+    def test_renderer_must_preserve_the_draft_and_both_revisions(self):
+        self.check_renderer_checkpoint(draft=True)
+
+    def check_renderer_checkpoint(self, draft):
         name = "conversations:save"
-        body, reply = checkpoint_exchange()
-        self.assertEqual((len(body), len(reply)), (316, 99))
-        self.assertEqual(sha256(body).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
-        self.assertEqual(sha256(reply).hexdigest(), "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
+        body, reply = checkpoint_exchange(draft=draft)
+        self.assertEqual((len(body), len(reply)), (369 if draft else 316, 99))
+        if draft:
+            self.assertEqual(sha256(body).hexdigest(), "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+            self.assertEqual(sha256(reply).hexdigest(), "d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858")
+        else:
+            self.assertEqual(sha256(body).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+            self.assertEqual(sha256(reply).hexdigest(), "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
         stored = dict(json.loads(body)["args"][0], version=1)
         data = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
         layout = b'{"antimatter.lambda.views":"desk"}'
@@ -482,7 +529,7 @@ class LiveTests(unittest.TestCase):
 
         def renderer(loaded):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
-                                restored_layout=layout, history=True, checkpoint=True, readback=loaded)
+                                restored_layout=layout, history=True, checkpoint=True, draft=draft, readback=loaded)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
@@ -499,7 +546,12 @@ class LiveTests(unittest.TestCase):
         result = receipt
         with renderer(readback) as server:
             navigate(server)
-            for invalid in (body + b" ", body.replace(b"note-1", b"note-2"), query(name),
+            if draft:
+                for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
+                                body.replace(b'"revision":3', b'"revision":2')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+            for invalid in (draft_request(), checkpoint_exchange(draft=not draft)[0],
+                            body + b" ", body.replace(b"note-1", b"note-2"), query(name),
                             body.replace(b"Keep this", b"Edit this"), body.replace(b'"revision":2', b'"revision":1'),
                             body.replace(b',"receipt"', b''), body.replace(b'"args":', b'"args":[],"args":')):
                 self.assertEqual(setup_request(server, invalid)[0], 403)

@@ -283,6 +283,51 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exchange()
 
+    def test_draft_save_replaces_the_note_once_and_browser_checkpoint_preserves_it(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.EDITED_HISTORY))
+        os.utime(path, ns=(1, 1))
+        data = linux.preference_bytes(linux.DRAFT_HISTORY)
+        self.assertEqual(sha256(data).hexdigest(), "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293")
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(*, publish=False, replace=False, reply=linux.DRAFT_REPLY):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                body = request.partition(b"\r\n\r\n")[2]
+                expected = ("0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c" if publish else
+                            "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+                self.assertEqual((len(body), sha256(body).hexdigest()), (369, expected))
+                if replace:
+                    staged = path.with_suffix(".new")
+                    staged.touch(mode=0o600)
+                    staged.write_bytes(data)
+                    staged.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._compact_save(self.root, 45678, os.getpid(), draft=True, publish=publish)
+
+        with self.assertRaises(ValueError):
+            exchange(publish=True)
+        scripted = exchange(publish=True, replace=True)
+        restored = exchange()
+        self.assertEqual(scripted["response_sha256"], restored["response_sha256"])
+        self.assertNotEqual(scripted["request_sha256"], restored["request_sha256"])
+        self.assertEqual(restored["value"], dict(revision=3, threads=[dict(id="desk-1", revision=2,
+                                                                          title="A2E notebook")]))
+        record = linux._history(self.root, draft=True)
+        check_repeat.check_history(record, draft=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record, edited=True)
+        for reply in (linux.CHECKPOINT_REPLY, linux.DRAFT_REPLY.replace(b":2", b":3"), linux.preference_body(record["value"])):
+            with self.assertRaises(ValueError):
+                exchange(reply=reply)
+        with self.assertRaises(ValueError):
+            exchange(replace=True)
+
     def test_renderer_checkpoint_requires_one_post_after_layout_reopen(self):
         asset = "assets/main-9s5300I9.js"
         surface, opened = linux.SURFACE_BODIES
@@ -904,8 +949,9 @@ class RendererSessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(actions + [actions[-1]])
 
-        for phase, channels in linux.HISTORY_PHASES.items():
-            recovery = (check_repeat.history_events("history_read", "conversations:load")
+        for phase, channels in linux.DRAFT_PHASES.items():
+            draft_save = phase == "history_draft"
+            recovery = (check_repeat.history_events("history_read", "conversations:load", edited=draft_save)
                         if phase != "history_save" else [dict(operation="file.exists", value=0, error="")])
             trace = [dict(operation="file.exists"), dict(operation="file.create_private_directory"),
                      dict(operation="file.is_private_directory"),
@@ -914,20 +960,21 @@ class RendererSessionTests(unittest.TestCase):
             for n, name in enumerate(channels):
                 actions = check_repeat.history_events(phase, name, stale=phase == "history_edit" and n == 1)
                 trace.extend(events[start:offset] + actions + events[offset+2:])
-            check_repeat.check_lambda_services(trace, channels, completion=phase)
+            check_repeat.check_lambda_services(trace, channels, completion=phase, edited_history=draft_save)
             for invalid in (trace[:3] + trace[4:], trace[:5] + trace[6:], trace[:5] + recovery + trace[5:],
                             trace[:3] + [dict(trace[3], value=12)] + trace[4:]):
                 with self.subTest(phase=phase), self.assertRaises(ValueError):
-                    check_repeat.check_lambda_services(invalid, channels, completion=phase)
-            if phase == "history_edit":
+                    check_repeat.check_lambda_services(invalid, channels, completion=phase, edited_history=draft_save)
+            if phase in ("history_edit", "history_draft"):
                 writes = [row for row in trace if row["operation"] == "file.write_bytes_durable"]
                 self.assertEqual(len(writes), 1)
                 self.assertIs(writes[0]["replace"], True)
                 reads = [i for i, row in enumerate(trace) if row["operation"] == "file.read_regular_bytes"]
-                self.assertEqual([trace[i]["bytes"] for i in reads], [205, 205, 276])
+                self.assertEqual([trace[i]["bytes"] for i in reads], [276, 276, 329] if draft_save else [205, 205, 276])
                 at = reads[-1] + 1
                 with self.assertRaises(ValueError):
-                    check_repeat.check_lambda_services(trace[:at] + writes + trace[at:], channels, completion=phase)
+                    check_repeat.check_lambda_services(trace[:at] + writes + trace[at:], channels, completion=phase,
+                                                       edited_history=draft_save)
             if phase == "history_read":
                 recovery_prefix = trace[:9]
                 updated = check_repeat.history_events(phase, "conversations:load", edited=True)
@@ -953,6 +1000,14 @@ class RendererSessionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_repeat.check_lambda_services(prefix + saved + events[offset+2:], names + [linux.CHECKPOINT],
                                                        **options)
+                draft_read = check_repeat.history_events("history_read", "conversations:load", draft=True)
+                draft_checkpoint = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True, draft=True)
+                draft_prefix = prefix[:5] + draft_read + prefix[8:]
+                check_repeat.check_lambda_services(draft_prefix + draft_checkpoint + events[offset+2:], names,
+                                                   draft=True, **options)
+                for bad in (draft_prefix + saved, prefix + draft_checkpoint):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(bad + events[offset+2:], names, draft=True, **options)
                 check_repeat.check_lambda_services(recovery_prefix + events, order, restored_history=True)
                 with self.assertRaises(ValueError):
                     check_repeat.check_lambda_services(recovery_prefix + events, order)
@@ -963,7 +1018,7 @@ class RendererSessionTests(unittest.TestCase):
                     for field in action:
                         bad = [*trace[:i], action | {field: None}, *trace[i+1:]]
                         with self.subTest(phase=phase, i=i, field=field), self.assertRaises(ValueError):
-                            check_repeat.check_lambda_services(bad, channels, completion=phase)
+                            check_repeat.check_lambda_services(bad, channels, completion=phase, edited_history=draft_save)
             with self.assertRaises(ValueError):
                 check_repeat.check_lambda_services(trace, channels, completion="setup_read")
 

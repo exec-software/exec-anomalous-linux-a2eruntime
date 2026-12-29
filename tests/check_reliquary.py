@@ -81,7 +81,7 @@ def check_session(renderer, policy, asset):
 
 def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False,
                lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False,
-               renderer_checkpoint=False):
+               renderer_checkpoint=False, conversation_draft=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -106,6 +106,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     require(2 <= clients <= 20, "invalid live renderer client count")
     require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
             "live renderer exceeds total byte limit")
+    renderer_checkpoint = renderer_checkpoint or conversation_draft
     conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
     setup_completion = setup_completion or conversation_restart
@@ -167,6 +168,19 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             "body_sha256": "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231",
             "reply_sha256": "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda",
         }
+    if conversation_draft:
+        expected["history_draft"] = {
+            "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 2, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024,
+            "draft": {"text": "Keep this draft.", "attachments": []},
+            "body_sha256": "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c",
+        }
+        expected["checkpoint"].update(
+            revision=3,
+            body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+            reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858",
+        )
     require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
             "wrong live renderer policy")
 
@@ -255,7 +269,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 25)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 26)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -474,7 +488,7 @@ def check(bundle, scratch):
                    first_run_profile=revision >= 17, lambda_desktop=revision >= 18,
                    lambda_layout=revision >= 19, lambda_edit=revision == 20, setup_completion=revision >= 21,
                    conversation_restart=revision >= 22, conversation_edit=revision >= 23,
-                   renderer_checkpoint=revision == 24)
+                   renderer_checkpoint=revision >= 24, conversation_draft=revision == 25)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

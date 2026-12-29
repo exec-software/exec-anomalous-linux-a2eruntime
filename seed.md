@@ -132,9 +132,16 @@ four passed the setup timestamp checks.
 WebView sends one unchanged autosave to the guest. The application reads
 revision 2 and responds with a compact receipt without rewriting the file.
 Linux matched 59 of 63 replies exactly. The same four timestamp checks
-passed. Next, exercise an actual draft edit in the WebView, save it on
-the disposable profile and verify the draft after restart. Keep model
-requests, event streaming and personal profiles separate.
+passed.
+[ADR 0033](docs/adr/0033-conversation-draft.md) covers v25. A scripted
+client saves an unsent draft using the application API. The reopened
+WebView displays it and sends an unchanged checkpoint. The store reaches
+revision 3 while the thread stays at revision 2. Linux matched 63 of 67
+responses exactly and the four setup and profile timestamp checks passed.
+Next, clear the draft through the application and check that reopening
+keeps the accepted note and leaves the composer empty. The model-free
+profile disables typing. Keep model requests, event streaming and
+personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains
