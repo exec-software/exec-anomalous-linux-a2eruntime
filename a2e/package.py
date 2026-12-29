@@ -163,7 +163,8 @@ def signing_key(path, create):
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
-                  lambda_desktop=False, lambda_layout=False):
+                  lambda_desktop=False, lambda_layout=False, lambda_edit=False):
+    lambda_layout = lambda_layout or lambda_edit
     lambda_desktop = lambda_desktop or lambda_layout
     first_run_profile = first_run_profile or lambda_desktop
     live_renderer = live_renderer or first_run_profile
@@ -224,7 +225,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         settings=True, relay=True, pattern=pattern_hash, engine=bool(pattern_hash), movie=bool(pattern_hash),
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
         renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
-        first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout)
+        first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
+        lambda_edit=lambda_edit)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -291,7 +293,7 @@ def seal(stage, report, key_path, create):
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
-            lambda_desktop=False, lambda_layout=False):
+            lambda_desktop=False, lambda_layout=False, lambda_edit=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -357,7 +359,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
         install_probe(stage, report, wide_locals=wide_locals, repeat_health=repeat_health,
                       renderer_index=renderer_index, renderer_assets=renderer_assets,
                       renderer_session=renderer_session, live_renderer=live_renderer,
-                      first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout)
+                      first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
+                      lambda_layout=lambda_layout, lambda_edit=lambda_edit)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -386,9 +389,11 @@ if __name__ == "__main__":
                         help="sign v18 for the guest's Lambda surface and layout requests (includes v17)")
     parser.add_argument("--lambda-layout", action="store_true",
                         help="sign v19 for one guest Lambda layout commit and a second launch to reopen it (includes v18)")
+    parser.add_argument("--lambda-edit", action="store_true",
+                        help="sign v20 to edit the saved desk and reject a stale update before reopening (includes v19)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
             renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
             live_renderer=args.live_renderer, first_run_profile=args.first_run_profile,
-            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout)
+            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout, lambda_edit=args.lambda_edit)

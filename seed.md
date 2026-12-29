@@ -108,10 +108,14 @@ produces a refusal in v18.
 [ADR 0027](docs/adr/0027-lambda-persistence.md) covers v19. The first
 guest publishes the generated desk and its Dimension settings reference.
 A new server and WebView reopen version 1 without replacing either file.
-All 43 HTTP responses matched the same two launches on Linux. Next,
-compare a deliberate edit and a stale version after restart. Keep setup
-creation, event streaming and existing-profile access separate. Retain
-the smoke test, mixed run and hosted workflow.
+All 43 HTTP responses matched the same two launches on Linux.
+[ADR 0028](docs/adr/0028-lambda-edit.md) covers v20. A scripted client
+renames that desk and submits a stale alternative. The server retires
+the obsolete file after publishing version 2. A new guest WebView
+loads the accepted edit. All 49 HTTP responses matched Linux. Next,
+exercise the first setup change through the running server and check
+the saved result on restart. Keep event streaming and existing-profile
+access separate. Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains
 

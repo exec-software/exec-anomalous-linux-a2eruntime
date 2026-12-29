@@ -9,11 +9,17 @@
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
 /* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
-enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, SURFACE_POSTS = 3, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096 };
+enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, PROBE_EDIT };
+enum { SURFACE_POSTS = 3, EDIT_POSTS = 4, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096 };
 #define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
-/* Private socket limits set at launch, separate from the shared table. */
+/* Private socket limits and initial state for each POST, set at launch.
+ * Only a completed exchange can grant a send. A stale commit gets no
+ * write capability even though it carries a full layout. */
+enum { NEED_SNAPSHOT, COMMIT_PENDING, REOPEN_PENDING, STORE_PENDING, REMOVE_PENDING, UNLINK_PENDING,
+       SNAPSHOT_READY, POST_READY, RESTORED };
 typedef struct {
-    uint32_t clients, post_mask, receive_limit, commit_bit, reopen_bit;
+    uint32_t clients, post_mask, receive_limit, long_posts;
+    uint8_t initial[EDIT_POSTS];
 } ProbeNetwork;
 #define PROBE_NETWORK ((ProbeNetwork *)(uintptr_t)0x8000ac)
 /* The host computes the profile limits once, including for a direct call.
@@ -34,7 +40,7 @@ enum { PROBE_EXISTS = 1, PROBE_MKDIR, PROBE_PRIVATE, PROBE_LOCK,
        PROBE_LIST, PROBE_INSPECT, PROBE_SNAPSHOT, PROBE_BYTES, PROBE_DIGEST,
        PROBE_WRITE, PROBE_REGULAR, PROBE_READ, PROBE_HELD, PROBE_SEARCH, PROBE_WAIT, PROBE_NEXT,
        PROBE_ACCEPT, PROBE_DELAY, PROBE_PEER, PROBE_RECV, PROBE_GOT, PROBE_SEND, PROBE_UNWATCH, PROBE_NET_CLOSE,
-       PROBE_INDEX_SNAPSHOT, PROBE_CREATE, PROBE_RESTORE };
+       PROBE_INDEX_SNAPSHOT, PROBE_CREATE, PROBE_RESTORE, PROBE_REMOVE, PROBE_UNLINK };
 enum { CLOCK_SAMPLES = 16, MOVIE_SAMPLES = 96, HEALTH_SAMPLES = 128, REPEAT_SAMPLES = 192, SESSION_SAMPLES = 1920 };
 enum { PROBE_BASIC = 1, PROBE_TIMED, PROBE_LOOPBACK, PROBE_STARTUP, PROBE_CATALOG, PROBE_SETTINGS,
        PROBE_RELAY, PROBE_RELAY_PATTERN, PROBE_ENGINE, PROBE_MOVIE, PROBE_HEALTH, PROBE_REPEAT, PROBE_INDEX, PROBE_ASSET,
@@ -84,7 +90,8 @@ _Static_assert(__builtin_offsetof(ProbePage,more_clocks) == 1208 && sizeof(Probe
                "probe wire geometry");
 _Static_assert(__builtin_offsetof(ProbePage,session.bindings.clients) == 2588 &&
                __builtin_offsetof(ProbePage,session.cells_used) == 2592 &&
-               __builtin_offsetof(ProbePage,session.slot) == 2600 && SESSION_CLIENTS + SURFACE_POSTS <= 32,
+               __builtin_offsetof(ProbePage,session.slot) == 2600 && SESSION_CLIENTS + SURFACE_POSTS <= 32 &&
+               2 + EDIT_POSTS <= SESSION_CLIENTS + SURFACE_POSTS,
                "session wire geometry");
 _Static_assert((SESSION_SAMPLES - CLOCK_SAMPLES) * sizeof(int64_t) <= ASSET_MAPPING,
                "session clock storage");

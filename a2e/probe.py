@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Task-local Linux controller for explicit, disposable service probes only."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import fcntl
 import errno
 from hashlib import sha256
@@ -39,6 +39,7 @@ SEARCH = "regex.search"
 INDEX_READ = "file.read_rooted_snapshot"
 LAYOUT_CREATE = "file.create_verified_rooted_file"
 LAYOUT_READ = "file.read_verified_rooted_snapshot_with_permissions"
+REMOVE_OPEN, REMOVE_UNLINK = RETIRE = ("file.rooted_stage_removal_open", "file.rooted_stage_unlink_file")
 # This region holds the clock extension only after the guest exits.
 BULK = 1208
 ASSET_OFFSET = 4096
@@ -59,7 +60,7 @@ OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_priva
               "file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory",
               "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
               "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex", *SETTINGS_ONLY, SEARCH,
-              "net.wait", "net.next_ready", *HEALTH_ONLY, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ)
+              "net.wait", "net.next_ready", *HEALTH_ONLY, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ, *RETIRE)
 CATALOG = ("file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory")
 STARTUP_ONLY = ("random.hex", "file.is_executable", "file.inspect_rooted_directory", *CATALOG)
 LIST, INSPECT, SNAPSHOT = ("file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
@@ -344,8 +345,8 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some", LAYOUT_CREATE) else raw.decode()
     third, = struct.unpack_from("<q", channel, 1192)
     if isinstance(controller, StateGrant):
-        require((not third or op in (LIST, SNAPSHOT, SEARCH, LAYOUT_CREATE, LAYOUT_READ)) and
-                (op.startswith("net.") or op in ("random.hex", SEARCH, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ) or
+        require((not third or op in (LIST, SNAPSHOT, SEARCH, LAYOUT_CREATE, LAYOUT_READ, REMOVE_OPEN)) and
+                (op.startswith("net.") or op in ("random.hex", SEARCH, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ, *RETIRE) or
                  op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
                  (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
         if isinstance(listener, HealthListener) and listener.watching and op.startswith("net."):
@@ -355,14 +356,21 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
                 if listener.bridge_call:
                     controller.surface_request(listener.bridge_call, listener.layout)
                 channel[LIVE_SLOT] = listener.slot
-        elif op == LAYOUT_READ:
-            require(restored and first > 0 and second > 0 and first + second < size,
-                    "bad rooted layout snapshot")
+        elif op == REMOVE_UNLINK:
+            require(layout and first > 0 and not second and not size, "bad layout removal handle")
+            text = controller.unlink_layout(first)
+            value, error = 1, ""
+        elif op in (LAYOUT_READ, REMOVE_OPEN):
+            require((restored if op == LAYOUT_READ else layout) and first > 0 and second > 0
+                    and first + second < size, "bad rooted layout request")
             root = raw[:first].decode()
             identity = raw[first:first+second].decode()
             name = raw[first+second:].decode()
-            payload, value = controller.read_layout(root, identity, name, third)
-            digest = sha256(payload).hexdigest()
+            if op == REMOVE_OPEN:
+                value = controller.open_removal(root, identity, name, third)
+            else:
+                payload, value = controller.read_layout(root, identity, name, third)
+                digest = sha256(payload).hexdigest()
             text, error = root + "/" + name, ""
         elif op == LAYOUT_CREATE:
             require(first > 0 and second > 0 and third > 0 and first + second + third < size,
@@ -524,6 +532,10 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     elif op == LAYOUT_READ:
         row = dict(operation=op, path=text, limit=third, modified_ms=value, mode=0o600,
                    bytes=len(payload), sha256=digest, error="")
+    elif op in RETIRE:
+        row = dict(operation=op, path=text, error="")
+        if op == REMOVE_OPEN:
+            row["limit"] = third
     elif op == LAYOUT_CREATE:
         row.update(path=text, bytes=len(payload), sha256=sha256(payload).hexdigest(), mode=0o600)
     elif op == WRITE:
@@ -587,15 +599,36 @@ def guest_setup(command, report, root, env, *, index=False, profile=False):
     return reply
 
 
+def _server_command(command):
+    data = command[3].parent
+    return [*command[:2], "server", data / "server.nil.lz4", data / "server-listener.anpg", "main"]
+
+
 def probe(bundle, root, receipt, report, role, scenario, command, snapshot, files=None):
     if (role == "desktop" and scenario == "live" and
-            report["linux_probe"]["schema"] == "a2e.linux.probe.v19"):
+            report["linux_probe"]["schema"] in ("a2e.linux.probe.v19", "a2e.linux.probe.v20")):
         # Finish both roles and close their descriptors before restarting.
         fresh = StateGrant(root / "live-server", "live")
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
+        previous = first["live_server"]
+        if report["linux_probe"]["schema"] == "a2e.linux.probe.v20":
+            if __package__:
+                from .probe_live import EditListener
+            else:
+                from probe_live import EditListener
+            # Both edits use the same base version under fresh locks.
+            fresh = fresh.reopen(edit=True)
+            member = report["linux_probe"]["live"]["edit"]["member"]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = EditListener(reservation, files, member, fresh.restored_layout, fresh.edit_layouts)
+                with closing(client):
+                    previous = _launch(bundle, root / "live-server", receipt, report, "server", scenario,
+                                       _server_command(command), snapshot, files, fresh, live_listener=client)
+            first["edit"] = dict(previous, order=client.names)
         second = _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, fresh.reopen())
         for key in ("layout", "settings"):
-            require(first["live_server"][key] == second["live_server"][key], "live layout changed on restart")
+            require(previous[key] == second["live_server"][key], "live layout changed on restart")
         first["reopen"] = second
         return first
     if role != "server" or scenario not in REOPEN:
@@ -618,7 +651,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 20)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 21)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -645,9 +678,12 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     live_server = live_listener is not None
     fresh_profile = live and version >= 17
     lambda_desktop = live and version >= 18
-    lambda_layout = live and version == 19
+    lambda_layout = live and version >= 19
+    editing = live_server and version == 20 and state is not None and bool(state.edit_layouts)
+    if not editing:
+        allowed = [op for op in allowed if op not in RETIRE]
     restored_layout = state.restored_layout if lambda_layout and state else None
-    if not (lambda_layout and live_server and not restored_layout):
+    if not (lambda_layout and live_server and (not restored_layout or editing)):
         allowed = [op for op in allowed if op != LAYOUT_CREATE]
     if not (restored_layout and live_server):
         allowed = [op for op in allowed if op != LAYOUT_READ]
@@ -679,6 +715,12 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             } if lambda_layout else None
             require(limits.get("guest_bridge") == guest_bridge and limits.get("layout") == layout,
                     "invalid live guest bridge")
+            if version == 20:
+                edit = {"clients": 6, "waits": 12, "member": members[0], "expected_version": 1,
+                        "commits": 2, "name": "Plan", "stale_name": "Old!"}
+                require(limits.get("edit") == edit and type(limits["edit"]["expected_version"]) is int
+                        and all(op in policy["operations"]["server"] for op in RETIRE),
+                        "invalid live layout edit")
             bridge = ["setup:get", "user:get"] if fresh_profile else ["setup:get"]
             profile_function = "antimatter__preferences__default_profile" if fresh_profile else None
             require(limits.get("order") == "index-then-browser" and limits.get("bridge") == bridge
@@ -692,6 +734,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         require(limits.get("total_bytes") == 4 << 20 and limits.get("service_limit") == 1024,
                 "wrong session size or service limit")
         if session:
+            if editing:
+                members = [edit["member"]]
             output.update(members=members, service_limit=limits["service_limit"])
     asset = None
     if role == "server" and scenario in ("asset", "asset-reopen"):
@@ -746,7 +790,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     require(files and set(files) == {"index.html"} and 0 < len(files["index.html"]) <= 2048,
                             "missing signed renderer index")
             if repeat or index:
-                clients = 1 + len(members) if session else 2 if repeat else 1
+                clients = 1 + len(limits["members"]) if session else 2 if repeat else 1
                 if lambda_desktop:
                     clients += len(guest_bridge["channels"])
                 budgets = (3276800, 51200, 1920) if session else (327680, 10240, 192)
@@ -758,7 +802,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
-            allowed = [op for op in allowed if op != WRITE]
+            if not editing:
+                allowed = [op for op in allowed if op != WRITE]
     else:
         allowed = [op for op in allowed if op not in SETTINGS_ONLY]
     if catalog and not settings:
@@ -833,9 +878,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         server_root = root / "live-server"
                         if restored_layout is None:
                             server_root.mkdir(mode=0o700)
-                        data = command[3].parent
-                        server_command = [*command[:2], "server", data / "server.nil.lz4",
-                                          data / "server-listener.anpg", "main"]
+                        server_command = _server_command(command)
 
                         def launch(listener):
                             return _launch(bundle, server_root, receipt, report, "server", scenario,
@@ -848,7 +891,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         renderer = resources.enter_context(
                             LiveRenderer(files, setup, members, launch, profile=profile,
                                          lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
-                                         restored_layout=restored_layout))
+                                         restored_layout=restored_layout,
+                                         layout_version=2 if restored_layout and version == 20 else 1))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))
                 allowed = [*allowed, "TIME_SLEEP"]
@@ -868,7 +912,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if session:
-            switch = ("--layout-reopen-probe-fd" if restored_layout else "--layout-probe-fd" if lambda_layout
+            switch = ("--layout-edit-probe-fd" if editing else "--layout-reopen-probe-fd" if restored_layout
+                      else "--layout-probe-fd" if lambda_layout
                       else "--lambda-probe-fd" if lambda_desktop
                       else "--live-probe-fd" if live_server else "--session-probe-fd")
         elif index:

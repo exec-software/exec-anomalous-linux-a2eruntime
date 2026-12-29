@@ -31,9 +31,11 @@ _COMMIT = "surface:commit-layout"
 _COMMITTED = b'{"ok":true,"result":1}'
 
 
-def _bridge_request(channel, port, layout=None):
+def _bridge_request(channel, port, layout=None, *, version=0):
     if channel == _COMMIT and layout:
-        body = b'{"channel":"surface:commit-layout","args":[' + layout + b',0]}'
+        if version not in (0, 1):
+            raise ValueError("unexpected commit version")
+        body = b'{"channel":"surface:commit-layout","args":[' + layout + b',%d]}' % version
     elif channel in _SURFACE and layout is None:
         body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
     else:
@@ -42,6 +44,58 @@ def _bridge_request(channel, port, layout=None):
     return (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
             "Connection: close\r\n\r\n").encode("ascii") + body
+
+
+def _opened(layout, version):
+    return (b'{"ok":true,"result":{"version":' + str(version).encode("ascii")
+            + b',"values":' + layout + b'}}')
+
+
+def _check_json(payload):
+    headers = payload.partition(b"\r\n\r\n")[0].split(b"\r\n")[1:]
+    types = [h.partition(b":")[2].strip() for h in headers if h.partition(b":")[0].lower() == b"content-type"]
+    if types != [b"application/json"]:
+        raise ValueError("wrong guest bridge content type")
+
+
+class EditListener(HealthListener):
+    """A scripted client on a new guest server between two WebView launches."""
+
+    live = True
+
+    def __init__(self, reservation, files, member, restored, edits):
+        self.names = ["index.html", member, *_SURFACE, _COMMIT, _COMMIT]
+        self.slot = 0
+        self.restoring = False
+        self.bridge_call = self.layout = None
+        self._posts = iter(((None, _SURFACE["surface:get"]), (None, _opened(restored, 1)),
+                            (edits[0], b'{"ok":true,"result":2}'), (edits[1], b'{"ok":true,"result":null}')))
+        super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
+        self._remaining = len(self.names)
+
+    @property
+    def port(self):
+        return self._endpoint[1]
+
+    def _advance(self):
+        self.slot += 1
+        if self.slot == 1:
+            return super()._advance()
+        self.asset = None
+        self.bridge_call = self.names[self.slot]
+        self.restoring = self.bridge_call == "surface:open-layout"
+        self.layout, self.index = next(self._posts)
+        self._request = _bridge_request(self.bridge_call, self.port, self.layout, version=1)
+        if len(self._request) > (4096 if self.layout else 256):
+            raise ValueError("oversized edit request")
+
+    def _response_limit(self):
+        return 4096 if self.restoring else 1024 if self.bridge_call else super()._response_limit()
+
+    def _validate_response(self, data, expected):
+        if self.bridge_call:
+            _check_json(data)
+        return super()._validate_response(data, expected)
 
 
 class LiveListener(HealthListener):
@@ -84,7 +138,7 @@ class LiveListener(HealthListener):
         if self.bridge_call:
             self.asset = None
             if self.restoring:
-                self.index = b'{"ok":true,"result":{"version":1,"values":' + self.browser._restored + b'}}'
+                self.index = _opened(self.browser._restored, self.browser._version)
             else:
                 self.index = _COMMITTED if self.layout else _SURFACE[name]
             self._request = _bridge_request(name, self.port, self.layout)
@@ -120,10 +174,7 @@ class LiveListener(HealthListener):
         if not 0 < len(payload) <= limit:
             raise ValueError("invalid live response length")
         if self.bridge_call:
-            headers = payload.partition(b"\r\n\r\n")[0].split(b"\r\n")[1:]
-            types = [h.partition(b":")[2].strip() for h in headers if h.partition(b":")[0].lower() == b"content-type"]
-            if types != [b"application/json"]:
-                raise ValueError("wrong guest bridge content type")
+            _check_json(payload)
         self._validate_response(payload, self.index)
         # Validate before releasing bytes to WebView. Never replace a guest
         # response with bytes from the package or a generated HTTP header.
@@ -156,7 +207,7 @@ class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
-                 lambda_layout=False, restored_layout=None):
+                 lambda_layout=False, restored_layout=None, layout_version=1):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -168,6 +219,7 @@ class LiveRenderer(Renderer):
             self._profile = json.dumps({"ok": True, "result": value}, separators=(",", ":")).encode()
         if restored_layout is not None and (not lambda_layout or not 0 < len(restored_layout) <= 3072):
             raise ValueError("invalid reopened layout")
+        self._version = layout_version
         self._restored = restored_layout
         self._layout = restored_layout
         if lambda_desktop or lambda_layout:
@@ -266,7 +318,7 @@ class LiveRenderer(Renderer):
         if self._layout is not None:
             evidence = self.server.get("layout", {})
             if (evidence.get("sha256") != sha256(self._layout).hexdigest()
-                    or evidence.get("bytes") != len(self._layout) or evidence.get("version") != 1):
+                    or evidence.get("bytes") != len(self._layout) or evidence.get("version") != self._version):
                 raise ValueError("missing live layout evidence")
         replies = len(self._order) + record["setup_requests"] + self._profile_requests
         if (not self.server or self._unused or set(record["files"]) != set(self._files)
