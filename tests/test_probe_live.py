@@ -6,12 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.client import RemoteDisconnected
 import json
+from queue import Queue
 import socket
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from a2e.probe_live import EditListener, LiveRenderer, SetupListener
+from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
 from a2e.probe_state import checkpoint_exchange, clear_request, draft_request
 from test_probe_renderer import request, setup_request
 
@@ -563,6 +564,55 @@ class LiveTests(unittest.TestCase):
 
     def test_renderer_requires_revision_five_even_when_the_draft_equals_revision_three(self):
         self.check_renderer_checkpoint(5)
+
+    def test_checkpoint_can_queue_after_the_last_layout_byte_before_guest_close(self):
+        close = LiveListener._close_peer
+
+        class ObservedQueue(Queue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.queued = Event()
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                if item[0] == "conversations:save":
+                    self.queued.set()
+
+        def delay_close(listener):
+            if listener.restoring:
+                # The client can read the complete response while the
+                # guest is still finishing its previous socket turn.
+                self.assertTrue(listener.browser.pending.queued.wait(3), "checkpoint did not reach the guest queue")
+                self.assertNotIn("surface:open-layout", listener.browser._order)
+            return close(listener)
+
+        with patch.object(LiveListener, "_close_peer", delay_close), patch("a2e.probe_live.Queue", ObservedQueue):
+            self.check_renderer_checkpoint(4)
+
+    def test_partial_layout_response_cannot_enable_a_checkpoint(self):
+        server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None)
+        server._checkpoint = checkpoint_exchange(revision=4)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            listener = LiveListener(reservation, server, [SCRIPT, FONT])
+            listener.restoring = True
+            listener.bridge_call = "surface:open-layout"
+            listener.index = SURFACE[listener.bridge_call]
+            reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                     + str(len(listener.index)).encode() + b"\r\n\r\n" + listener.index)
+            listener._peer = Mock(spec=socket.socket)
+
+            def short_send(data):
+                self.assertTrue(server._lock.locked())
+                self.assertFalse(server._layout_sent)
+                return len(data) - 1
+
+            listener._peer.send.side_effect = short_send
+            with self.assertRaisesRegex(ValueError, "closed during response"):
+                listener._send_response(reply)
+            self.assertFalse(server._lock.locked())
+            self.assertFalse(server._layout_sent)
+            listener.close()
 
     def test_checkpoint_requires_a_known_integer_revision(self):
         for rev in (1, 6, 3.0, 5.0, True, "4", None):
