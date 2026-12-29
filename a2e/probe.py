@@ -668,7 +668,8 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
     version = _VERSIONS.get(report["linux_probe"].get("schema"), 0)
     if role == "desktop" and scenario == "live" and version >= 19:
         # Finish both roles and close their descriptors before restarting.
-        fresh = StateGrant(root / "live-server", "live", conversation_restart=version == 22)
+        fresh = StateGrant(root / "live-server", "live", conversation_restart=version >= 22,
+                           conversation_edit=version == 23)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -693,10 +694,14 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                 from probe_live import SetupListener
             live = report["linux_probe"]["live"]
             phases = ["setup_save", "setup_read"]
-            if version == 22:
-                phases.extend(["history_save", "history_read"])
+            if version >= 22:
+                phases.append("history_save")
+                if version == 23:
+                    phases.append("history_edit")
+                phases.append("history_read")
             for phase in phases:
-                policy = live["history" if phase.startswith("history_") else "completion"]
+                policy = live[phase if phase == "history_edit" else
+                              "history" if phase.startswith("history_") else "completion"]
                 fresh = fresh.reopen(completion=phase == "setup_save")
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
                     reservation.bind(("127.0.0.1", 0))
@@ -705,7 +710,11 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                                          _server_command(command), snapshot, files, fresh, live_listener=client)
                 for key in ("layout", "settings", "preferences", "history"):
                     if key in previous:
-                        require(previous[key] == result[key], "unexpected state change during completion")
+                        if key == "history" and phase == "history_edit":
+                            require(previous[key]["value"]["revision"] == 1 and result[key]["value"]["revision"] == 2,
+                                    "conversation did not advance exactly once")
+                        else:
+                            require(previous[key] == result[key], "unexpected state change during completion")
                 first[phase] = dict(result, order=client.names)
                 previous = result
         second = _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, fresh.reopen())
@@ -734,7 +743,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 23)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 24)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -764,8 +773,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     lambda_layout = live and version >= 19
     editing = live_server and version == 20 and state is not None and bool(state.edit_layouts)
     phase = state.setup_phase if live and version >= 21 and state is not None else None
-    short_setup = live_server and phase in ("save", "read", "history_save", "history_read")
-    restoring_history = version == 22 and phase == "complete"
+    short_setup = live_server and phase in ("save", "read", "history_save", "history_edit", "history_read")
+    restoring_history = version >= 22 and phase == "complete"
     if not short_setup or phase != "save":
         allowed = [op for op in allowed if op not in VERSIONED]
     if not editing:
@@ -818,7 +827,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         and all(op in policy["operations"]["server"] for op in VERSIONED)
                         and "edit" not in limits and not set(RETIRE).intersection(policy["operations"]["server"]),
                         "invalid setup completion")
-            if version == 22:
+            if version >= 22:
                 history = {
                     "member": members[0], "save": ["conversations:load", "conversations:save"],
                     "read": ["conversations:load"], "save_clients": 4, "read_clients": 3,
@@ -830,6 +839,17 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 require(json.dumps(limits.get("history"), sort_keys=True) == json.dumps(history, sort_keys=True)
                         and all(op in policy["operations"]["server"] for op in (WRITE, READ, REGULAR)),
                         "invalid conversation restart")
+            if version == 23:
+                history_edit = {
+                    "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 1, "request_limit": 1024, "response_limit": 1024,
+                    "message": {"id": "note-1", "role": "user", "content": "Keep this note after restart."},
+                    "stale_content": "Replace this with a stale note.",
+                }
+                require(json.dumps(limits.get("history_edit"), sort_keys=True) == json.dumps(history_edit, sort_keys=True),
+                        "invalid conversation edit")
+            else:
+                require("history_edit" not in limits, "unsigned conversation edit")
             bridge = ["setup:get", "user:get"] if fresh_profile else ["setup:get"]
             profile_function = "antimatter__preferences__default_profile" if fresh_profile else None
             require(limits.get("order") == "index-then-browser" and limits.get("bridge") == bridge
@@ -913,7 +933,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
-            if not editing and phase not in ("save", "history_save"):
+            if not editing and phase not in ("save", "history_save", "history_edit"):
                 allowed = [op for op in allowed if op != WRITE]
     else:
         allowed = [op for op in allowed if op not in SETTINGS_ONLY]
@@ -1027,6 +1047,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if session:
             switch = ("--history-save-probe-fd" if phase == "history_save"
+                      else "--history-edit-probe-fd" if phase == "history_edit"
                       else "--history-read-probe-fd" if phase == "history_read"
                       else "--setup-save-probe-fd" if phase == "save" else "--setup-read-probe-fd" if phase == "read"
                       else "--layout-edit-probe-fd" if editing else "--layout-reopen-probe-fd" if restored_layout

@@ -10,7 +10,7 @@
 /* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
 enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, PROBE_EDIT, PROBE_SETUP_SAVE, PROBE_SETUP_READ,
-       PROBE_HISTORY_SAVE, PROBE_HISTORY_READ };
+       PROBE_HISTORY_SAVE, PROBE_HISTORY_READ, PROBE_HISTORY_EDIT };
 enum { SURFACE_POSTS = 3, EDIT_POSTS = 4, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096, STATE_BYTES = 768 };
 #define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
 /* Private socket limits and initial state for each POST, set at launch.

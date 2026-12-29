@@ -9,7 +9,7 @@ enum { MAX_INPUT = 65536, MAX_NODES = 4096, MAX_DEPTH = 6, MAX_FIELDS = 16 };
 typedef struct {
     Span input;
     uint8_t *out;
-    uint32_t pos, capacity, nodes;
+    uint32_t pos, capacity, nodes, max_depth;
     Span *items;
     const Span *member;
     const Span *assignment;
@@ -307,7 +307,7 @@ static int object(Parser *p, uint32_t depth) {
 }
 
 static int value(Parser *p, uint32_t depth) {
-    if (depth > MAX_DEPTH || ++p->nodes > MAX_NODES) return 0;
+    if (depth > p->max_depth || ++p->nodes > MAX_NODES) return 0;
     space(p);
     const char *word;
     switch (peek(p)) {
@@ -342,11 +342,14 @@ static const char *kind(const Parser *p) {
 
 int nil_data_request(Span op, Span source, Span argument, int64_t index,
                      uint8_t *output, uint32_t capacity, uint32_t *used,
-                     Span *items, uint32_t item_cap, uint32_t *count) {
+                     Span *items, uint32_t item_cap, uint32_t *count, _Bool history_edit) {
     if (!used || !count || !output || !items || item_cap < 2 || !op.p ||
         (source.n && !source.p) || (argument.n && !argument.p) ||
         op.n > MAX_INPUT || source.n > MAX_INPUT || argument.n > MAX_INPUT || capacity > (1u << 20)) return 0;
     Parser p = {.input=source, .out=output, .capacity=capacity, .count=2, .item_cap=item_cap};
+    /* Only the signed edit server parses message fields nested inside
+     * the bridge envelope, args, patch, threads and messages. */
+    p.max_depth = MAX_DEPTH + history_edit;
     items[0] = (Span){output, 0};
     /* The SDK's caller budget is an additional ceiling. It never changes
      * storage, node, nesting or input limits in this interpreter. */

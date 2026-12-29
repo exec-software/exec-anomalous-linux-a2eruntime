@@ -367,6 +367,46 @@ class NativeVMTests(unittest.TestCase):
                            failure=14)
         self.check_program(none, op("UNWRAP_VARIANT", "1", option, "i64"), failure=14)
 
+    def test_inferred_some_binds_the_record_type_for_option_methods(self):
+        # Matrix emits the two-operand constructor when choosing between
+        # Option.Some holding a prior thread and Option.None.
+        record = "nil::std::nildata::Value"
+        option = f"nil::std::core::Option<{record}>"
+        node = (op("NEW_STRUCT", record), literal("A"), op("SET_FIELD", "encoded"))
+        some = (*node, op("NEW_VARIANT", "Option::Some", "1"))
+        self.check_program(*some, op("IS_VARIANT", "Option::Some", option, record), value=True)
+        self.check_program(*some, op("IS_VARIANT", "Option::None", option, "void"), value=False)
+        self.check_program(*some, op("UNWRAP_VARIANT", "1", option, record), op("GET_FIELD", "encoded"), value="A")
+        scalar = "nil::std::core::Option<i64>"
+        for bad in (op("IS_VARIANT", "Option::None", scalar, "void"),
+                    op("IS_VARIANT", "Option::Some", scalar, "i64"),
+                    op("IS_VARIANT", "Option::Some", option, "i64"),
+                    op("IS_VARIANT", "Option::None", option, record),
+                    op("IS_VARIANT", "Result::Ok", option, record),
+                    op("UNWRAP_VARIANT", "1", option, "i64"),
+                    op("UNWRAP_VARIANT", "1", scalar, record),
+                    op("UNWRAP_VARIANT", "1", scalar, "i64"),
+                    op("UNWRAP_VARIANT", "1", "", record),
+                    op("UNWRAP_VARIANT", "1", f"nil::std::core::Result<{record},text>", record)):
+            with self.subTest(operand=bad):
+                self.check_program(*some, bad, failure=14)
+        for tag in ("Result::Ok", "Result::Error"):
+            result = (*node, op("NEW_VARIANT", tag, "1"))
+            self.check_program(*result, op("IS_VARIANT", "Option::Some", option, record), failure=14)
+            self.check_program(*result, op("IS_VARIANT", "Option::None", option, "void"), failure=14)
+            self.check_program(*result, op("UNWRAP_VARIANT", "1", option, record), failure=14)
+
+    def test_index_read_and_write_both_validate_type_and_bounds(self):
+        array = (number(7), op("NEW_ARRAY_LITERAL", "1", "i64"))
+        self.check_program(*array, number(0), op("GET_INDEX"), value=7)
+        for invalid in (number(-1), number(1), number(2**63 - 1), literal("A")):
+            with self.subTest(index=invalid):
+                self.check_program(*array, invalid, op("GET_INDEX"), failure=14)
+                self.check_program(*array, invalid, number(9), op("SET_INDEX"), failure=14)
+        self.check_program(*array, number(0), literal("A"), op("SET_INDEX"), failure=14)
+        self.check_program(*array, op("GET_INDEX"), failure=16)
+        self.check_program(*array, number(0), op("SET_INDEX"), failure=16)
+
     def test_hex_integers_and_unsigned_widths_in_global_initializers(self):
         for spelling, value in (("0xFEeD", 65261), ("+0XAB", 171), ("-0x8000000000000000", -2**63),
                                 ("0x7fffffffffffffff", 2**63-1)):

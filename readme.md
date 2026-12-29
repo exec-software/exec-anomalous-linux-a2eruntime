@@ -15,6 +15,7 @@ programs feed two launch paths.
 | Edit and restart in the v20 test | The server accepts a rename and returns null for a stale save | The guest retires the old file and a new WebView loads version 2 |
 | Complete setup in the v21 test | A name-only edit and setup completion survive restart | The guest saves both private files. A second server reads them and the reopened WebView skips the wizard |
 | Restore a conversation in the v22 test | The server saves one pinned thread and reads it after restart | A new guest server reads the same bytes and the reopened WebView shows A2E notebook |
+| Edit a conversation in the v23 test | A stale save returns the accepted message without rewriting the file | The guest replaces the original once and reopens the same revision 2 message |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -79,8 +80,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the Lambda desktop](docs/adr/0026-lambda-desktop.md),
 [layout persistence](docs/adr/0027-lambda-persistence.md),
 [versioned layout edits](docs/adr/0028-lambda-edit.md),
-[setup completion](docs/adr/0029-setup-completion.md)
-and [conversation restart](docs/adr/0030-conversation-restart.md).
+[setup completion](docs/adr/0029-setup-completion.md),
+[conversation restart](docs/adr/0030-conversation-restart.md)
+and [conversation edits](docs/adr/0031-conversation-edit.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -473,6 +475,33 @@ The thread is pinned and has no messages. The test permits one scripted
 save and one read by the reopened WebView. Renderer autosaves, sending
 messages and opening a personal conversation store remain outside this
 [comparison](docs/adr/0030-conversation-restart.md).
+
+## Compare a saved message and a stale edit
+
+Use a fresh pair directory with the same application as the v22 test.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --conversation-edit
+python3 -B tests/check_live.py --conversation-edit "$PAIR" > "$PAIR/message.json"
+```
+
+The v23 test saves **A2E notebook**, then starts another guest server.
+A scripted client submits two different messages against the same
+original revision. Both requests return HTTP 200. The first saves
+“Keep this note after restart.” The second must return the accepted
+message without publishing its stale alternative.
+
+Compare `guest.history_save.history` (205 bytes, revision 1) with
+`guest.history_edit.history` (276 bytes, revision 2). The edit server
+must issue only one durable write. The later `guest.history_read`
+and `guest.reopen.live_server` records must preserve the new file.
+The reopened WebView gets the checked response through the same
+one-read bridge as v22. No prompt is sent to a model.
+
+The [comparison](docs/adr/0031-conversation-edit.md) covers seven
+server launches and 62 HTTP responses. The four setup timestamp checks
+remain the only normalization. All conversation responses must match
+Linux exactly.
 
 ## Execute a function without the Linux VM
 

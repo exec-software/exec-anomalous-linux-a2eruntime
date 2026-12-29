@@ -256,6 +256,13 @@ class Renderer:
             client.sendall((f"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
                             + _SECURITY + "\r\n").encode("ascii"))
             client.sendall(data)
+            if status == "403 Forbidden":
+                # A bad header can arrive before its POST body. Signal EOF
+                # on the reply before discarding any trailing data so close
+                # does not reset the connection midway through the refusal.
+                client.shutdown(socket.SHUT_WR)
+                client.settimeout(0.05)
+                client.recv(_HEADER)
             if status == "200 OK":
                 with self._lock:
                     self._bytes += len(data)

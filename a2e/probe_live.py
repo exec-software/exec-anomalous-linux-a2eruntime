@@ -14,11 +14,11 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import history_patch
+    from .probe_state import history_edit_patch, history_patch
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import history_patch
+    from probe_state import history_edit_patch, history_patch
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -33,7 +33,7 @@ _COMMIT = "surface:commit-layout"
 _COMMITTED = b'{"ok":true,"result":1}'
 
 
-def _bridge_request(channel, port, layout=None, *, version=0):
+def _bridge_request(channel, port, layout=None, *, version=0, edit_slot=None):
     if channel == _COMMIT and layout:
         if version not in (0, 1):
             raise ValueError("unexpected commit version")
@@ -41,7 +41,8 @@ def _bridge_request(channel, port, layout=None, *, version=0):
     elif channel == "user:set" and layout is None:
         body = b'{"channel":"user:set","args":[{"name":"Ada"}]}'
     elif channel == "conversations:save" and layout is None:
-        body = json.dumps({"channel": channel, "args": [history_patch()]}, separators=(",", ":")).encode("ascii")
+        patch = history_patch() if edit_slot is None else history_edit_patch(stale=edit_slot == 3)
+        body = json.dumps({"channel": channel, "args": [patch]}, separators=(",", ":")).encode("ascii")
     elif channel in (*_SURFACE, "setup:complete", "user:get", "setup:get", "conversations:load") and layout is None:
         body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
     else:
@@ -113,8 +114,10 @@ class SetupListener(HealthListener):
     def __init__(self, reservation, files, state, policy):
         self.state = state
         member = policy["member"]
-        self._history = state.setup_phase in ("history_save", "history_read")
-        self.names = ["index.html", member, *policy[state.setup_phase.removeprefix("history_")]]
+        self._history = state.setup_phase in ("history_save", "history_edit", "history_read")
+        self._editing = state.setup_phase == "history_edit"
+        operation = "save" if self._editing else state.setup_phase.removeprefix("history_")
+        self.names = ["index.html", member, *policy[operation]]
         self.slot = 0
         super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
         self._remaining = len(self.names)
@@ -129,7 +132,7 @@ class SetupListener(HealthListener):
             return super()._advance()
         self.asset, self.index = None, b""
         self.bridge_call = self.names[self.slot]
-        self._request = _bridge_request(self.bridge_call, self.port)
+        self._request = _bridge_request(self.bridge_call, self.port, edit_slot=self.slot if self._editing else None)
         if len(self._request) > (1024 if self._history else 256):
             raise ValueError("oversized setup request")
 

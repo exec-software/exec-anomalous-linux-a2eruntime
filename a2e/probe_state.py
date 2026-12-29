@@ -144,11 +144,22 @@ def history_patch():
     return dict(revision=0, threads=[thread], activeThreadId=thread["id"], pinned=[], drafts={})
 
 
-def _history_bytes(saved):
-    if saved:
+def history_edit_patch(stale):
+    # Both requests start from the same thread and store revisions. Leave
+    # selection, pins and drafts to the application's partial-update path.
+    content = "Replace this with a stale note." if stale else "Keep this note after restart."
+    thread = history_patch()["threads"][0]
+    thread.update(messages=[dict(id="note-1", role="user", content=content)], revision=1)
+    return dict(revision=1, threads=[thread])
+
+
+def _history_bytes(revision):
+    if revision:
         snapshot = history_patch()
-        snapshot.update(version=1, revision=1)
-        snapshot["threads"][0]["revision"] = 1
+        snapshot.update(version=1, revision=revision)
+        if revision == 2:
+            snapshot["threads"] = history_edit_patch(False)["threads"]
+        snapshot["threads"][0]["revision"] = revision
     else:
         snapshot = dict(version=1, revision=0, activeThreadId=None, threads=[], pinned=[], drafts={})
     return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
@@ -359,7 +370,9 @@ def _acquire(directory, create, name=_LOCK):
 
 
 class StateGrant:
-    def __init__(self, parent: Path, scenario: str, *, conversation_restart=False):
+    def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False):
+        self.conversation_edit = conversation_edit
+        conversation_restart = conversation_restart or conversation_edit
         if conversation_restart and scenario not in _LIVE_SCENARIOS:
             raise ValueError("conversation restart requires a live desktop")
         self.conversation_restart = conversation_restart
@@ -467,10 +480,10 @@ class StateGrant:
                 or (self.conversation_restart and self._scenario == "live" and not completion)
                 or (self.setup_phase == "read" and set(self.readback) != {"user:get", "setup:get"})
                 or (self.setup_phase == "history_read" and
-                    self.readback.get("conversations:load") != b'{"ok":true,"result":' + _history_bytes(True) + b'}')):
+                    self.readback.get("conversations:load") != self._expected_history_reply())):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
-                           conversation_restart=self.conversation_restart)
+                           conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -483,7 +496,8 @@ class StateGrant:
             child.setup_phase = "save"
         elif self.short_setup or self.short_history:
             child.setup_phase = {"save": "read", "read": "history_save" if self.conversation_restart else "complete",
-                                 "history_save": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_save": "history_edit" if self.conversation_edit else "history_read",
+                                 "history_edit": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -497,7 +511,7 @@ class StateGrant:
 
     @property
     def short_history(self):
-        return self.setup_phase in ("history_save", "history_read")
+        return self.setup_phase in ("history_save", "history_edit", "history_read")
 
     @property
     def restored_layout(self):
@@ -530,9 +544,9 @@ class StateGrant:
         if self.short_history:
             if not self._surface or not lambda_layout or not self._user:
                 raise ValueError("conversation requires a completed profile")
-            self._surface = ["conversations:load"]
-            if self.setup_phase == "history_save":
-                self._surface.append("conversations:save")
+            self._surface = {"history_save": ["conversations:load", "conversations:save"],
+                             "history_edit": ["conversations:save", "conversations:save"],
+                             "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
             if not self._surface or not lambda_layout:
                 raise ValueError("completion requires the saved Lambda desktop")
@@ -1088,9 +1102,19 @@ class StateGrant:
             exists = ("file.exists", _HISTORY_PATH)
             actions = (exists,)
             if channel == "conversations:save":
-                actions += (exists, ("file.write_bytes_durable", _HISTORY_PATH))
-            elif self.setup_phase == "history_read":
+                actions += (exists,)
+            if self.setup_phase != "history_save":
                 actions += (("file.is_private_regular_file", _HISTORY_PATH), ("file.read_regular_bytes", _HISTORY_PATH))
+            if self.setup_phase == "history_edit":
+                # A stale save reads the accepted generation, with no write
+                # between that read and the response on the original socket.
+                first = len(self._surface) == 2
+                if not self._history or self._history[1] != _history_bytes(1 if first else 2):
+                    raise ValueError("wrong conversation revision before edit")
+                if first:
+                    actions += (("file.write_bytes_durable", _HISTORY_PATH),)
+            elif channel == "conversations:save":
+                actions += (("file.write_bytes_durable", _HISTORY_PATH),)
         elif self.short_setup:
             if layout is not None:
                 raise ValueError("unexpected preference payload")
@@ -1147,19 +1171,25 @@ class StateGrant:
         return value, ""
 
     def write_history(self, path, data, replace):
-        if (self.setup_phase != "history_save" or path != _HISTORY_PATH or self._history is not None
-                or replace is not False or type(data) is not bytes or len(data) > 768 or data != _history_bytes(True)):
+        editing = self.setup_phase == "history_edit"
+        if (path != _HISTORY_PATH or type(data) is not bytes or len(data) > 768 or replace is not editing
+                or data != _history_bytes(2 if editing else 1)
+                or (editing and (not self._history or self._history[1] != _history_bytes(1)))
+                or (not editing and (self.setup_phase != "history_save" or self._history is not None))):
             raise ValueError("unexpected conversation publication")
         self._relay_request("file.write_bytes_durable", path)
-        self._history = self._publish_preference(_HISTORY_NAME, data)
+        self._history = self._publish_preference(_HISTORY_NAME, data, replaced=self._history)
         return 1, ""
 
     def read_history(self, path, limit):
-        if (self.setup_phase != "history_read" or path != _HISTORY_PATH or type(limit) is not int
+        if (self.setup_phase not in ("history_edit", "history_read") or path != _HISTORY_PATH or type(limit) is not int
                 or limit != 32505856 or not self._history or not 0 < len(self._history[1]) <= 768):
             raise ValueError("unexpected conversation read")
         self._relay_request("file.read_regular_bytes", path)
         return self._verify_record(_HISTORY_NAME, self._history, contents=True)
+
+    def _expected_history_reply(self):
+        return b'{"ok":true,"result":' + _history_bytes(2 if self.conversation_edit else 1) + b'}'
 
     def history_response(self, channel):
         self._require_relay()
@@ -1167,9 +1197,13 @@ class StateGrant:
         saved = self.setup_phase == "history_read" or channel == "conversations:save"
         if (not self.short_history or bool(self._history) != saved or
                 channel not in ("conversations:load", "conversations:save") or
-                (self.setup_phase == "history_read" and channel != "conversations:load")):
+                (self.setup_phase == "history_read" and channel != "conversations:load") or
+                (self.setup_phase == "history_edit" and channel != "conversations:save")):
             raise ValueError("wrong conversation turn")
-        return b'{"ok":true,"result":' + (self._history[1] if saved else _history_bytes(False)) + b'}'
+        reply = b'{"ok":true,"result":' + (self._history[1] if saved else _history_bytes(0)) + b'}'
+        if self.setup_phase != "history_save" and reply != self._expected_history_reply():
+            raise ValueError("wrong saved conversation revision")
+        return reply
 
     def history_evidence(self):
         if not self.conversation_restart or not self._history or self.recovery_pending:
@@ -1177,6 +1211,9 @@ class StateGrant:
         self._require_relay()
         self._verify_setup()
         witness, data = self._history
+        edited = self.conversation_edit and self.setup_phase != "history_save"
+        if data != _history_bytes(2 if edited else 1):
+            raise ValueError("unexpected final conversation revision")
         return dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
                     modified_ms=witness[7] // 1_000_000, value=json.loads(data))
 
@@ -1215,11 +1252,11 @@ class StateGrant:
             raise ValueError("changed preference parent")
         self._restart["state"] = current
 
-    def _publish_preference(self, name, data, previous=None):
+    def _publish_preference(self, name, data, *, replaced=None, previous=None):
         # Only the fixed, private disposable profile is writable. Hold both
         # application locks and revalidate the names after staging the bytes.
         with ExitStack() as resources:
-            if previous:
+            if replaced:
                 old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
                 resources.callback(os.close, old)
                 fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1238,10 +1275,11 @@ class StateGrant:
             if (not _private_file(held) or
                     _generation(os.stat(stage, dir_fd=self._state, follow_symlinks=False)) != _generation(held)):
                 raise ValueError("changed staged preference")
-            if previous:
+            if replaced:
                 info = os.fstat(old)
-                if (_generation(info) != self._setup[0] or
-                        previous != (sha256(self._setup[1]).hexdigest(), self._revision(info))):
+                if _generation(info) != replaced[0]:
+                    raise ValueError("changed preference generation")
+                if name == "setup.json" and previous != (sha256(replaced[1]).hexdigest(), self._revision(info)):
                     raise ValueError("changed setup version")
                 os.replace(stage, name, src_dir_fd=self._state, dst_dir_fd=self._state)
             else:
@@ -1278,7 +1316,7 @@ class StateGrant:
             raise ValueError("wrong setup completion")
         self._relay_request("file.replace_versioned_owned_rooted_file", "/state/setup.json")
         self._stamp = None
-        self._setup = self._publish_preference("setup.json", data, previous)
+        self._setup = self._publish_preference("setup.json", data, replaced=self._setup, previous=previous)
         return self._revision(self._verify_record("setup.json", self._setup))
 
     def preference_response(self, channel):

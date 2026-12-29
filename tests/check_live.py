@@ -16,8 +16,9 @@ import time
 
 from check_repeat import (check_history, check_launch, check_preferences, check_snapshot, compare_sockets,
                           default_bytes, received_layout, reliquary, require, setup_bytes)
-from repeat_linux import (COMMIT, COMMITTED, COMPLETION, HISTORY, HISTORY_THREAD, OPEN_LAYOUT, SAVED_HISTORY,
-                          SURFACE_BODIES, SURFACE_FILES, check_linux, edited_layout, layout_evidence,
+from repeat_linux import (COMMIT, COMMITTED, COMPLETION, EDITED_HISTORY, HISTORY, HISTORY_PHASES, HISTORY_THREAD,
+                          MESSAGE, OPEN_LAYOUT, SAVED_HISTORY, STALE_CONTENT, SURFACE_BODIES, SURFACE_FILES,
+                          check_linux, edited_layout, layout_evidence,
                           preference_body, read_renderer, reopened_body)
 
 
@@ -79,11 +80,12 @@ def run_webview(bundle, image):
         guest = json.loads((root / "receipt.json").read_bytes())
         launches = [guest, guest["reopen"]] if "reopen" in guest else [guest]
         runs = [run for launch in launches for run in (launch, launch["live_server"])]
-        runs.extend(guest[key] for key in ("edit", *COMPLETION, *HISTORY) if key in guest)
-        if "history_save" in guest:
-            modified = guest["history_save"]["history"]["modified_ms"]
-            require(type(modified) is int and wall_start <= modified <= wall_end,
-                    "conversation checkpoint timestamp outside guest launch")
+        runs.extend(guest[key] for key in ("edit", *COMPLETION, *HISTORY_PHASES) if key in guest)
+        for key in ("history_save", "history_edit"):
+            if key in guest:
+                modified = guest[key]["history"]["modified_ms"]
+                require(type(modified) is int and wall_start <= modified <= wall_end,
+                        "conversation checkpoint timestamp outside guest launch")
         if "setup_save" in guest:
             records = guest["setup_save"]["preferences"]
             times = [records["user"]["value"]["updatedAt"], records["setup"]["value"]["completedAt"],
@@ -182,7 +184,7 @@ def check_default(decision, report, function, expected):
     return json.loads(expected, object_pairs_hook=fields)
 
 
-def compare_bridge(control, setup, profile, *, saved=False, history=False):
+def compare_bridge(control, setup, profile, *, saved=False, history=False, edited_history=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
     require(control.get("user_json_absent") is (not saved), "unexpected Linux profile state")
     expected = {}
@@ -191,8 +193,9 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False):
         body = preference_body(value) if saved else bridge_body(value)
         expected[channel] = dict(status=200, value=value, body_bytes=len(body), body_sha256=sha256(body).hexdigest())
     if history:
-        body = preference_body(SAVED_HISTORY)
-        expected["conversations:load"] = dict(status=200, value=SAVED_HISTORY,
+        value = EDITED_HISTORY if edited_history else SAVED_HISTORY
+        body = preference_body(value)
+        expected["conversations:load"] = dict(status=200, value=value,
                                                body_bytes=len(body), body_sha256=sha256(body).hexdigest())
     require(reliquary.canonical(control.get("bridge")) == reliquary.canonical(expected),
             "first-run bridge replies differ from Linux")
@@ -216,7 +219,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    history = policy.get("schema") == "a2e.linux.probe.v22"
+    editing_history = policy.get("schema") == "a2e.linux.probe.v23"
+    history = editing_history or policy.get("schema") == "a2e.linux.probe.v22"
     completing = history or policy.get("schema") == "a2e.linux.probe.v21"
     persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
     surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
@@ -230,6 +234,14 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
                 "wrong signed conversation scope")
     else:
         require("history" not in signed, "unexpected conversation scope")
+    if editing_history:
+        expected = dict(member=signed["members"][0], save=HISTORY_PHASES["history_edit"], clients=4, waits=8,
+                        base_revision=1, request_limit=1024, response_limit=1024, message=MESSAGE,
+                        stale_content=STALE_CONTENT)
+        require(reliquary.canonical(signed.get("history_edit")) == reliquary.canonical(expected),
+                "wrong signed conversation edit scope")
+    else:
+        require("history_edit" not in signed, "unexpected conversation edit scope")
     if not history or not reopen:
         require("history" not in guest["live_server"] and "history_requests" not in renderer,
                 "unexpected conversation read")
@@ -263,10 +275,10 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
         profile_bytes = len(profile_body) * profile_requests
         expected = {"setup:get": sha256(setup_body).hexdigest(), "user:get": sha256(profile_body).hexdigest()}
         if history and reopen:
-            check_history(guest["live_server"].get("history"))
+            check_history(guest["live_server"].get("history"), edited=editing_history)
             history_requests = renderer.get("history_requests")
             require(type(history_requests) is int and history_requests > 0, "missing conversation read")
-            history_body = preference_body(SAVED_HISTORY)
+            history_body = preference_body(EDITED_HISTORY if editing_history else SAVED_HISTORY)
             history_bytes = len(history_body) * history_requests
             expected["conversations:load"] = sha256(history_body).hexdigest()
         require(renderer.get("bridge_sha256") == expected, "wrong delivered first-run bridge digests")
@@ -358,7 +370,8 @@ def check_restart(first, second):
                 and before["settings"] != saved["settings"], "missing guest layout replacement")
         require(end <= saved["anpg"]["monotonic_ms"][0], "edit started before desktop shutdown")
         end = saved["anpg"]["monotonic_ms"][-1]
-    for phase in (*COMPLETION, *HISTORY):
+    editing_history = "history_edit" in first
+    for phase in (*COMPLETION, *HISTORY_PHASES):
         if phase not in first:
             continue
         run = first[phase]
@@ -366,10 +379,15 @@ def check_restart(first, second):
                 and run["settings"] == after["settings"]
                 and reliquary.canonical(run["preferences"]) == reliquary.canonical(after["preferences"]),
                 "guest preferences or layout changed on restart")
-        if phase in HISTORY:
-            check_history(run.get("history"))
-            require(reliquary.canonical(run["history"]) == reliquary.canonical(after.get("history")),
-                    "guest conversation changed on restart")
+        if phase in HISTORY_PHASES:
+            check_history(run.get("history"), edited=editing_history and phase != "history_save")
+            if editing_history and phase == "history_save":
+                check_history(first["history_edit"].get("history"), edited=True)
+                require(run["history"]["modified_ms"] < first["history_edit"]["history"]["modified_ms"],
+                        "conversation edit did not follow the original save")
+            else:
+                require(reliquary.canonical(run["history"]) == reliquary.canonical(after.get("history")),
+                        "guest conversation changed on restart")
         else:
             require("history" not in run, "conversation checkpoint appeared before save")
         require(end <= run["anpg"]["monotonic_ms"][0], "overlapping preference servers")
@@ -382,6 +400,14 @@ def check_restart(first, second):
         if "history_read" in first:
             checkpoint, restored = [[row["body_sha256"] for row in first[phase]["services"]
                                      if row["operation"] == "net.send_some"] for phase in HISTORY]
+            if editing_history:
+                edits = [row["body_sha256"] for row in first["history_edit"]["services"]
+                         if row["operation"] == "net.send_some"]
+                require(len(checkpoint) == len(edits) == 4 and checkpoint[:2] == edits[:2]
+                        and checkpoint[-1] == sha256(preference_body(SAVED_HISTORY)).hexdigest()
+                        and edits[-2:] == [sha256(preference_body(EDITED_HISTORY)).hexdigest()] * 2,
+                        "conversation edit and stale reply do not match the checkpoints")
+                checkpoint = edits
             require(len(checkpoint) == 4 and restored == [*checkpoint[:2], checkpoint[-1]],
                     "conversation response changed on read-back")
             expected["conversations:load"] = restored[-1]
@@ -391,14 +417,15 @@ def check_restart(first, second):
 
 
 def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
-          setup_completion=False, conversation_restart=False):
+          setup_completion=False, conversation_restart=False, conversation_edit=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    history = policy.get("schema") == "a2e.linux.probe.v22"
+    editing_history = policy.get("schema") == "a2e.linux.probe.v23"
+    history = editing_history or policy.get("schema") == "a2e.linux.probe.v22"
     completing = history or policy.get("schema") == "a2e.linux.probe.v21"
     persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
     surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
@@ -410,6 +437,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(editing or not lambda_edit, "package with --lambda-edit first")
     require(completing or not setup_completion, "package with --setup-completion first")
     require(history or not conversation_restart, "package with --conversation-restart first")
+    require(editing_history or not conversation_edit, "package with --conversation-edit first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -437,8 +465,10 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(("edit" in guest) == editing, "unexpected or missing edit launch")
     require(all((key in guest) == completing for key in COMPLETION), "wrong setup launch count")
     require(all((key in guest) == history for key in HISTORY), "wrong conversation launch count")
+    require(("history_edit" in guest) == editing_history, "wrong conversation edit count")
+    history_phases = HISTORY_PHASES if editing_history else HISTORY
     if persist:
-        nested = {"edit", "reopen", *COMPLETION, *HISTORY}
+        nested = {"edit", "reopen", *COMPLETION, *HISTORY_PHASES}
         require(type(guest.get("reopen")) is dict and not nested.intersection(guest["reopen"]),
                 "expected exactly two live desktops")
         initial = received_layout(guest["live_server"]["services"])
@@ -447,7 +477,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     "expected one edit server")
             launches["edit"] = None
         if completing:
-            for phase in (*COMPLETION, *HISTORY) if history else COMPLETION:
+            for phase in (*COMPLETION, *history_phases) if history else COMPLETION:
                 require(type(guest[phase]) is dict and not (nested | {"live_server"}).intersection(guest[phase]),
                         "expected an independent preference server")
                 launches[phase] = None
@@ -469,11 +499,12 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                               completion=completion)
         rows = check_launch(server, "live", receipt, report, **options[phase])
         modified = None
-        if phase in (*COMPLETION, *HISTORY):
+        if phase in (*COMPLETION, *history_phases):
             require(server.get("user_json_absent") is False and server.get("surface_files_absent") == SURFACE_FILES,
                     "missing private user or unexpected desktop files")
             check_preferences(server.get("preferences"), setup)
-            member = policy["live"]["history" if phase in HISTORY else "completion"]["member"]
+            scope = "history_edit" if phase == "history_edit" else "history" if phase in HISTORY else "completion"
+            member = policy["live"][scope]["member"]
             assets = {member: files[member]}
         elif edit:
             require(server.get("user_json_absent") is True and server.get("surface_files_absent") == SURFACE_FILES,
@@ -492,7 +523,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces.values()], setup=setup,
                            members=list(orders["fresh"]), live=True, first_run_profile=fresh,
                            lambda_desktop=surface, layout=initial, lambda_edit=editing, setup_completion=completing,
-                           conversation_restart=history, reopen_members=list(orders["restart"]) if persist else None)
+                           conversation_restart=history, conversation_edit=editing_history,
+                           reopen_members=list(orders["restart"]) if persist else None)
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
         server = guest[phase] if desktop is None else desktop["live_server"]
         require(control["phase"] == phase and server["settings"]["published_sha256"] == control["settings_sha256"]
@@ -502,15 +534,21 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
             check_preferences(control.get("preferences"), setup)
             require(reliquary.canonical(control["preferences"]) == reliquary.canonical(controls[1]["preferences"]),
                     "Linux preferences changed on restart")
-        if history and phase in (*HISTORY, "restart"):
-            check_history(control.get("history"))
-            require(control["history"] == controls[-3]["history"], "Linux conversations changed on restart")
+        edited = editing_history and phase in ("history_edit", "history_read", "restart")
+        if history and phase in (*history_phases, "restart"):
+            check_history(control.get("history"), edited=edited)
+            if editing_history and phase == "history_save":
+                check_history(controls[-3].get("history"), edited=True)
+                require(control["history"]["modified_ms"] < controls[-3]["history"]["modified_ms"],
+                        "Linux conversation edit did not follow save")
+            else:
+                require(control["history"] == controls[-3]["history"], "Linux conversations changed on restart")
         else:
             require("history" not in control, "unexpected Linux conversation checkpoint")
         compare_sockets(traces[phase], control, index=index, assets=orders[phase],
-                        preferences=server.get("preferences"), **options[phase])
+                        preferences=server.get("preferences"), edited_history=edited, **options[phase])
         if fresh and desktop is not None:
-            compare_bridge(control, setup, profile, saved=saved, history=history and saved)
+            compare_bridge(control, setup, profile, saved=saved, history=history and saved, edited_history=edited)
         if surface:
             require(control.get("surface_files_absent") == SURFACE_FILES
                     and control.get("user_json_absent") is (not saved), "Linux published unrelated desktop state")
@@ -536,8 +574,12 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
             result["linux_setup_save"], result["linux_setup_read"] = controls[1:3]
             scope += ", setup completion and profile read-back with only updatedAt and completedAt normalized"
             if history:
-                result["linux_history_save"], result["linux_history_read"] = controls[3:5]
-                scope += ", and a pinned conversation saved and read back byte for byte"
+                for phase, control in zip(history_phases, controls[3:-1], strict=True):
+                    result["linux_" + phase] = control
+                if editing_history:
+                    scope += ", and a pinned conversation edited once and restored unchanged after a stale save"
+                else:
+                    scope += ", and a pinned conversation saved and read back byte for byte"
         elif editing:
             result["linux_edit"] = controls[1]
             scope += ", initial save, server edit, stale commit refusal and version-two desktop read-back"
@@ -555,8 +597,10 @@ if __name__ == "__main__":
     parser.add_argument("--lambda-edit", action="store_true", help="require signed v20 edit and conflict replay")
     parser.add_argument("--setup-completion", action="store_true", help="require signed v21 setup save and read-back")
     parser.add_argument("--conversation-restart", action="store_true", help="require signed v22 conversation restart")
+    parser.add_argument("--conversation-edit", action="store_true", help="require signed v23 edit and stale save")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
                            lambda_edit=args.lambda_edit, setup_completion=args.setup_completion,
-                           conversation_restart=args.conversation_restart), indent=2))
+                           conversation_restart=args.conversation_restart, conversation_edit=args.conversation_edit),
+                     indent=2))

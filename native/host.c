@@ -225,7 +225,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
+    int live = argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
+               argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
                argc > 2 && !strcmp(argv[1], "--history-read-probe-fd") ? PROBE_HISTORY_READ :
                argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
                argc > 2 && !strcmp(argv[1], "--setup-read-probe-fd") ? PROBE_SETUP_READ :
@@ -367,7 +368,13 @@ int main(int argc, char **argv) {
         };
         /* Fixed bridge slots never extend the renderer binding table
          * beyond the index and the first signed member. */
-        if (live == PROBE_HISTORY_SAVE) {
+        if (live == PROBE_HISTORY_EDIT) {
+            /* Both saves read the current record. Only the first can
+             * replace it. The second must return the reconciled result. */
+            PROBE_NETWORK->initial[0] = PROBE_NETWORK->initial[1] = HISTORY_PENDING;
+            PROBE_NETWORK->long_posts = post_mask;
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_SAVE) {
             /* Fresh load needs no snapshot. Its following save alone can
              * submit a larger bridge request and create conversations.json. */
             PROBE_NETWORK->initial[1] = STORE_PENDING;

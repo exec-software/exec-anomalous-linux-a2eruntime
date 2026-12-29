@@ -80,7 +80,7 @@ def check_session(renderer, policy, asset):
 
 
 def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False,
-               lambda_edit=False, setup_completion=False, conversation_restart=False):
+               lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -105,6 +105,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     require(2 <= clients <= 20, "invalid live renderer client count")
     require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
             "live renderer exceeds total byte limit")
+    conversation_restart = conversation_restart or conversation_edit
     setup_completion = setup_completion or conversation_restart
     lambda_layout = lambda_layout or lambda_edit or setup_completion
     lambda_desktop = lambda_desktop or lambda_layout
@@ -148,6 +149,13 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             "max_bytes": 768, "read_limit": 32505856, "drain_ms": 10000,
             "thread": {"id": "desk-1", "title": "A2E notebook", "messages": [],
                        "createdAt": 1700000000000, "pinnedAt": 1700000000001},
+        }
+    if conversation_edit:
+        expected["history_edit"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 1, "request_limit": 1024, "response_limit": 1024,
+            "message": {"id": "note-1", "role": "user", "content": "Keep this note after restart."},
+            "stale_content": "Replace this with a stale note.",
         }
     require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
             "wrong live renderer policy")
@@ -237,7 +245,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 23)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 24)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -455,7 +463,7 @@ def check(bundle, scratch):
         check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"],
                    first_run_profile=revision >= 17, lambda_desktop=revision >= 18,
                    lambda_layout=revision >= 19, lambda_edit=revision == 20, setup_completion=revision >= 21,
-                   conversation_restart=revision == 22)
+                   conversation_restart=revision >= 22, conversation_edit=revision == 23)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
