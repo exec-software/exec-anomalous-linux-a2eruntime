@@ -545,7 +545,8 @@ class ProbeTests(unittest.TestCase):
             start.assert_not_called()
 
     def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
-                      lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False):
+                      lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
+                      conversation_restart=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -555,7 +556,7 @@ class ProbeTests(unittest.TestCase):
                                         renderer_session=renderer_session, live_fonts=live_fonts,
                                         first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop,
                                         lambda_layout=lambda_layout, lambda_edit=lambda_edit,
-                                        setup_completion=setup_completion)
+                                        setup_completion=setup_completion, conversation_restart=conversation_restart)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -761,6 +762,25 @@ class ProbeTests(unittest.TestCase):
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()
 
+    def test_history_requires_exact_limits_and_storage_operations_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in (probe.WRITE, probe.READ, probe.REGULAR, {"read_clients": 3.0}, {"drain_ms": 9000},
+                       {"thread": {}}, {"save": ["conversations:save"]}, {"member": "index.html"}):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if isinstance(change, str):
+                policy["operations"]["server"].remove(change)
+            else:
+                policy["live"]["history"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid conversation restart"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
     def test_setup_requires_its_own_operations_and_request_order_before_launch(self):
         name = "assets/main-12345678.js"
         for change in (*probe.VERSIONED, {"clients": 4.0}, {"waits": 10}, {"name": "Eve"},
@@ -824,6 +844,21 @@ class ProbeTests(unittest.TestCase):
                     controller.prepare_index.assert_called_once_with(b"{}\n", asset=None)
                 else:
                     setup.assert_not_called()
+
+    @patch.object(probe.select, "select", return_value=([1], [], []))
+    def test_delayed_close_requires_history_and_a_released_ready_script(self, _select):
+        io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 1\n"))
+        desktop = probe.Desktop(io, probe.ADDRESS, reliquary.SMOKE, history=True)
+        desktop.window = 1
+        for phase, released, payload in (("shown", True, '"ready"'), ("retry", False, '"ready"'),
+                                          ("retry", True, '"pending"')):
+            desktop.phase, desktop.released, desktop.fields = phase, released, {"payload_json": payload}
+            with self.assertRaisesRegex(ValueError, "ready WebView"):
+                desktop.request(DESKTOP[-1], "", 1, 0)
+        self.assertEqual(io.stdin.getvalue(), b"")
+        desktop.fields["payload_json"] = '"ready"'
+        self.assertEqual(desktop.request(DESKTOP[-1], "", 1, 0), (1, ""))
+        self.assertEqual(io.stdin.getvalue(), b"close_after_history\n")
 
     def test_desktop_rejects_host_paths_wrong_order_and_stale_window(self):
         io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 12\nok 46\nok 1\n"))

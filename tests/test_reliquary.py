@@ -1410,11 +1410,12 @@ class SignedTests(unittest.TestCase):
             surface = self.lambda_policy(static)
             layout = self.layout_policy(surface)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
-                                     (self.completion_policy(layout), 3)):
+                                     (self.completion_policy(layout), 3), (self.history_policy(self.completion_policy(layout)), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
-                               lambda_edit="edit" in live, setup_completion="completion" in live)
+                               lambda_edit="edit" in live, setup_completion="completion" in live,
+                               conversation_restart="history" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1559,6 +1560,48 @@ class SignedTests(unittest.TestCase):
         self.assert_server_operations(surface, layout)
         self.assert_server_operations(layout, self.edit_policy(layout))
         self.assert_server_operations(layout, self.completion_policy(layout))
+
+    @staticmethod
+    def history_policy(completion):
+        live = completion["live"]
+        history = {
+            "member": live["members"][0], "save": ["conversations:load", "conversations:save"],
+            "read": ["conversations:load"], "save_clients": 4, "read_clients": 3,
+            "save_waits": 8, "read_waits": 6, "request_limit": 1024, "response_limit": 1024,
+            "max_bytes": 768, "read_limit": 32505856, "drain_ms": 10000,
+            "thread": {"id": "desk-1", "title": "A2E notebook", "messages": [],
+                       "createdAt": 1700000000000, "pinnedAt": 1700000000001},
+        }
+        return dict(completion, schema="a2e.linux.probe.v22", live=dict(live, history=history))
+
+    def test_v22_binds_one_history_patch_and_the_readback_without_new_operations(self):
+        _, profile, renderer = self.install_profile()
+        completion = self.completion_policy(self.layout_policy(self.lambda_policy(profile)))
+        policy = self.report["linux_probe"] = self.history_policy(completion)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], conversation_restart=True)
+        with self.assertRaisesRegex(ValueError, "conversation restart requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], conversation_restart=True)
+        history = live["history"]
+        changes = [{k: v for k, v in history.items() if k != key} for key in history]
+        changes.extend(dict(history, **{k: v}) for k, v in (
+            ("save_clients", 4.0), ("read_clients", 4), ("read_waits", 8), ("save_waits", 6),
+            ("max_bytes", 769), ("request_limit", 2048), ("response_limit", 1023),
+            ("save", history["save"][::-1]), ("read", history["save"]), ("read_limit", 768),
+            ("extra", True), ("drain_ms", 8000), ("member", "index.html")))
+        changes.extend(dict(history, thread=dict(history["thread"], **{k: v})) for k, v in (
+            ("id", "desk-2"), ("title", "Draft"), ("createdAt", 0), ("pinnedAt", None), ("messages", [{}])))
+        for change in [completion["live"], *(dict(live, history=item) for item in changes)]:
+            self.report["linux_probe"] = dict(policy, live=change)
+            with self.subTest(change=change.get("history")):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, change, profile["session"], conversation_restart=True)
+        self.report["linux_probe"] = dict(completion, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
 
     def test_v21_pins_both_profile_turns_and_excludes_layout_edits(self):
         _, profile, renderer = self.install_profile()
@@ -1948,6 +1991,10 @@ class SignedTests(unittest.TestCase):
             edit = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(edit, self.edit_policy(layout))
             check_live(stage / re.DATA / "renderer", edit["live"], session["session"], lambda_edit=True)
+            install_probe(stage, self.report, conversation_restart=True)
+            history = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(history, self.history_policy(self.completion_policy(layout)))
+            check_live(stage / re.DATA / "renderer", history["live"], session["session"], conversation_restart=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

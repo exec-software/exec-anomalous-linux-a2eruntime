@@ -218,7 +218,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
                  renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                  first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
-                 setup_completion=False):
+                 setup_completion=False, conversation_restart=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -243,7 +243,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not lambda_edit or lambda_layout, "Lambda edit requires Lambda layout")
     require(not setup_completion or (lambda_layout and not lambda_edit),
             "setup completion requires the layout profile without a layout edit")
-    version = (21 if setup_completion else 20 if lambda_edit else 19 if lambda_layout else
+    require(not conversation_restart or setup_completion, "conversation restart requires completed setup")
+    version = (22 if conversation_restart else 21 if setup_completion else 20 if lambda_edit else 19 if lambda_layout else
                18 if lambda_desktop else 17 if first_run_profile else
                16 if live_fonts is not None else
                15 if renderer_session else 14 if asset_members is not None else
@@ -345,6 +346,15 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 "name": "Ada", "read_limit": 32768, "max_bytes": 768,
                 "request_limit": 256, "response_limit": 1024,
             }
+        if conversation_restart:
+            policy["live"]["history"] = {
+                "member": members[0], "save": ["conversations:load", "conversations:save"],
+                "read": ["conversations:load"], "save_clients": 4, "read_clients": 3,
+                "save_waits": 8, "read_waits": 6, "request_limit": 1024, "response_limit": 1024,
+                "max_bytes": 768, "read_limit": 32505856, "drain_ms": 10000,
+                "thread": {"id": "desk-1", "title": "A2E notebook", "messages": [],
+                           "createdAt": 1700000000000, "pinnedAt": 1700000000001},
+            }
     return policy
 
 
@@ -428,14 +438,15 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
                  "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
                  "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
-                 "a2e.linux.probe.v20", "a2e.linux.probe.v21"),
+                 "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            setup_completion = probe["schema"] == "a2e.linux.probe.v21"
+            conversation_restart = probe["schema"] == "a2e.linux.probe.v22"
+            setup_completion = conversation_restart or probe["schema"] == "a2e.linux.probe.v21"
             lambda_layout = setup_completion or lambda_edit or probe["schema"] == "a2e.linux.probe.v19"
             lambda_desktop = lambda_layout or probe["schema"] == "a2e.linux.probe.v18"
             first_run_profile = lambda_desktop or probe["schema"] == "a2e.linux.probe.v17"
@@ -481,7 +492,8 @@ def check_roles(report, spans):
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
                                   asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
                                   first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
-                                  lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion)
+                                  lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
+                                  conversation_restart=conversation_restart)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

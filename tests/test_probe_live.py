@@ -143,6 +143,39 @@ class LiveTests(unittest.TestCase):
                         self.assertEqual(state.readback, {name: expected(name) for name in names})
                     client.close()
 
+    def test_history_client_submits_exact_patch_and_keeps_only_the_reopened_reply(self):
+        load, save = "conversations:load", "conversations:save"
+        plan = dict(member=SCRIPT, save=[load, save], read=[load])
+        patch = (b'{"channel":"conversations:save","args":[{"revision":0,"threads":['
+                 b'{"id":"desk-1","title":"A2E notebook","messages":[],"createdAt":1700000000000,'
+                 b'"pinnedAt":1700000000001}],"activeThreadId":"desk-1","pinned":[],"drafts":{}}]}')
+        for phase in ("save", "read"):
+            def expected(channel):
+                return b'{"ok":true,"result":' + results[channel] + b'}'
+            results = {load: b'{"revision":0}' if phase == "save" else b'{"revision":1}', save: b'{"revision":1}'}
+            for changed in (None, *plan[phase]):
+                state = Mock(setup_phase="history_" + phase, readback={}, history_response=expected)
+                with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    client = SetupListener(reservation, FILES, state, plan)
+                    self.addCleanup(client.close)
+                    start(client)
+                    for name in ("index.html", SCRIPT):
+                        exchange(client, name)
+                    for channel in plan[phase]:
+                        body = patch if channel == save else query(load)
+                        if channel == changed:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, channel, commit=body, result=b"null")
+                            self.assertEqual(state.readback, {})
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, channel, commit=body, result=results[channel])
+                    else:
+                        self.assertTrue(client.complete)
+                        self.assertEqual(state.readback, {load: expected(load)} if phase == "read" else {})
+                    client.close()
+
     def test_browser_order_setup_and_exact_guest_headers(self):
         first = Event()
         resume = Event()
@@ -338,9 +371,9 @@ class LiveTests(unittest.TestCase):
             return dict(layout=evidence, user_json_absent=False, preferences=preferences,
                         surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"])
 
-        def renderer(data):
+        def renderer(data, history=False):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE,
-                                lambda_layout=True, restored_layout=layout, readback=data)
+                                lambda_layout=True, restored_layout=layout, readback=data, history=history)
 
         with self.assertRaisesRegex(ValueError, "missing completed profile"):
             renderer({"user:get": readback["user:get"]})
@@ -351,9 +384,37 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(setup_request(server, query(channel))[0], 200)
             for channel, body in readback.items():
                 self.assertEqual(setup_request(server, query(channel))[2], body)
-            for channel in ("user:set", "setup:complete"):
+            for channel in ("user:set", "setup:complete", "conversations:load", "conversations:save"):
                 self.assertEqual(setup_request(server, query(channel))[0], 403)
         self.assertEqual(server.receipt()["bridge_sha256"], {k: sha256(v).hexdigest() for k, v in readback.items()})
+        channel = "conversations:load"
+        data = {**readback, channel: b'{"ok":true,"result":{"revision":1}}'}
+        with self.assertRaises(ValueError):
+            renderer(data)
+        with self.assertRaises(ValueError):
+            renderer(readback, history=True)
+        for deliver in (False, True):
+            with renderer(data, history=True) as restored:
+                for asset in ("", SCRIPT, FONT):
+                    self.assertEqual(request(restored, "/" + asset)[0], 200)
+                for name in (*SURFACE, *readback):
+                    self.assertEqual(setup_request(restored, query(name))[0], 200)
+                for body in (query("conversations:save"), query(channel).replace(b"[]", b"[0]"),
+                             query(channel).replace(b'"args"', b'"args":[],"args"')):
+                    self.assertEqual(setup_request(restored, body)[0], 403)
+                if deliver:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        replies = list(pool.map(lambda _: setup_request(restored, query(channel)), range(2)))
+                    self.assertEqual(sorted(row[0] for row in replies), [200, 403])
+                    self.assertEqual([row[2] for row in replies if row[0] == 200], [data[channel]])
+            restored.server["history"] = dict(value={"revision": 1}, sha256=sha256(b'{"revision":1}').hexdigest())
+            if deliver:
+                receipt = restored.receipt()
+                self.assertEqual(receipt["history_requests"], 1)
+                self.assertEqual(receipt["bridge_sha256"][channel], sha256(data[channel]).hexdigest())
+                restored.server["history"]["value"]["revision"] = 2
+            with self.assertRaisesRegex(ValueError, "WebView history read"):
+                restored.receipt()
         preferences["user"]["sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "differs from WebView bridge"):
             server.receipt()

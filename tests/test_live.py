@@ -253,7 +253,7 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
-    def test_completed_desktop_must_deliver_both_verified_readback_bodies(self):
+    def completed_desktop(self):
         again = self.lambda_guest()
         self.report["linux_probe"]["schema"] = "a2e.linux.probe.v21"
         scope = dict(clients=4, waits=8, member=SCRIPT, name="Ada", save=["user:set", "setup:complete"],
@@ -282,6 +282,14 @@ class LiveWebViewTests(unittest.TestCase):
             return live.check_desktop(again, dict(sha256="image"), self.report, FILES, SETUP,
                                       PORT, profile=PROFILE, layout=layout, reopen=True)
 
+        return again, verify, user, layout
+
+    def test_completed_desktop_must_deliver_both_verified_readback_bodies(self):
+        again, verify, user, layout = self.completed_desktop()
+        scope = self.policy["completion"]
+        renderer = again["renderer"]
+        records = again["live_server"]["preferences"]
+        values = {k: v["value"] for k, v in records.items()}
         with self.assertRaises(ValueError):
             verify()
         renderer["bridge_sha256"]["user:get"] = sha256(user).hexdigest()
@@ -303,6 +311,83 @@ class LiveWebViewTests(unittest.TestCase):
         renderer["bridge_sha256"]["setup:get"] = sha256(live.bridge_body(json.loads(SETUP))).hexdigest()
         with self.assertRaises(ValueError):
             verify()
+
+    def test_conversation_restart_requires_the_exact_checkpoint_and_browser_delivery(self):
+        again, verify, user, _ = self.completed_desktop()
+        renderer = again["renderer"]
+        renderer["bridge_sha256"]["user:get"] = sha256(user).hexdigest()
+        renderer.update(profile_requests=1, requests=renderer["requests"] + 1, bytes=renderer["bytes"] + len(user))
+        verify()
+        scope = dict(member=SCRIPT, save=["conversations:load", "conversations:save"], read=["conversations:load"],
+                     save_clients=4, read_clients=3, save_waits=8, read_waits=6, request_limit=1024,
+                     response_limit=1024, max_bytes=768, read_limit=32505856, drain_ms=10000,
+                     thread=dict(id="desk-1", title="A2E notebook", messages=[], createdAt=1700000000000,
+                                 pinnedAt=1700000000001))
+        self.policy["history"] = scope
+        with self.assertRaises(ValueError):
+            verify()  # v21 cannot opt into conversations.
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v22"
+        with self.assertRaises(ValueError):
+            verify()
+        data = linux.preference_bytes(linux.SAVED_HISTORY)
+        body = linux.preference_body(linux.SAVED_HISTORY)
+        again["live_server"]["history"] = dict(bytes=205, mode=0o600, modified_ms=204, value=linux.SAVED_HISTORY,
+                                                 sha256=sha256(data).hexdigest())
+        with self.assertRaises(ValueError):
+            verify()
+        renderer.update(history_requests=1, requests=renderer["requests"] + 1, bytes=renderer["bytes"] + len(body))
+        with self.assertRaises(ValueError):
+            verify()
+        renderer["bridge_sha256"]["conversations:load"] = sha256(body).hexdigest()
+        verify()
+        for change in (dict(member=CSS), dict(save=scope["save"][::-1]), dict(read=scope["save"]),
+                       dict(save_clients=3), dict(read_waits=8), dict(read_limit=768), dict(request_limit=256),
+                       dict(response_limit=4096), dict(max_bytes=769), dict(drain_ms=10001),
+                       dict(thread=scope["thread"] | dict(pinnedAt=None))):
+            self.policy["history"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history"] = scope
+        for count in (True, 0, -1, 2, None):
+            renderer["history_requests"] = count
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                verify()
+        renderer["history_requests"] = 1
+        renderer["bridge_sha256"]["conversations:load"] = sha256(data).hexdigest()
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_conversation_and_setup_servers_preserve_the_checkpoint_until_restart(self):
+        directory = dict(operation="file.inspect_verified_rooted_directory",
+                         path="/state/dimension-settings", value="12:34", error="")
+        first = deepcopy(self.guest)
+        first["live_server"].update(services=[directory], layout=dict(modified_ms=200), settings=dict(size=332))
+        second = deepcopy(first)
+        second["anpg"]["monotonic_ms"] = [81, 82, 83, 97]
+        data = linux.preference_bytes(linux.SAVED_HISTORY)
+        record = dict(bytes=len(data), mode=0o600, modified_ms=202, value=linux.SAVED_HISTORY,
+                      sha256=sha256(data).hexdigest())
+        second["live_server"].update(preferences={}, history=record, anpg=dict(monotonic_ms=[80, 82, 84, 92]))
+        second["renderer"]["bridge_sha256"] = {"user:get": "user", "setup:get": "setup", "conversations:load": "post"}
+        for i, (phase, bodies) in enumerate((("setup_save", ["user", "setup"]), ("setup_read", ["user", "setup"]),
+                                            ("history_save", ["empty", "post"]), ("history_read", ["post"]))):
+            start = 40 + 10 * i
+            sends = [dict(operation="net.send_some", body_sha256=b) for b in ["html", "js", *bodies]]
+            first[phase] = dict(first["live_server"], services=[directory, *sends], preferences={},
+                                anpg=dict(monotonic_ms=[start, start + 2, start + 4, start + 6]))
+            if phase in linux.HISTORY:
+                first[phase]["history"] = record
+        live.check_restart(first, second)
+        for phase in linux.HISTORY:
+            for change in (dict(history=dict(record, modified_ms=203)), dict(history=None),
+                           dict(anpg=dict(monotonic_ms=[55, 57, 59, 82])),
+                           dict(services=first[phase]["services"][:-1] + [dict(operation="net.send_some",
+                                                                               body_sha256="empty")])):
+                with self.subTest(phase=phase, change=change), self.assertRaises(ValueError):
+                    live.check_restart(first | {phase: first[phase] | change}, second)
+        second["renderer"]["bridge_sha256"]["conversations:load"] = "empty"
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

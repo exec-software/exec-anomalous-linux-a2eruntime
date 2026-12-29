@@ -48,20 +48,27 @@ def capture(role, descriptor, fd=None, mode="", *, default=None):
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
                     "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000ac",
+                    "-ex", f"dump binary memory {label}.network 0x8000ac 0x8000bc",
                     "-ex", f"dump binary memory {label}.limits 0x8000c0 0x8000e0",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
              "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15,
-             "layout": 15, "layout-reopen": 15, "layout-edit": 15, "setup-save": 15, "setup-read": 15}
+             "layout": 15, "layout-reopen": 15, "layout-edit": 15, "setup-save": 15, "setup-read": 15,
+             "history-save": 15, "history-read": 15}
     active = modes[mode.removeprefix("wide-")]
     wide = mode.startswith("wide-") or active >= 12
     live = {"live": 1, "lambda": 2, "layout": 3, "layout-reopen": 4, "layout-edit": 5,
-            "setup-save": 6, "setup-read": 7}.get(mode, 0)
+            "setup-save": 6, "setup-read": 7, "history-save": 8, "history-read": 9}.get(mode, 0)
     expected = active | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError(f"wrong probe activation mode for {label}")
+    if mode in ("history-save", "history-read"):
+        # Clients, POST mask, maximum receive, mask of POSTs above 256 bytes.
+        network = (4, 0b1100, 1024, 0b1000) if mode == "history-save" else (3, 0b100, 256, 0)
+        if struct.unpack("<4I", Path(label + ".network").read_bytes()) != network:
+            raise ValueError(f"wrong conversation history network limits for {label}")
     if revision >= 19:
         limits = (51200 if active == 15 else 10240 if active >= 12 else 8192 if active >= 10 else 4096,
                   3276800 if active == 15 else 327680 if active >= 12 else 250000,
@@ -96,7 +103,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 22)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 23)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -145,7 +152,7 @@ for role in ("server", "desktop"):
                                    "file.read_verified_rooted_snapshot_with_permissions"]
                     if revision == 20:
                         suffix += ["file.rooted_stage_removal_open", "file.rooted_stage_unlink_file"]
-                    if revision == 21:
+                    if revision >= 21:
                         suffix += ["file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"]
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
@@ -203,7 +210,7 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong layout edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "layout-edit")
-                        if revision == 21:
+                        if revision >= 21:
                             completion = policy["live"]["completion"]
                             if (completion["member"] != live[0] or completion["clients"] != 4 or
                                     completion["waits"] != 8 or completion["save"] != ["user:set", "setup:complete"] or
@@ -212,6 +219,19 @@ for role in ("server", "desktop"):
                             for mode in ("setup-save", "setup-read"):
                                 with channel(session=[completion["member"]]) as setup_fd:
                                     capture(role, base, setup_fd, mode)
+                        if revision == 22:
+                            history = policy["live"]["history"]
+                            if (history["member"] != live[0] or history["save_clients"] != 4 or
+                                    history["save_waits"] != 8 or history["read_clients"] != 3 or
+                                    history["read_waits"] != 6 or history["max_bytes"] != 768 or
+                                    history["request_limit"] != 1024 or history["response_limit"] != 1024 or
+                                    history["read_limit"] != 32505856 or
+                                    history["save"] != ["conversations:load", "conversations:save"] or
+                                    history["read"] != ["conversations:load"]):
+                                raise ValueError("wrong conversation history session")
+                            for mode in ("history-save", "history-read"):
+                                with channel(session=[history["member"]]) as history_fd:
+                                    capture(role, base, history_fd, mode)
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -224,7 +244,8 @@ fn main() {
                   "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
                   "repeat-server", "index-server", "asset-server", "session-server", "live-server",
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
-                  "layout-edit-server", "setup-save-server", "setup-read-server"] {
+                  "layout-edit-server", "setup-save-server", "setup-read-server",
+                  "history-save-server", "history-read-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -245,7 +266,8 @@ fn main() {
                                   "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
                                   "asset-server" | "session-server" | "live-server" | "lambda-server" |
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
-                                  "setup-save-server" | "setup-read-server") {
+                                  "setup-save-server" | "setup-read-server" | "history-save-server" |
+                                  "history-read-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

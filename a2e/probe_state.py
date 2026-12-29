@@ -134,6 +134,26 @@ MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + fiel
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
+_HISTORY_NAME = "conversations.json"
+_HISTORY_PATH = "/state/" + _HISTORY_NAME
+
+
+def history_patch():
+    # Keep the renderer's wire order independent of signed JSON key ordering.
+    thread = dict(id="desk-1", title="A2E notebook", messages=[], createdAt=1700000000000, pinnedAt=1700000000001)
+    return dict(revision=0, threads=[thread], activeThreadId=thread["id"], pinned=[], drafts={})
+
+
+def _history_bytes(saved):
+    if saved:
+        snapshot = history_patch()
+        snapshot.update(version=1, revision=1)
+        snapshot["threads"][0]["revision"] = 1
+    else:
+        snapshot = dict(version=1, revision=0, activeThreadId=None, threads=[], pinned=[], drafts={})
+    return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
+
+
 def _desk_edits(data):
     """Retain the generated view id, timestamp and lattice byte for byte."""
     def compact(value):
@@ -339,7 +359,12 @@ def _acquire(directory, create, name=_LOCK):
 
 
 class StateGrant:
-    def __init__(self, parent: Path, scenario: str):
+    def __init__(self, parent: Path, scenario: str, *, conversation_restart=False):
+        if conversation_restart and scenario not in _LIVE_SCENARIOS:
+            raise ValueError("conversation restart requires a live desktop")
+        self.conversation_restart = conversation_restart
+        self._history = None
+        self._recovery = ()
         if scenario not in ("fresh", "private", "shared", "busy", *_LISTENER_SCENARIOS):
             raise ValueError("unknown state scenario")
         self._parent = parent
@@ -437,11 +462,18 @@ class StateGrant:
         """Transfer the completed publication witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
                 or (self._scenario in _LIVE_SCENARIOS and not self._layout)
-                or (self._scenario.endswith("-reopen") and not (self.edit_layouts or self.short_setup))
+                or (self._scenario.endswith("-reopen") and not (self.edit_layouts or self.short_setup or self.short_history))
                 or ((edit or completion) and self._scenario != "live") or (edit and completion)
-                or (self.setup_phase == "read" and set(self.readback) != {"user:get", "setup:get"})):
+                or (self.conversation_restart and self._scenario == "live" and not completion)
+                or (self.setup_phase == "read" and set(self.readback) != {"user:get", "setup:get"})
+                or (self.setup_phase == "history_read" and
+                    self.readback.get("conversations:load") != b'{"ok":true,"result":' + _history_bytes(True) + b'}')):
             raise ValueError("no completed settings migration to reopen")
-        child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen")
+        child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
+                           conversation_restart=self.conversation_restart)
+        child._history = self._history
+        if self._history:
+            child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
         if edit:
             child.edit_layouts = _desk_edits(self._layout.data)
         child._restart, self._handoff = self._handoff, None
@@ -449,8 +481,9 @@ class StateGrant:
         child._setup, child._user = self._setup, self._user
         if completion:
             child.setup_phase = "save"
-        elif self.short_setup:
-            child.setup_phase = "read" if self.setup_phase == "save" else "complete"
+        elif self.short_setup or self.short_history:
+            child.setup_phase = {"save": "read", "read": "history_save" if self.conversation_restart else "complete",
+                                 "history_save": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -461,6 +494,10 @@ class StateGrant:
     @property
     def short_setup(self):
         return self.setup_phase in ("save", "read")
+
+    @property
+    def short_history(self):
+        return self.setup_phase in ("history_save", "history_read")
 
     @property
     def restored_layout(self):
@@ -490,6 +527,12 @@ class StateGrant:
             if not self._surface:
                 raise ValueError("edit requires a Lambda desktop")
             self._surface.extend(["surface:commit-layout"] * 2)
+        if self.short_history:
+            if not self._surface or not lambda_layout or not self._user:
+                raise ValueError("conversation requires a completed profile")
+            self._surface = ["conversations:load"]
+            if self.setup_phase == "history_save":
+                self._surface.append("conversations:save")
         if self.short_setup:
             if not self._surface or not lambda_layout:
                 raise ValueError("completion requires the saved Lambda desktop")
@@ -507,7 +550,7 @@ class StateGrant:
         if self._restart is not None:
             # The short edit only fetches the first asset. Preserve the
             # full inventory for the following WebView launch.
-            expected = self._members[:2] if self.edit_layouts or self.short_setup else self._members
+            expected = self._members[:2] if self.edit_layouts or self.short_setup or self.short_history else self._members
             if expected != members:
                 raise ValueError("changed renderer selection")
         if self._restart is None:
@@ -551,6 +594,8 @@ class StateGrant:
             names = [] if self._user else ["user.json"]
             if self._surface is not None:
                 names.extend(_SURFACE_FILES.values())
+            if self.conversation_restart and self._history is None:
+                names.append(_HISTORY_NAME)
             for name in names:
                 try:
                     os.stat(name, dir_fd=self._state, follow_symlinks=False)
@@ -560,17 +605,21 @@ class StateGrant:
         self._verify_record("setup.json", self._setup)
         if self._user:
             self._verify_record("user.json", self._user)
+        if self._history:
+            self._verify_record(_HISTORY_NAME, self._history)
 
-    def _verify_record(self, name, record):
+    def _verify_record(self, name, record, *, contents=False):
         witness, expected = record
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
         try:
             held = os.fstat(fd)
-            if (not _private_file(held) or _generation(held) != witness or
-                    os.read(fd, len(expected) + 1) != expected or
+            if not _private_file(held) or _generation(held) != witness:
+                raise ValueError("setup fixture changed")
+            data = os.read(fd, len(expected) + 1)
+            if (data != expected or
                     _generation(os.stat(name, dir_fd=self._state, follow_symlinks=False)) != witness):
                 raise ValueError("setup fixture changed")
-            return held
+            return data if contents else held
         finally:
             os.close(fd)
 
@@ -975,6 +1024,10 @@ class StateGrant:
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
+        elif self.short_history and path == _HISTORY_PATH:
+            self._startup_identity()
+            self._verify_setup()
+            value = int(self._history is not None)
         elif self.short_setup and path in ("/state/setup.json", "/state/user.json"):
             self._startup_identity()
             self._verify_setup()
@@ -1029,7 +1082,16 @@ class StateGrant:
         if (steps[cursor - 1:cursor] != (("net.received", ""),)
                 or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
             raise ValueError("surface read outside guest request")
-        if self.short_setup:
+        if self.short_history:
+            if layout is not None:
+                raise ValueError("unexpected conversation payload")
+            exists = ("file.exists", _HISTORY_PATH)
+            actions = (exists,)
+            if channel == "conversations:save":
+                actions += (exists, ("file.write_bytes_durable", _HISTORY_PATH))
+            elif self.setup_phase == "history_read":
+                actions += (("file.is_private_regular_file", _HISTORY_PATH), ("file.read_regular_bytes", _HISTORY_PATH))
+        elif self.short_setup:
             if layout is not None:
                 raise ValueError("unexpected preference payload")
             path = "/state/" + channel.split(":")[0] + ".json"
@@ -1065,6 +1127,58 @@ class StateGrant:
             raise ValueError("unexpected layout payload")
         self._renderer_steps = steps[:target] + actions + steps[target+1:]
         self._surface.pop(0)
+
+    @property
+    def recovery_pending(self):
+        return bool(self._recovery)
+
+    def recover_history(self, op, path, limit):
+        # The application looks for interrupted remote turns before listen.
+        # Only the server lock exists at that point. Recheck the generation
+        # handed off by the previous launch on each step, including the read.
+        if (not self._recovery or self._recovery[0] != op or path != _HISTORY_PATH or
+                not self._history or not self.starting or self._settings_lock is not None or
+                type(limit) is not int or limit != (32505856 if op == "file.read_regular_bytes" else 0)):
+            raise ValueError("unexpected conversation recovery")
+        self._startup_identity()
+        self._verify_setup()
+        value = self._verify_record(_HISTORY_NAME, self._history, contents=True) if limit else 1
+        self._recovery = self._recovery[1:]
+        return value, ""
+
+    def write_history(self, path, data, replace):
+        if (self.setup_phase != "history_save" or path != _HISTORY_PATH or self._history is not None
+                or replace is not False or type(data) is not bytes or len(data) > 768 or data != _history_bytes(True)):
+            raise ValueError("unexpected conversation publication")
+        self._relay_request("file.write_bytes_durable", path)
+        self._history = self._publish_preference(_HISTORY_NAME, data)
+        return 1, ""
+
+    def read_history(self, path, limit):
+        if (self.setup_phase != "history_read" or path != _HISTORY_PATH or type(limit) is not int
+                or limit != 32505856 or not self._history or not 0 < len(self._history[1]) <= 768):
+            raise ValueError("unexpected conversation read")
+        self._relay_request("file.read_regular_bytes", path)
+        return self._verify_record(_HISTORY_NAME, self._history, contents=True)
+
+    def history_response(self, channel):
+        self._require_relay()
+        self._verify_setup()
+        saved = self.setup_phase == "history_read" or channel == "conversations:save"
+        if (not self.short_history or bool(self._history) != saved or
+                channel not in ("conversations:load", "conversations:save") or
+                (self.setup_phase == "history_read" and channel != "conversations:load")):
+            raise ValueError("wrong conversation turn")
+        return b'{"ok":true,"result":' + (self._history[1] if saved else _history_bytes(False)) + b'}'
+
+    def history_evidence(self):
+        if not self.conversation_restart or not self._history or self.recovery_pending:
+            raise ValueError("missing conversation snapshot")
+        self._require_relay()
+        self._verify_setup()
+        witness, data = self._history
+        return dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
+                    modified_ms=witness[7] // 1_000_000, value=json.loads(data))
 
     def preference_time(self, stamp):
         if self.setup_phase == "save":
@@ -1296,7 +1410,7 @@ class StateGrant:
             raise ValueError("settings checksum mismatch")
         if self._scenario in _INDEX_SCENARIOS:
             self._verify_setup()
-            if self._scenario in _LIVE_SCENARIOS and (self._pending_reads or self._surface):
+            if self._scenario in _LIVE_SCENARIOS and (self._pending_reads or self._surface or self.recovery_pending):
                 raise ValueError("incomplete live renderer session")
         if self._layout:
             self.layout_evidence()
@@ -1313,7 +1427,9 @@ class StateGrant:
             self._handoff = self._generations()
         elif self._restart is not None and self._catalog_phase != "reopened":
             raise ValueError("settings restart verification incomplete")
-        elif self.short_setup:
+        elif self.short_setup or self.short_history:
+            if self.short_history:
+                self.history_evidence()
             self.preferences_evidence()
             self._check_restart()
             self._handoff = self._generations()
