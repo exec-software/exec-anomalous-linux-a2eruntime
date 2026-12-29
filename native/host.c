@@ -225,7 +225,9 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--layout-edit-probe-fd") ? PROBE_EDIT :
+    int live = argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
+               argc > 2 && !strcmp(argv[1], "--setup-read-probe-fd") ? PROBE_SETUP_READ :
+               argc > 2 && !strcmp(argv[1], "--layout-edit-probe-fd") ? PROBE_EDIT :
                argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
                argc > 2 && !strcmp(argv[1], "--layout-probe-fd") ? PROBE_LAYOUT :
                argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
@@ -327,7 +329,7 @@ int main(int argc, char **argv) {
              * selector is read from the control page on each request. */
             memcpy(PROBE_BINDINGS, &PROBE_PAGE->session.bindings, sizeof *PROBE_BINDINGS);
             unsigned clients = session ? PROBE_BINDINGS->clients : 1;
-            if (session && (clients < 2 || clients > SESSION_CLIENTS || (live == PROBE_EDIT && clients != 2) ||
+            if (session && (clients < 2 || clients > SESSION_CLIENTS || (live >= PROBE_EDIT && clients != 2) ||
                             memcmp(PROBE_BINDINGS->names[0], "index.html", 11))) refuse("bad renderer session");
             const char *previous = NULL;
             for (unsigned i = session ? 1 : 0; i < clients; ++i) {
@@ -361,6 +363,14 @@ int main(int argc, char **argv) {
             .long_posts = post_mask & (3u << (gets + 2)),
             .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
         };
+        /* The two fixed POST slots use their own private state names.
+         * Keep the public renderer binding count at two GET requests. */
+        if (live >= PROBE_SETUP_SAVE) {
+            PROBE_NETWORK->initial[0] = live == PROBE_SETUP_SAVE ? STORE_PENDING : STATE_PENDING;
+            PROBE_NETWORK->initial[1] = STATE_PENDING;
+            memcpy(PROBE_BINDINGS->names[2], "user.json", sizeof "user.json");
+            memcpy(PROBE_BINDINGS->names[3], "setup.json", sizeof "setup.json");
+        }
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }

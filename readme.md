@@ -13,6 +13,7 @@ programs feed two launch paths.
 | Select Lambda in the v18 test | A fresh server handles both desktop reads | The guest server dispatches both POSTs and the controller provides setup and profile defaults |
 | Save and restart in the v19 test | Two launches share a disposable profile | The first guest stores one layout and the second reopens it under new locks |
 | Edit and restart in the v20 test | The server accepts a rename and returns null for a stale save | The guest retires the old file and a new WebView loads version 2 |
+| Complete setup in the v21 test | A name-only edit and setup completion survive restart | The guest saves both private files. A second server reads them and the reopened WebView skips the wizard |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -47,6 +48,9 @@ running guest server. V18 refuses the first automatic layout save.
 V19 lets the guest publish the initial desk and restore it after restart.
 V20 exercises a subsequent edit and a conflicting save on a separate
 guest server between two WebView launches.
+V21 uses the same first launch to test a different change. A scripted
+client saves the name Ada and marks setup complete. A new guest server
+reads both files for the next WebView.
 The guest desktop runs its own
 `main` through navigation, setup, window close and exit 0. It can use a
 setup-only controller or the real server edition on the verified Linux
@@ -72,8 +76,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [live WebView requests](docs/adr/0024-live-renderer.md),
 [the first-run profile](docs/adr/0025-first-run-profile.md),
 [the Lambda desktop](docs/adr/0026-lambda-desktop.md),
-[layout persistence](docs/adr/0027-lambda-persistence.md)
-and [versioned layout edits](docs/adr/0028-lambda-edit.md).
+[layout persistence](docs/adr/0027-lambda-persistence.md),
+[versioned layout edits](docs/adr/0028-lambda-edit.md)
+and [setup completion](docs/adr/0029-setup-completion.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -405,6 +410,38 @@ and the retirement of the old file. Compare `guest.edit.layout` with
 `guest.reopen.live_server.layout` and the corresponding settings records.
 The rename uses the application bridge. The test does not automate
 pointer input, complete setup or open an existing user profile.
+
+## Compare setup completion and restart
+
+Use a new pair directory with the Linux application that exports the
+first-run profile accessor. Choose this comparison or the v20 edit
+when packaging. Each starts from the v19 desktop.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --setup-completion
+python3 -B tests/check_live.py --setup-completion "$PAIR" > "$PAIR/completion.json"
+```
+
+1. The first WebView opens the setup wizard and creates a Lambda desk.
+2. A scripted loopback client calls `user:set` with just the name Ada,
+   then `setup:complete`. The running guest writes the profile and
+   replaces the initial setup file. Both files must be private.
+3. A new guest server reacquires the locks and answers `user:get` and
+   `setup:get` from disk. Both replies must match the save responses.
+4. A new WebView receives those two verified replies through the
+   controller. It reopens the original desk without the wizard.
+
+The reference build made 22, 4, 4 and 21 requests to four guest servers.
+Linux matched 47 complete responses byte for byte. For the four profile
+and setup responses, the checker first validates each timestamp against
+its own clock, file and restart. It then substitutes only `updatedAt` or
+`completedAt` before comparing the complete HTTP bytes.
+
+Inspect `guest.setup_save.preferences`, `guest.setup_read.preferences`
+and `guest.reopen.live_server.preferences` for the same two file records.
+The test exercises the application channels directly. It does not click
+through the wizard, modify the assistant or open the everyday profile.
+Other WebView calls outside the signed scenario still receive refusals.
 
 ## Execute a function without the Linux VM
 

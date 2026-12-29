@@ -40,6 +40,10 @@ SETTINGS_PATH = "/state/dimension-settings"
 SETTINGS_LOCK = SETTINGS_PATH + "/settings.lock"
 STORE_PATH = SETTINGS_PATH + "/settings.bin"
 INDEX_SETUP = b'{"showOnStartup":true}\n'
+SETUP_SEED = b'{"showOnStartup":true,"completedAt":null,"assistant":{"name":"Antimatter","personality":""}}\n'
+SAVED_USER = b'{"about":"","name":"Ada","pronouns":"","updatedAt":1700000000001}'
+SAVED_SETUP = (b'{"assistant":{"name":"Antimatter","personality":""},"completedAt":1700000000002,'
+               b'"showOnStartup":false}\n')
 SESSION = ("assets/a-abcdefgh.js", "assets/b-abcdefgh.css")
 CREATE_ERROR = (0, "file.write_bytes_durable: destination already exists")
 UNCERTAIN = (0, "file.write_bytes_durable: publication durability uncertain")
@@ -60,6 +64,7 @@ class StateGrantTests(unittest.TestCase):
         self.state = self.parent / "state"
         self.lock = self.state / ".server.lock"
         self.lambda_desktop = self.lambda_layout = False
+        self.index_setup = INDEX_SETUP
 
     def test_fresh_state_and_task_lock_lifetime(self):
         grant = StateGrant(self.parent, "fresh")
@@ -219,7 +224,7 @@ class StateGrantTests(unittest.TestCase):
             members = list(SESSION)
             if scenario == "live":
                 members.append("assets/font-abcdefgh.ttf")
-            grant.prepare_index(INDEX_SETUP, session=members, fresh_profile=scenario == "live",
+            grant.prepare_index(self.index_setup, session=members, fresh_profile=scenario == "live",
                                 lambda_desktop=self.lambda_desktop, lambda_layout=self.lambda_layout)
             members.clear()
         grant.request(MKDIR, "/state")
@@ -1407,17 +1412,15 @@ class StateGrantTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 _desk_edits(invalid)
 
-    def prepare_edit(self):
-        first, path, data = self.publish_layout(self.desk())
-        self.middle = self.enterContext(ExitStack())
-        grant = self.middle.enter_context(first.reopen(edit=True))
+    def start_live_restart(self, grant, full=False):
         with self.assertRaises(ValueError):
-            grant.prepare_index(INDEX_SETUP, session=SESSION, fresh_profile=True, lambda_desktop=True,
+            grant.prepare_index(self.index_setup, session=SESSION, fresh_profile=True, lambda_desktop=True,
                                 lambda_layout=True)
-        grant.prepare_index(INDEX_SETUP, session=SESSION[:1], fresh_profile=True, lambda_desktop=True,
+        members = (*SESSION, "assets/font-abcdefgh.ttf") if full else SESSION[:1]
+        grant.prepare_index(self.index_setup, session=members, fresh_profile=True, lambda_desktop=True,
                             lambda_layout=True)
         self.settings_token = self.lock_existing_settings(grant)
-        prior = (path.parent / "settings.bin").read_bytes()
+        prior = (self.state / SETTINGS / "settings.bin").read_bytes()
         grant.private_settings(STORE_PATH)
         self.assertEqual(grant.read_settings(STORE_PATH, 262144), prior)
         grant.settings_digest(prior[:-64])
@@ -1427,9 +1430,13 @@ class StateGrantTests(unittest.TestCase):
         self.index_grant(grant)
         grant.index_snapshot("index.html", 2097152)
         self.http_response(grant)
-        self.http_request(grant)
-        grant.index_snapshot(SESSION[0], 2097152)
-        self.http_response(grant)
+        for member in members:
+            self.http_request(grant)
+            grant.index_snapshot(member, 2097152)
+            self.http_response(grant)
+        return prior
+
+    def restore_desk(self, grant, path, data):
         self.http_request(grant, "surface:get")
         grant.settings_lock_held(self.settings_token)
         grant.request(EXISTS, "/state/desktop-surface.json")
@@ -1441,6 +1448,14 @@ class StateGrantTests(unittest.TestCase):
         args = (SETTINGS_PATH, identity(path.parent), path.name, 921600)
         self.assertEqual(grant.read_layout(*args)[0], data)
         self.http_response(grant)
+        return source, args
+
+    def prepare_edit(self):
+        first, path, data = self.publish_layout(self.desk())
+        self.middle = self.enterContext(ExitStack())
+        grant = self.middle.enter_context(first.reopen(edit=True))
+        prior = self.start_live_restart(grant)
+        source, args = self.restore_desk(grant, path, data)
         store, new = self.prepare_commit(self.commit_request(grant, self.desk("Plan")), prior)
         with self.assertRaises(ValueError):
             grant.open_removal(*args)
@@ -1490,6 +1505,211 @@ class StateGrantTests(unittest.TestCase):
             self.assertIsNone(final.edit_layouts)
         with self.assertRaises(ValueError):
             grant.reopen()
+
+    def begin_preferences(self):
+        self.index_setup = SETUP_SEED
+        first, self.desk_path, _ = self.publish_layout(self.desk())
+        self.middle = self.enterContext(ExitStack())
+        grant = self.middle.enter_context(first.reopen(completion=True))
+        self.assertEqual(grant.setup_phase, "save")
+        self.start_live_restart(grant)
+        self.http_request(grant, "user:set")
+        self.assertEqual(grant.request(EXISTS, "/state/user.json"), (0, ""))
+        grant.movie_event("std_time.now")
+        grant.preference_time(1700000000001)
+        return grant
+
+    def read_preference(self, grant, channel, expected):
+        self.http_request(grant, channel)
+        name = channel.split(":")[0] + ".json"
+        path = "/state/" + name
+        self.assertEqual(grant.request(EXISTS, path), (1, ""))
+        self.assertEqual(grant.request("file.is_private_regular_file", path), (1, ""))
+        stamp = (self.state / name).stat().st_mtime_ns // 1_000_000
+        self.assertEqual(grant.preference_snapshot(name, 32768), (expected, stamp, ""))
+
+    def begin_completion(self, grant=None):
+        if grant is None:
+            grant = self.begin_preferences()
+        self.assertEqual(grant.write_preference("/state/user.json", SAVED_USER, True), (1, ""))
+        self.assertEqual(grant.preference_response("user:set"), b'{"ok":true,"result":' + SAVED_USER + b'}')
+        self.http_response(grant)
+        self.read_preference(grant, "setup:complete", SETUP_SEED)
+        grant.movie_event("std_time.now")
+        grant.preference_time(1700000000002)
+        root = identity(self.state)
+        self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
+        self.assertEqual(grant.catalog(PROBE, "/state", root, "setup.json"), "file")
+        grant.check_setup_target("/state", root, "setup.json", 32768)
+        seed, modified, revision = grant.preference_snapshot("setup.json", 32768, versioned=True)
+        self.assertEqual(seed, SETUP_SEED)
+        self.assertEqual(modified, (self.state / "setup.json").stat().st_mtime_ns // 1_000_000)
+        self.assertRegex(revision, "^[0-9a-f]{64}$")
+        return grant, (sha256(seed).hexdigest(), revision)
+
+    def finish_completion(self):
+        grant = self.begin_preferences()
+        with patch("os.write", wraps=os.write) as writes:
+            grant, previous = self.begin_completion(grant)
+            revision = grant.replace_setup(SAVED_SETUP, previous)
+        self.assertEqual([call.args[1] for call in writes.call_args_list], [SAVED_USER, SAVED_SETUP])
+        self.assertRegex(revision, "^[0-9a-f]{64}$")
+        self.assertNotEqual(revision, previous[1])
+        self.assertEqual(grant.preference_response("setup:complete"),
+                         b'{"ok":true,"result":' + SAVED_SETUP[:-1] + b'}')
+        with self.assertRaises(ValueError):
+            grant.replace_setup(SAVED_SETUP, previous)
+        self.http_response(grant)
+        self.assertEqual(grant.layout_evidence()["version"], 1)
+        self.settings = grant.settings_evidence()
+        self.preferences = grant.preferences_evidence()
+        self.middle.close()
+        self.assertFalse(grant.settings_locked)
+        return grant
+
+    def test_completion_preserves_desk_and_reads_both_private_files_without_rewriting(self):
+        grant = self.finish_completion()
+        records = (("user", SAVED_USER), ("setup", SAVED_SETUP))
+        for key, body in records:
+            path = self.state / (key + ".json")
+            info = path.stat()
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            self.assertEqual(self.preferences[key], dict(bytes=len(body), mode=0o600, value=json.loads(body),
+                             sha256=sha256(body).hexdigest(), modified_ms=info.st_mtime_ns // 1_000_000))
+        self.assertFalse(list(self.state.glob(".setup-*")))
+        with patch("os.write", side_effect=AssertionError("unexpected restart write")):
+            with grant.reopen() as reader:
+                self.assertEqual(reader.setup_phase, "read")
+                self.start_live_restart(reader)
+                with self.assertRaises(ValueError):
+                    reader.write_preference("/state/user.json", SAVED_USER, True)
+                with self.assertRaises(ValueError):
+                    reader.preference_snapshot("setup.json", 32768, versioned=True)
+                for name, limit in (("../user.json", 32768), ("setup.json", 32769), ("user.json", 32768.0)):
+                    with self.assertRaises(ValueError):
+                        reader.preference_snapshot(name, limit)
+                for key, body in records:
+                    channel = key + ":get"
+                    self.read_preference(reader, channel, body)
+                    reply = reader.preference_response(channel)
+                    self.assertEqual(reply, b'{"ok":true,"result":' + body.removesuffix(b"\n") + b'}')
+                    reader.readback[channel] = reply
+                    self.http_response(reader)
+                self.assertEqual(reader.settings_evidence(), self.settings)
+                self.assertEqual(reader.preferences_evidence(), self.preferences)
+            with reader.reopen() as final:
+                self.assertEqual(final.setup_phase, "complete")
+                self.assertEqual(final.readback, reader.readback)
+                self.start_live_restart(final, full=True)
+                self.restore_desk(final, self.desk_path, self.desk())
+                self.assertEqual(final.settings_evidence(), self.settings)
+                self.assertEqual(final.preferences_evidence(), self.preferences)
+            with self.assertRaises(ValueError):
+                final.reopen()
+
+    def test_completion_requires_both_verified_readback_replies(self):
+        with self.finish_completion().reopen() as reader:
+            self.start_live_restart(reader)
+            for channel, body in (("user:get", SAVED_USER), ("setup:get", SAVED_SETUP)):
+                self.read_preference(reader, channel, body)
+                if channel == "user:get":
+                    reader.readback[channel] = reader.preference_response(channel)
+                self.http_response(reader)
+            reader.settings_evidence()
+        with self.assertRaises(ValueError):
+            reader.reopen()
+
+    def test_only_the_signed_user_edit_can_precede_completion(self):
+        grant = self.begin_preferences()
+        path = "/state/user.json"
+        for target, body, replace in ((path, SAVED_USER.replace(b"Ada", b"Ann"), True),
+                                      (path, SAVED_USER.replace(b'""', b'"x"'), True),
+                                      (path, SAVED_USER.replace(b"001}", b"002}"), True),
+                                      (path, SAVED_USER, False), (path, SAVED_USER, 1),
+                                      ("/state/setup.json", SAVED_USER, True)):
+            with self.subTest(target=target, body=body, replace=replace), self.assertRaises(ValueError):
+                grant.write_preference(target, body, replace)
+        self.assertFalse((self.state / "user.json").exists())
+        self.assertEqual(grant.write_preference(path, SAVED_USER, True), (1, ""))
+        self.http_response(grant)
+        with self.assertRaises(ValueError):
+            grant.preferences_evidence()
+        with self.assertRaises(ValueError):
+            grant.settings_evidence()
+        self.middle.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+        self.assertEqual((self.state / "setup.json").read_bytes(), SETUP_SEED)
+
+    def test_completion_refuses_wrong_target_or_changed_setup_fields(self):
+        grant, previous = self.begin_completion()
+        root = identity(self.state)
+        for target in (("/other", root, "setup.json", 32768), ("/state", "1:2", "setup.json", 32768),
+                       ("/state", root, "user.json", 32768), ("/state", root, "setup.json", 32769)):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                grant.check_setup_target(*target)
+        for wrong in (SAVED_SETUP[:-1], SAVED_SETUP.replace(b"false", b"true"),
+                      SAVED_SETUP.replace(b"002,", b"001,"), SAVED_SETUP.replace(b"Antimatter", b"Other")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                grant.replace_setup(wrong, previous)
+        self.assertEqual((self.state / "setup.json").read_bytes(), SETUP_SEED)
+        self.assertFalse(list(self.state.glob(".setup-*")))
+
+    def refuse_setup_version(self, index):
+        grant, previous = self.begin_completion()
+        changed = list(previous)
+        changed[index] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "changed setup version"):
+            grant.replace_setup(SAVED_SETUP, tuple(changed))
+        with self.assertRaises(ValueError):
+            grant.replace_setup(SAVED_SETUP, previous)
+        self.assertEqual((self.state / "setup.json").read_bytes(), SETUP_SEED)
+        self.middle.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_completion_refuses_stale_setup_revision(self):
+        self.refuse_setup_version(1)
+
+    def test_completion_refuses_wrong_setup_digest(self):
+        self.refuse_setup_version(0)
+
+    def test_partial_setup_write_keeps_old_file_and_cannot_restart(self):
+        grant, previous = self.begin_completion()
+        with patch("os.write", return_value=len(SAVED_SETUP) - 1), self.assertRaises(ValueError):
+            grant.replace_setup(SAVED_SETUP, previous)
+        self.assertEqual((self.state / "setup.json").read_bytes(), SETUP_SEED)
+        self.middle.close()
+        with self.assertRaises(ValueError):
+            grant.reopen()
+
+    def test_changed_setup_generation_after_snapshot_refuses_publication(self):
+        grant, previous = self.begin_completion()
+        setup = self.state / "setup.json"
+        info = setup.stat()
+        os.utime(setup, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+        with patch("os.write", side_effect=AssertionError("unexpected staging write")), self.assertRaises(ValueError):
+            grant.replace_setup(SAVED_SETUP, previous)
+        self.assertEqual(setup.read_bytes(), SETUP_SEED)
+
+    def test_replacing_user_with_identical_bytes_between_launches_is_refused(self):
+        grant = self.finish_completion()
+        user = self.state / "user.json"
+        user.rename(self.state / "old-user")
+        user.touch(mode=0o600)
+        user.write_bytes(SAVED_USER)
+        with self.assertRaises(ValueError), grant.reopen():
+            pass
+
+    def test_setup_generation_is_rechecked_even_when_its_bytes_match(self):
+        grant = self.finish_completion()
+        path = self.state / "setup.json"
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 10**9))
+        with grant.reopen() as reader, self.assertRaisesRegex(ValueError, "setup fixture changed"):
+            reader.prepare_index(SETUP_SEED, session=SESSION[:1], fresh_profile=True,
+                                 lambda_desktop=True, lambda_layout=True)
 
     def test_interrupted_edit_keeps_the_first_reference_and_cannot_remove_its_blob(self):
         grant, store, old, new, _, args = self.prepare_edit()

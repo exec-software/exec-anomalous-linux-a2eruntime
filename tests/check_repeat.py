@@ -14,8 +14,9 @@ import subprocess
 import sys
 import tempfile
 
-from repeat_linux import (COMMIT, COMMITTED, CONFLICT, EDITED, OPEN_LAYOUT, SURFACE_BODIES, SURFACE_FILES,
-                          check_linux, edited_layout, layout_evidence, layout_store, read_renderer, reopened_body)
+from repeat_linux import (COMMIT, COMMITTED, COMPLETION, CONFLICT, EDITED, OPEN_LAYOUT, SURFACE_BODIES,
+                          SURFACE_FILES, check_linux, edited_layout, layout_evidence, layout_store,
+                          preference_body, preference_bytes, read_renderer, reopened_body)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a2e import reliquary
@@ -61,13 +62,61 @@ def received_layout(events):
     return commits[0]
 
 
+def check_preferences(records, setup):
+    """Bind the only two variable application values to the exact private file bytes."""
+    require(type(records) is dict and set(records) == {"user", "setup"}
+            and all(type(r) is dict and type(r.get("value")) is dict for r in records.values()),
+            "missing preference records")
+    user = records["user"]["value"].get("updatedAt")
+    completed = records["setup"]["value"].get("completedAt")
+    require(type(user) is int and type(completed) is int and 0 < user <= completed, "incorrect preference clocks")
+    expected = {"user": dict(about="", name="Ada", pronouns="", updatedAt=user),
+                "setup": dict(json.loads(setup), completedAt=completed, showOnStartup=False)}
+    for kind, value in expected.items():
+        data = preference_bytes(value) + (b"\n" if kind == "setup" else b"")
+        modified = records[kind].get("modified_ms")
+        record = dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600, value=value, modified_ms=modified)
+        require(type(modified) is int and modified > 0 and len(data) <= 768
+                and reliquary.canonical(record) == reliquary.canonical(records[kind]), "wrong saved " + kind)
+
+
+def timed_response(linux, channel, records, guest):
+    """Keep the Linux wire header, replacing only one validated application timestamp in its JSON."""
+    kind = channel.split(":")[0]
+    field = "updatedAt" if kind == "user" else "completedAt"
+    value = records[kind]["value"]
+    stamp = value[field]
+    start, end = linux["start_ms"], linux["end_ms"]
+    require(type(start) is int and type(end) is int and 0 < start <= end and stamp <= end
+            and (stamp <= start if channel in COMPLETION["setup_read"] else start <= stamp),
+            "Linux preference clock out of range")
+    header = linux["header"].encode("ascii")
+    body = preference_body(value)
+    require(header.startswith(b"HTTP/1.1 200 OK\r\n") and header.endswith(b"\r\n\r\n")
+            and header.count(b"\r\n\r\n") == 1 and b"Content-Length: " + str(len(body)).encode() + b"\r\n" in header
+            and linux["response_bytes"] == len(header + body) and linux["body_bytes"] == len(body)
+            and linux["response_sha256"] == sha256(header + body).hexdigest()
+            and linux["body_sha256"] == sha256(body).hexdigest()
+            and reliquary.canonical(linux["value"]) == reliquary.canonical(value), "wrong Linux preference response")
+    translated = dict(value, **{field: guest[kind]["value"][field]})
+    current = preference_body(translated)
+    require(len(current) == len(body) and current == preference_body(guest[kind]["value"]),
+            "preference replies differ beyond their timestamps")
+    return dict(linux, value=translated, response_sha256=sha256(header + current).hexdigest(),
+                body_sha256=sha256(current).hexdigest())
+
+
 def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, layout=None, reopen=False,
-                    edit=False, version=1):
+                    edit=False, version=1, completion=None, preferences=None):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     port = reference["port"]
     requests = [(asset, index)] if index is not None else [(None, None)] * 2
     if assets is not None:
         requests.extend(assets.items())
+    if completion in COMPLETION:
+        require(reopen and len(requests) == 2 and not edit, "invalid setup session")
+        for channel in COMPLETION[completion]:
+            requests.append((channel, preference_body(preferences[channel.split(":")[0]]["value"])))
     if edit:
         require(reopen and layout is not None and version == 1 and len(requests) == 2, "invalid edit session")
         requests.extend([("surface:get", SURFACE_BODIES["surface:get"]), (OPEN_LAYOUT, reopened_body(layout)),
@@ -93,10 +142,16 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
     step("watch", 1, listener, 1)
     endpoints = set()
     for i, (peer, linux, (name, body)) in enumerate(zip(handles[1:], reference["exchanges"], requests, strict=True)):
-        if name in SURFACE_BODIES or name == COMMIT:
+        timed = name in COMPLETION.get(completion, ())
+        if timed or name in SURFACE_BODIES or name == COMMIT:
             payload = '{"channel":"' + name + '","args":[]}'
             read_back = reopen and name == OPEN_LAYOUT
-            if name == COMMIT:
+            if timed:
+                if name == "user:set":
+                    payload = '{"channel":"user:set","args":[{"name":"Ada"}]}'
+                expected_body = body
+                linux = timed_response(linux, name, reference["preferences"], preferences)
+            elif name == COMMIT:
                 require(layout is not None and (edit or not reopen), "unexpected commit or missing layout")
                 stale = edit and i == clients - 1
                 values = edited_layout(layout, stale=stale) if edit else layout
@@ -152,7 +207,7 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
                 f"network operation {index + 1} differs from {wanted['operation']}")
 
 
-def check_settings(run, scenario, settings, *, layout=None, reopen=False, edit=False, version=1):
+def check_settings(run, scenario, settings, *, layout=None, reopen=False, edit=False, version=1, completion=None):
     store = run["settings"]
     original = layout_store(layout, version) if layout is not None else MIGRATION_STORE
     target = layout_store(edited_layout(layout), 2) if edit else original
@@ -163,7 +218,8 @@ def check_settings(run, scenario, settings, *, layout=None, reopen=False, edit=F
     initial = dict(path=path, error="", bytes=len(INITIAL_STORE), sha256=settings["create_sha256"])
     migrated = dict(path=path, error="", bytes=len(MIGRATION_STORE), sha256=settings["replace_sha256"])
     write, read = "file.write_bytes_durable", "file.read_regular_bytes"
-    events = [row for row in run["services"] if row["operation"] == write
+    events = [row for row in run["services"]
+              if (row["operation"] == write and not (completion == "setup_save" and row["path"] == "/state/user.json"))
               or (row["operation"] == read and row["path"] == path)]
     if reopen:
         require(layout is not None and scenario == "live", "unexpected Lambda restart")
@@ -189,8 +245,8 @@ def check_settings(run, scenario, settings, *, layout=None, reopen=False, edit=F
                  expected[0], digest_event(original[:-64]), digest_event(original)]
         require(offset > 0 and reliquary.canonical(run["services"][offset-1:offset+3]) == reliquary.canonical(proof),
                 "incorrect reopened settings checksums")
-        if edit or version == 2:
-            # Both v20 restarts must acquire the setting lock before loading the prior store.
+        if edit or version == 2 or completion:
+            # Later restarts must acquire the setting lock before loading the prior store.
             services = run["services"]
             begin = next((i for i, row in enumerate(services) if row["operation"] == "net.wait"), None)
             require(begin is not None and offset >= 2, "missing settings lock or HTTP phase")
@@ -208,7 +264,7 @@ def check_settings(run, scenario, settings, *, layout=None, reopen=False, edit=F
                     "incorrect restart lock probes or state root digests")
 
 
-def check_launch(run, scenario, receipt, report, *, layout=None, reopen=False, edit=False, version=1):
+def check_launch(run, scenario, receipt, report, *, layout=None, reopen=False, edit=False, version=1, completion=None):
     policy = report["linux_probe"]
     family = scenario.removesuffix("-reopen")
     require(family in ("repeat", "index", "asset", "session", "live") and scenario in policy[family]["fixtures"],
@@ -228,6 +284,8 @@ def check_launch(run, scenario, receipt, report, *, layout=None, reopen=False, e
     usage = dict(step_limit=run["steps"], call_limit=run["calls"], clock_limit=len(samples))
     if family in ("session", "live"):
         members = [signed["edit"]["member"]] if edit else signed["members"]
+        if completion in COMPLETION:
+            members = [signed["completion"]["member"]]
         require(run["members"] == members and "asset" not in run, "wrong renderer session selection")
         usage.update(service_limit=len(run["services"]), text_limit=run["text_bytes"], cell_limit=run["cells_used"])
     for key, value in usage.items():
@@ -241,13 +299,16 @@ def check_launch(run, scenario, receipt, report, *, layout=None, reopen=False, e
                 and reliquary.canonical(run["layout"]) ==
                 reliquary.canonical(dict(published, modified_ms=modified)),
                 "wrong guest layout publication")
-        if edit:
+        if completion in COMPLETION:
+            clients = signed["completion"]["clients"]
+        elif edit:
             clients = signed["edit"]["clients"]
         elif reopen:
             clients = signed["layout"]["reopen"]["clients"]
     else:
         require(layout is None and "layout" not in run and not reopen, "unexpected guest layout")
-    check_settings(run, scenario, policy["settings"], layout=layout, reopen=reopen, edit=edit, version=version)
+    check_settings(run, scenario, policy["settings"], layout=layout, reopen=reopen,
+                   edit=edit, version=version, completion=completion)
     return network(run, clients)
 
 
@@ -291,7 +352,40 @@ def layout_events(layout, held, *, modified_ms=None, previous=None):
     return events
 
 
-def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=False):
+def preference_events(channel, records, seed, root, actual):
+    """Rebuild the exact state operations expected between a request and its reply."""
+    kind = channel.split(":")[0]
+    path = "/state/" + kind + ".json"
+    record = records[kind]
+    exists = dict(operation="file.exists", path=path, value=int(channel != "user:set"), error="")
+    if channel == "user:set":
+        return [exists, dict(operation="std_time.now", value=record["value"]["updatedAt"], error=""),
+                dict(operation="file.write_bytes_durable", path=path, replace=True, value=1, error="",
+                     bytes=record["bytes"], sha256=record["sha256"])]
+    snapshot = dict(operation="file.read_rooted_snapshot", path=path, limit=32768, error="",
+                    bytes=record["bytes"], sha256=record["sha256"], modified_ms=record["modified_ms"])
+    expected = [exists, dict(operation="file.is_private_regular_file", path=path, value=1, error=""), snapshot]
+    if channel == "setup:complete":
+        require(len(actual) >= 8, "truncated setup publication")
+        modified = actual[2].get("modified_ms")
+        old, new = actual[6].get("revision"), actual[7].get("revision")
+        require(type(modified) is int and modified > 0 and old != new
+                and all(type(rev) is str and re.fullmatch("[0-9a-f]{64}", rev) for rev in (old, new)),
+                "invalid setup file revisions")
+        snapshot.update(bytes=len(seed), sha256=sha256(seed).hexdigest(), modified_ms=modified)
+        expected.extend([
+            dict(operation="std_time.now", value=record["value"]["completedAt"], error=""),
+            root, dict(operation="file.probe_verified_rooted_path", path=path, value="file", error=""),
+            dict(snapshot, operation="file.read_versioned_rooted_snapshot", revision=old),
+            dict(operation="file.replace_versioned_owned_rooted_file", path=path, limit=32768, error="",
+                 bytes=record["bytes"], sha256=record["sha256"], previous_sha256=snapshot["sha256"],
+                 previous_revision=old, revision=new),
+        ])
+    return expected
+
+
+def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=False,
+                          completion=None, preferences=None, seed=None):
     """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
     begin = next((i for i, row in enumerate(events) if row["operation"] == "net.wait"), None)
     require(begin is not None, "missing guest HTTP phase")
@@ -308,6 +402,12 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
     if modified_ms is not None:
         require(type(modified_ms) is int and modified_ms > 0 and layout is not None, "invalid layout restart")
         missing = missing[:1]  # The versioned settings reference supersedes the legacy layout file.
+    if completion in COMPLETION:
+        missing = []
+    require(not any(row.get("path") in ("/state/user.json", "/state/setup.json") or
+                    row["operation"] in ("file.read_versioned_rooted_snapshot",
+                                         "file.replace_versioned_owned_rooted_file")
+                    for row in events[:begin]), "preference access before HTTP")
     probes = [row for row in events if row.get("path") in SURFACE_FILES]
     require(reliquary.canonical(probes) == reliquary.canonical(missing), "unexpected Lambda file access")
     clock = "std_time.now"
@@ -320,9 +420,11 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
         reads = ["file.read_rooted_snapshot"]
         if name == "index.html":
             reads[:0] = ["file.inspect_rooted_directory", "file.probe_verified_rooted_path"]
-        elif name in SURFACE_BODIES or name == COMMIT:
+        elif name in SURFACE_BODIES or name == COMMIT or name in COMPLETION.get(completion, ()):
             offset = cursor + len(request)
-            if name == COMMIT and edit:
+            if name in COMPLETION.get(completion, ()):
+                expected = preference_events(name, preferences, seed, events[begin+len(request)], events[offset:])
+            elif name == COMMIT and edit:
                 # The stale request can only check the current setting, with no I/O or publication.
                 expected = [held] if i == len(order) - 1 else layout_events(edited_layout(layout), held, previous=layout)
             elif name == COMMIT or (name == OPEN_LAYOUT and modified_ms is not None):
@@ -343,7 +445,8 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
                     and type(row["value"]) is int and row["value"] > 0, "invalid HTTP wall clock")
 
 
-def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout=None, reopen=False, edit_ms=None):
+def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout=None, reopen=False,
+                   edit_ms=None, completion=None):
     """Bind each read to its response and the one seeded setup decision."""
     require(run["setup"] == dict(bytes=len(setup), sha256=sha256(setup).hexdigest()), "wrong setup seed")
     snapshot = policy["snapshot"]
@@ -357,7 +460,15 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
         static = assets
         clients = policy["layout"]["reopen"]["clients"] if reopen else policy["clients"]
         members = policy["members"]
-        if edit_ms is not None:
+        if completion in COMPLETION:
+            members = [policy["completion"]["member"]]
+            order = ["index.html", *members, *COMPLETION[completion]]
+            require(reopen and list(static) == members and run.get("order") == order
+                    and len(sends) == len(order) == policy["completion"]["clients"], "wrong preference order")
+            check_lambda_services(events, order, completion=completion, preferences=run["preferences"], seed=setup)
+            sends = sends[:2]
+            clients = 2
+        elif edit_ms is not None:
             members = [policy["edit"]["member"]]
             order = ["index.html", *members, *SURFACE_BODIES, COMMIT, COMMIT]
             require(reopen and list(static) == members and run.get("order") == order
@@ -378,7 +489,8 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
         require(asset is None and names == members and len(assets) + 1 == clients,
                 "wrong session sequence")
         requests.extend(static.items())
-    positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"]
+    positions = [i for i, row in enumerate(events) if row["operation"] == "file.read_rooted_snapshot"
+                 and (completion not in COMPLETION or row.get("path", "").startswith("/renderer/"))]
     require(len(positions) == len(requests) and sends == [i + 2 for i in positions],
             "expected one renderer snapshot per response")
     for i, (name, body) in zip(positions, requests, strict=True):
@@ -398,7 +510,8 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
     require(len(roots) >= 2 and all(row == root for row in roots) and not root["error"]
             and re.fullmatch(r"[0-9]+:[0-9]+", root["value"]), "missing or changed setup root")
     decision = dict(operation="file.probe_verified_rooted_path", path=policy["setup"]["path"], value="file", error="")
-    require(events[pos-1] == decision and [row for row in events if row.get("path") == decision["path"]] == [decision],
+    startup = events[:sends[-1]] if completion in COMPLETION else events
+    require(events[pos-1] == decision and [row for row in startup if row.get("path") == decision["path"]] == [decision],
             "wrong setup decision")
     return root["value"]
 
@@ -428,7 +541,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     require(policy["schema"] in ("a2e.linux.probe.v12", "a2e.linux.probe.v13",
                                  "a2e.linux.probe.v14", "a2e.linux.probe.v15", "a2e.linux.probe.v16",
                                  "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
-                                 "a2e.linux.probe.v20"),
+                                 "a2e.linux.probe.v20", "a2e.linux.probe.v21"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Linux HTTP control checks without a release or network access."""
 
+from copy import deepcopy
 from hashlib import sha256
 import json
 import os
@@ -57,6 +58,85 @@ class LinuxRendererTests(unittest.TestCase):
             self.client.recv.side_effect = [invalid, b""]
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 linux._bridge(45678, "user:get")
+
+    def test_completion_binds_saved_bytes_and_wall_clock_to_both_http_reads(self):
+        state = self.root / "state"
+        state.mkdir()
+        seed = b'{"assistant":{"name":"Atoma"},"completedAt":null,"showOnStartup":true}\n'
+        files = {"user": b'{"about":"","name":"Ada","pronouns":"","updatedAt":110}',
+                 "setup": b'{"assistant":{"name":"Atoma"},"completedAt":120,"showOnStartup":false}\n'}
+        records = {}
+        for kind, data in files.items():
+            path = state / (kind + ".json")
+            path.touch(mode=0o600)
+            path.write_bytes(data)
+            records[kind] = linux._preference(self.root, kind)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                linux._preference(self.root, kind)
+            path.chmod(0o600)
+            for wrong in (data.rstrip() + (b"\n" if kind == "user" else b""), data + b" ", b"x" * 769):
+                path.write_bytes(wrong)
+                with self.assertRaises(ValueError):
+                    linux._preference(self.root, kind)
+            path.write_bytes(data)
+        check_repeat.check_preferences(records, seed)
+        guest = deepcopy(records)
+        for kind, stamp in (("user", "updatedAt"), ("setup", "completedAt")):
+            guest[kind]["value"][stamp] += 200
+            guest[kind]["sha256"] = sha256(files[kind].replace(b":1", b":3")).hexdigest()
+            for key in records[kind]:
+                bad = deepcopy(records)
+                bad[kind][key] = None
+                with self.subTest(kind=kind, key=key), self.assertRaises(ValueError):
+                    check_repeat.check_preferences(bad, seed)
+        check_repeat.check_preferences(guest, seed)
+        clock = self.enterContext(patch.object(linux.time, "time_ns"))
+        for step, channels in linux.COMPLETION.items():
+            for channel in channels:
+                kind = channel.split(":")[0]
+                body = b'{"ok":true,"result":' + files[kind].rstrip() + b'}'
+                head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n")
+                self.client.recv.side_effect = [head, body, b""]
+                clock.side_effect = [(100 if step == "setup_save" else 130) * 10**6, 140 * 10**6]
+                row = linux._preference_exchange(self.root, 45678, channel)
+                sent = self.client.sendall.call_args.args[0]
+                args = b'[{"name":"Ada"}]' if channel == "user:set" else b'[]'
+                self.assertTrue(sent.endswith(b'{"channel":"' + channel.encode() + b'","args":' + args + b'}'))
+                translated = check_repeat.timed_response(row, channel, records, guest)
+                self.assertEqual(translated["response_sha256"], sha256(head + body.replace(b":1", b":3")).hexdigest())
+                self.assertEqual(row["response_sha256"], sha256(head + body).hexdigest())
+                for change in (dict(header=row["header"].replace("json", "text")), dict(value={}),
+                               dict(body_sha256="wrong"), dict(response_sha256="wrong"), dict(end_ms=109),
+                               dict(start_ms=121 if step == "setup_save" else 109)):
+                    with self.subTest(change=change, channel=channel), self.assertRaises(ValueError):
+                        check_repeat.timed_response(row | change, channel, records, guest)
+                bad = deepcopy(guest)
+                bad[kind]["value"]["extra"] = 1
+                with self.assertRaises(ValueError):
+                    check_repeat.timed_response(row, channel, records, bad)
+
+    def test_preference_publication_requires_the_initial_snapshot_and_a_new_revision(self):
+        seed = b'{"showOnStartup":true}\n'
+        prefs = dict(setup=dict(bytes=40, sha256="hash", modified_ms=235, value=dict(completedAt=234)))
+        root = dict(operation="file.inspect_rooted_directory", value="123:4", path="/state", error="")
+        actual = [{}, {}, dict(modified_ms=100), {}, {}, {}, dict(revision="a"*64), dict(revision="b"*64)]
+
+        def build(rows):
+            return check_repeat.preference_events("setup:complete", prefs, seed, root, rows)
+
+        rows = build(actual)
+        self.assertEqual(rows[2]["sha256"], sha256(seed).hexdigest())
+        self.assertEqual(rows[2]["modified_ms"], rows[6]["modified_ms"])
+        self.assertEqual(rows[3], dict(operation="std_time.now", value=234, error=""))
+        self.assertEqual(rows[6]["revision"], rows[7]["previous_revision"])
+        self.assertEqual(rows[6]["sha256"], rows[7]["previous_sha256"])
+        self.assertEqual(rows[7]["sha256"], "hash")
+        for i, change in ((2, dict(modified_ms=False)), (6, dict(revision="g"*64)),
+                          (7, dict(revision="a"*64)), (7, dict(revision="b"*63))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build(rows[:i] + [rows[i] | change] + rows[i+1:])
 
     def test_surface_posts_have_canonical_http_and_complete_response_digests(self):
         for channel, body in (("surface:get", b'{"ok":true,"result":"lambda"}'),
@@ -601,9 +681,13 @@ class RendererSessionTests(unittest.TestCase):
             events.extend([clock] * 5)
 
         check_repeat.check_lambda_services(events, order)
-        for operation in ("file.create_verified_rooted_file", "file.read_verified_rooted_snapshot_with_permissions"):
+        for operation in ("file.create_verified_rooted_file", "file.read_verified_rooted_snapshot_with_permissions",
+                          "file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"):
             with self.assertRaises(ValueError):
                 check_repeat.check_lambda_services([dict(operation=operation), *events], order)
+        for path in ("/state/user.json", "/state/setup.json"):
+            with self.assertRaisesRegex(ValueError, "preference access before HTTP"):
+                check_repeat.check_lambda_services([dict(operation="file.exists", path=path), *events], order)
         i = events.index(held)
         for at, changed in ((0, dict(acquire, value=13)), (i, dict(held, handle=13)), (i, dict(held, value=True)),
                             (i+1, dict(events[i+1], value=1)), (i+1, dict(events[i+1], path=paths[order[-1]])),

@@ -112,10 +112,15 @@ All 43 HTTP responses matched the same two launches on Linux.
 [ADR 0028](docs/adr/0028-lambda-edit.md) covers v20. A scripted client
 renames that desk and submits a stale alternative. The server retires
 the obsolete file after publishing version 2. A new guest WebView
-loads the accepted edit. All 49 HTTP responses matched Linux. Next,
-exercise the first setup change through the running server and check
-the saved result on restart. Keep event streaming and existing-profile
-access separate. Retain the smoke test, mixed run and hosted workflow.
+loads the accepted edit. All 49 HTTP responses matched Linux.
+[ADR 0029](docs/adr/0029-setup-completion.md) covers v21. The guest
+saves Ada, marks setup complete and reads both records under new locks.
+The reopened WebView receives those responses and skips the wizard.
+Of 51 responses, 47 matched Linux exactly and four matched after
+checking and normalizing the two application timestamps. Next, test
+an edit to the saved profile that preserves fields omitted from the
+patch. Keep event streaming and existing-profile access separate.
+Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains
 

@@ -36,7 +36,9 @@ def _bridge_request(channel, port, layout=None, *, version=0):
         if version not in (0, 1):
             raise ValueError("unexpected commit version")
         body = b'{"channel":"surface:commit-layout","args":[' + layout + b',%d]}' % version
-    elif channel in _SURFACE and layout is None:
+    elif channel == "user:set" and layout is None:
+        body = b'{"channel":"user:set","args":[{"name":"Ada"}]}'
+    elif channel in (*_SURFACE, "setup:complete", "user:get", "setup:get") and layout is None:
         body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
     else:
         raise ValueError("unsupported live guest channel")
@@ -96,6 +98,47 @@ class EditListener(HealthListener):
         if self.bridge_call:
             _check_json(data)
         return super()._validate_response(data, expected)
+
+
+class SetupListener(HealthListener):
+    """Run two signed POSTs after loading the index and one real asset."""
+
+    live = True
+    layout = bridge_call = None
+
+    def __init__(self, reservation, files, state, policy):
+        self.state = state
+        member = policy["member"]
+        self.names = ["index.html", member, *policy[state.setup_phase]]
+        self.slot = 0
+        super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
+        self._remaining = len(self.names)
+
+    @property
+    def port(self):
+        return self._endpoint[1]
+
+    def _advance(self):
+        self.slot += 1
+        if self.slot == 1:
+            return super()._advance()
+        self.asset, self.index = None, b""
+        self.bridge_call = self.names[self.slot]
+        self._request = _bridge_request(self.bridge_call, self.port)
+        if len(self._request) > 256:
+            raise ValueError("oversized setup request")
+
+    def _response_limit(self):
+        return 1024 if self.bridge_call else super()._response_limit()
+
+    def _validate_response(self, data, expected):
+        if not self.bridge_call:
+            return super()._validate_response(data, expected)
+        _check_json(data)
+        size = super()._validate_response(data, self.state.preference_response(self.bridge_call))
+        if self.state.setup_phase == "read":
+            self.state.readback[self.bridge_call] = bytes(data.partition(b"\r\n\r\n")[2])
+        return size
 
 
 class LiveListener(HealthListener):
@@ -207,7 +250,7 @@ class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
-                 lambda_layout=False, restored_layout=None, layout_version=1):
+                 lambda_layout=False, restored_layout=None, layout_version=1, readback=None):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -217,6 +260,12 @@ class LiveRenderer(Renderer):
                     type(value["updatedAt"]) is not int):
                 raise ValueError("unexpected first-run profile")
             self._profile = json.dumps({"ok": True, "result": value}, separators=(",", ":")).encode()
+        self._completed = readback is not None
+        if self._completed:
+            if (restored_layout is None or not self._profile or set(readback) != {"setup:get", "user:get"}
+                    or json.loads(readback["setup:get"])["result"]["showOnStartup"] is not False):
+                raise ValueError("missing completed profile")
+            self._setup, self._profile = readback["setup:get"], readback["user:get"]
         if restored_layout is not None and (not lambda_layout or not 0 < len(restored_layout) <= 3072):
             raise ValueError("invalid reopened layout")
         self._version = layout_version
@@ -309,8 +358,15 @@ class LiveRenderer(Renderer):
     def receipt(self):
         record = super().receipt()
         if self._profile is not None:
-            if not self._profile_requests or not self.server or self.server.get("user_json_absent") is not True:
-                raise ValueError("missing fresh profile evidence")
+            if (not self.server or not self._profile_requests or
+                    self.server.get("user_json_absent") is not (not self._completed)):
+                raise ValueError("missing saved profile evidence" if self._completed else "missing fresh profile evidence")
+            if self._completed:
+                for kind, body in (("setup", self._setup), ("user", self._profile)):
+                    evidence = self.server.get("preferences", {}).get(kind, {})
+                    encoded = body[len(b'{"ok":true,"result":'):-1] + (b"\n" if kind == "setup" else b"")
+                    if evidence.get("sha256") != sha256(encoded).hexdigest():
+                        raise ValueError("saved profile differs from WebView bridge")
             record.update(profile_requests=self._profile_requests, bridge_sha256=dict(self._bridge_sha256))
         if (self._guest_channels and self.server.get("surface_files_absent") !=
                 ["/state/desktop-surface.json", "/state/lambda-layout.json"]):

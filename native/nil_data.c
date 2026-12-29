@@ -14,18 +14,23 @@ typedef struct {
     const Span *member;
     const Span *assignment;
     const char *error;
-    uint32_t item_cap, total, count, optional_at;
+    uint32_t item_cap, total, count, action;
     int64_t limit;
 } Parser;
 
-static int equal(Span s, const char *literal) {
-    uint32_t i = 0;
-    while (literal[i]) {
-        if (i == s.n || s.p[i] != (uint8_t)literal[i]) return 0;
-        ++i;
-    }
-    return i == s.n;
-}
+/* Decode once. The bounded_json subset is deliberately smaller than the
+ * ordinary NILData surface. The SDK only exposes key without a budget prefix. */
+enum Action {
+    ARRAY_ITEMS, OPTIONAL_AT, FROM_JSON, OPTIONAL_GET, KIND, SET, SIZE,
+    KEY, TO_JSON, HAS, GET, TEXT, BOOLEAN, NUMBER, FLAG, INTEGER, STRING, NULL_VALUE, OBJECT, ARRAY
+};
+static const char *const actions[] = {
+    [ARRAY_ITEMS]="array_items", [OPTIONAL_AT]="optional_at", [FROM_JSON]="from_json",
+    [OPTIONAL_GET]="optional_get", [KIND]="kind", [SET]="set", [SIZE]="size",
+    [KEY]="key", [TO_JSON]="to_json", [HAS]="has", [GET]="get", [TEXT]="text",
+    [BOOLEAN]="boolean", [NUMBER]="number", [FLAG]="flag", [INTEGER]="integer",
+    [STRING]="string", [NULL_VALUE]="null", [OBJECT]="object", [ARRAY]="array"
+};
 
 static int peek(Parser *p) {
     return p->input.n ? p->input.p[0] : -1;
@@ -129,7 +134,7 @@ static int array(Parser *p, uint32_t depth) {
             if (split) {
                 /* Retain just the selected encoded value, still validating
                  * all following entries and the closing delimiter. */
-                if (p->optional_at) {
+                if (p->action == OPTIONAL_AT) {
                     if (p->total++ != p->limit) p->pos = start;
                 } else if (p->total++ < p->limit) {
                     if (p->count >= p->item_cap) return 0;
@@ -174,6 +179,11 @@ static void reverse(uint8_t *out, uint32_t start, uint32_t end) {
         out[end] = tmp;
     }
 }
+static void rotate(uint8_t *out, uint32_t at, uint32_t start, uint32_t end) {
+    reverse(out, at, start);
+    reverse(out, start, end);
+    reverse(out, at, end);
+}
 static int object(Parser *p, uint32_t depth) {
     Key keys[MAX_FIELDS];
     uint32_t count = 0;
@@ -199,9 +209,7 @@ static int object(Parser *p, uint32_t depth) {
         }
         if (i != count) {
             key.start = keys[i].start;
-            reverse(p->out, key.start, start);
-            reverse(p->out, start, p->pos);
-            reverse(p->out, key.start, p->pos);
+            rotate(p->out, key.start, start, p->pos);
         }
         keys[i] = key;
         ++count;
@@ -209,6 +217,17 @@ static int object(Parser *p, uint32_t depth) {
     } while (take(p, ','));
     if (!take(p, '}')) return 0;
     if (!depth) p->total = count;
+    if (!depth && p->action == KEY) {
+        /* Wait for all members, including nested values, to validate. Decode
+         * into the already consumed prefix, always behind the read cursor. */
+        if ((uint64_t)p->limit >= count) p->error = "object key index out of range";
+        else {
+            Key key = keys[p->limit];
+            p->pos = 0;
+            while (key.length) p->out[p->pos++] = key_byte(p->out, &key);
+        }
+        return 1;
+    }
     if (!depth && p->assignment) {
         /* Validate the entire pair in the same arena, after the source.
          * Keep both input and output within the guest's combined node cap. */
@@ -243,9 +262,7 @@ static int object(Parser *p, uint32_t depth) {
         p->out[colon] = ':';
         p->out[q.pos+1] = ',';
         p->pos = q.pos + 2;
-        reverse(p->out, at, start);
-        reverse(p->out, start, p->pos);
-        reverse(p->out, at, p->pos);
+        rotate(p->out, at, start, p->pos);
         ++count;
     }
     if (!depth && p->member) {
@@ -315,7 +332,8 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
     uint32_t budget = 1u << 20;
     const uint32_t prefix = sizeof("bounded_json:") - 1;
     const char *failure = 0;
-    if (op.n >= prefix && equal((Span){op.p, prefix}, "bounded_json:")) {
+    int bounded = op.n >= prefix && nil_span_is((Span){op.p, prefix}, "bounded_json:");
+    if (bounded) {
         budget = 0;
         uint32_t i = prefix;
         while (i < op.n && op.p[i] >= '0' && op.p[i] <= '9') {
@@ -325,70 +343,70 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (!budget || i >= op.n || op.p[i++] != ':') return 0;
         op.p += i;
         op.n -= i;
-        if (!equal(op, "array_items") && !equal(op, "optional_at") && (index || !(equal(op, "from_json") ||
-            equal(op, "optional_get") || equal(op, "kind") || equal(op, "set") || equal(op, "size")))) return 0;
         if (source.n > budget) failure = "source exceeds the caller's JSON byte limit";
         else if (argument.n > budget) failure = "argument exceeds the caller's JSON byte limit";
     }
-    const char *constant = equal(op, "null") ? "null" : equal(op, "object") ? "{}" :
-                           equal(op, "array") ? "[]" : 0;
+    unsigned action = 0;
+    while (action < sizeof actions / sizeof *actions && !nil_span_is(op, actions[action])) ++action;
+    if (action == sizeof actions / sizeof *actions || (bounded && action > SIZE) ||
+        (index && action != ARRAY_ITEMS && action != OPTIONAL_AT && action != KEY)) return 0;
+    p.action = action;
+    p.limit = index;
+    const char *constant = action == NULL_VALUE ? "null" : action == OBJECT ? "{}" : action == ARRAY ? "[]" : 0;
     if (failure) {
         if (!literal(&p, failure)) return 0;
         items[0].n = p.pos;
     } else if (constant) {
-        if (index || source.n || argument.n || !literal(&p, constant)) return 0;
-    } else if (equal(op, "flag")) {
-        if (index || source.n) return 0;
+        if (source.n || argument.n || !literal(&p, constant)) return 0;
+    } else if (action == FLAG) {
+        if (source.n) return 0;
         p.input = argument;
         if (!value(&p, 0)) return 0;
         space(&p);
         if (p.input.n) return 0;
-        if (!equal(argument, "true") && !equal(argument, "false")) {
+        if (!nil_span_is(argument, "true") && !nil_span_is(argument, "false")) {
             const char *why = p.out[0] == 't' || p.out[0] == 'f'
                 ? "boolean constructor requires exactly true or false" : "expected true or false";
             p.pos = 0;
             if (!literal(&p, why)) return 0;
             items[0].n = p.pos;
         }
-    } else if (equal(op, "integer")) {
+    } else if (action == INTEGER) {
         p.input = argument;
-        if (index || source.n || !number(&p) || p.input.n || decimal(&p)) return 0;
-    } else if (equal(op, "string")) {
-        if (index || source.n || !put(&p, '"')) return 0;
+        if (source.n || !number(&p) || p.input.n || decimal(&p)) return 0;
+    } else if (action == STRING) {
+        if (source.n || !put(&p, '"')) return 0;
         for (uint32_t i = 0; i < argument.n; ++i)
             if (!quoted_byte(&p, argument.p[i])) return 0;
         if (!put(&p, '"')) return 0;
     } else {
-        int has = equal(op, "has"), get = equal(op, "get");
-        int lookup = has || get || equal(op, "optional_get");
-        int text = equal(op, "text"), boolean = equal(op, "boolean"), numeric = equal(op, "number");
-        int shape = equal(op, "kind");
+        int has = action == HAS, get = action == GET;
+        int lookup = has || get || action == OPTIONAL_GET;
+        int text = action == TEXT, boolean = action == BOOLEAN, numeric = action == NUMBER;
+        int shape = action == KIND;
         if (lookup) {
             /* Bound escaped missing-key diagnostics below the SDK's 4096-byte cutoff. */
             if (argument.n > 512) return 0;
             for (uint32_t i = 0; i < argument.n; ++i)
                 if (!argument.p[i] || argument.p[i] >= 127) return 0;
             p.member = &argument;
-        } else if (equal(op, "set")) p.assignment = &argument;
+        } else if (action == SET) p.assignment = &argument;
         else if (argument.n) return 0;
         space(&p);
         int first = peek(&p);
-        int size = equal(op, "size");
-        p.optional_at = equal(op, "optional_at");
-        if (p.optional_at || equal(op, "array_items")) {
-            if (!p.optional_at && (index < 0 || first != '[')) return 0;
+        int size = action == SIZE;
+        if (action == OPTIONAL_AT || action == ARRAY_ITEMS) {
+            if (action == ARRAY_ITEMS && (index < 0 || first != '[')) return 0;
             p.items = items;
-            p.limit = index;
-        } else if (index || !(lookup || p.assignment || text || boolean || numeric || shape || size ||
-                             equal(op, "from_json") || equal(op, "to_json"))) return 0;
+        }
         if (!(text && first == '"' ? quoted(&p, -1) : value(&p, 0))) return 0;
         space(&p);
         if (p.input.n) return 0;
-        if (p.optional_at) p.items = 0;
-        const char *error = p.optional_at && first != '[' ? "expected array" :
-                            p.optional_at && index < 0 ? "array index out of range" :
+        if (action == OPTIONAL_AT) p.items = 0;
+        const char *error = action == OPTIONAL_AT && first != '[' ? "expected array" :
+                            action == OPTIONAL_AT && index < 0 ? "array index out of range" :
                             size && first != '[' && first != '{' ? "expected array or object" :
-                            (lookup || p.assignment) && first != '{' ? "expected object" :
+                            (lookup || p.assignment || action == KEY) && first != '{' ? "expected object" :
                             text && first != '"' ? "expected text" :
                             numeric && first != '-' && (first < '0' || first > '9') ? "expected number" :
                             boolean && first != 't' && first != 'f' ? "expected boolean" : p.error;
@@ -413,7 +431,7 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
     }
     if (!items[0].n && p.pos > budget) {
         const char *error = p.items ? "NILData array items exceed the caller's JSON byte limit" :
-                            equal(op, "kind") ? "NILData result exceeds the caller's JSON byte limit" :
+                            action == KIND ? "NILData result exceeds the caller's JSON byte limit" :
                             "JSON output exceeds the caller's JSON byte limit";
         p.items = 0;
         p.count = 2;

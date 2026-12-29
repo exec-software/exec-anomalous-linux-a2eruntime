@@ -100,6 +100,10 @@ def probe_edition(role, timed=False, loopback=False, startup=False, catalog=Fals
                                  "nil::std::core::Result<i64,text>"))
         calls.append(instruction("INTEROP_CALL", "intrinsic", "file.rooted_stage_unlink_file", "1",
                                  "nil::std::core::Result<bool,text>"))
+        calls.append(instruction("INTEROP_CALL", "intrinsic", "file.read_versioned_rooted_snapshot", "4",
+                                 "nil::std::core::Result<nil::std::io::VersionedFileSnapshot,text>"))
+        calls.append(instruction("INTEROP_CALL", "intrinsic", "file.replace_versioned_owned_rooted_file", "7",
+                                 "nil::std::core::Result<text,text>"))
     functions = word(1) + function("main", *calls, instruction("RET"))
     return image(4 if server else 3, 2 if server else 0, {2: functions})
 
@@ -1405,10 +1409,12 @@ class SignedTests(unittest.TestCase):
             static = dict(policy, live=scope)
             surface = self.lambda_policy(static)
             layout = self.layout_policy(surface)
-            for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3)):
+            for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
+                                     (self.completion_policy(layout), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
-                options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3, lambda_edit="edit" in live)
+                options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
+                               lambda_edit="edit" in live, setup_completion="completion" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1511,6 +1517,18 @@ class SignedTests(unittest.TestCase):
                                                         "file.rooted_stage_unlink_file"])
         return dict(layout, schema="a2e.linux.probe.v20", live=dict(previous, edit=edit), operations=operations)
 
+    @staticmethod
+    def completion_policy(layout):
+        previous = layout["live"]
+        completion = dict(clients=4, waits=8, member=previous["members"][0], name="Ada",
+                          save=["user:set", "setup:complete"], read=["user:get", "setup:get"],
+                          read_limit=32768, max_bytes=768, request_limit=256, response_limit=1024)
+        operations = dict(layout["operations"], server=[*layout["operations"]["server"],
+                                                        "file.read_versioned_rooted_snapshot",
+                                                        "file.replace_versioned_owned_rooted_file"])
+        return dict(layout, schema="a2e.linux.probe.v21", live=dict(previous, completion=completion),
+                    operations=operations)
+
     def assert_server_operations(self, previous, policy):
         first, second = policy["operations"]["server"][-2:]
         ops = previous["operations"]
@@ -1540,6 +1558,34 @@ class SignedTests(unittest.TestCase):
         layout = self.layout_policy(surface)
         self.assert_server_operations(surface, layout)
         self.assert_server_operations(layout, self.edit_policy(layout))
+        self.assert_server_operations(layout, self.completion_policy(layout))
+
+    def test_v21_pins_both_profile_turns_and_excludes_layout_edits(self):
+        _, profile, renderer = self.install_profile()
+        layout = self.layout_policy(self.lambda_policy(profile))
+        policy = self.report["linux_probe"] = self.completion_policy(layout)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], setup_completion=True)
+        with self.assertRaisesRegex(ValueError, "setup completion requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], setup_completion=True)
+        completion = live["completion"]
+        changes = [{k: v for k, v in completion.items() if k != key} for key in completion]
+        changes.extend(dict(completion, **{key: value}) for key, value in (
+            ("clients", 5), ("waits", 8.0), ("read_limit", 65536), ("member", "index.html"),
+            ("max_bytes", 769), ("request_limit", 1024), ("response_limit", 2048), ("name", "Eve"),
+            ("save", completion["save"][::-1]), ("read", completion["save"]), ("extra", True)))
+        mix = dict(live, edit=self.edit_policy(layout)["live"]["edit"])
+        for change in [layout["live"], mix, *(dict(live, completion=item) for item in changes)]:
+            self.report["linux_probe"] = dict(policy, live=change)
+            with self.subTest(change=change.get("completion")):
+                with self.assertRaisesRegex(ValueError, "operations or descriptor"):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, change, profile["session"], setup_completion=True)
+        self.report["linux_probe"] = dict(layout, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
 
     def test_v20_pins_the_middle_server_requests_and_both_names(self):
         _, profile, renderer = self.install_profile()
@@ -1902,6 +1948,12 @@ class SignedTests(unittest.TestCase):
             edit = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(edit, self.edit_policy(layout))
             check_live(stage / re.DATA / "renderer", edit["live"], session["session"], lambda_edit=True)
+            install_probe(stage, self.report, setup_completion=True)
+            completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(completion, self.completion_policy(layout))
+            check_live(stage / re.DATA / "renderer", completion["live"], session["session"], setup_completion=True)
+            with self.assertRaisesRegex(ValueError, "setup completion requires"):
+                install_probe(stage, self.report, setup_completion=True, lambda_edit=True)
         self.assertEqual(index["schema"], "a2e.linux.probe.v13")
         self.assertEqual(index["index"], re.INDEX_POLICY)
         self.assertEqual(repeat, dict(policy, schema="a2e.linux.probe.v12", repeat=re.REPEAT_POLICY))

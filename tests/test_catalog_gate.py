@@ -42,6 +42,14 @@ LAYOUT_NAME = b"lambda-layout.json"
 REMOVE_OPEN = "file.rooted_stage_removal_open"
 UNLINK = "file.rooted_stage_unlink_file"
 REMOVAL_TOKEN = (1 << 50) + 7
+VERSIONED_READ = "file.read_versioned_rooted_snapshot"
+OWNED_REPLACE = "file.replace_versioned_owned_rooted_file"
+VERSIONED = "nil::std::io::VersionedFileSnapshot"
+VERSIONED_RESULT = f"nil::std::core::Result<{VERSIONED},text>"
+SAVED_SETUP = b'{"completedAt":null}\n'
+SETUP_DIGEST = sha256(SAVED_SETUP).hexdigest().encode()
+REVISION = b"0123456789abcdef" * 4
+USER_PATH = b"/state/user.json"
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -192,6 +200,43 @@ def edit_turns():
             browser_turn(5, bridge_post("surface:commit-layout", 4096)))
 
 
+def user_write():
+    return [op("PUSH_CONST_STR", "user_path"), *write(True)[1:]]
+
+
+def versioned_read(limit=32768, result=VERSIONED_RESULT):
+    return [op("PUSH_CONST_STR", key) for key in ("state", "id", "setup")] + [
+        op("PUSH_CONST", str(limit)), service(VERSIONED_READ, 4, result)]
+
+
+def owned_replace(digest="digest", revision="revision", limit=32768, *, identity="id", size=1):
+    return [op("PUSH_CONST_STR", key) for key in ("state", identity, "setup", digest, revision)] + [
+        *array_bytes(size), op("PUSH_CONST", str(limit)), service(OWNED_REPLACE, 7, TEXT_RESULT)]
+
+
+def setup_turns(save):
+    """User and wizard exchanges, including the versioned replacement on save."""
+    user = browser_turn(2, bridge_post("user:set" if save else "user:get"))
+    setup = browser_turn(3, bridge_post("setup:complete" if save else "setup:get"))
+    if save:
+        user.insert(-3, (user_write(), Exchange(probe.WRITE, USER_PATH + BINARY, len(USER_PATH), 1, value=1)))
+    else:
+        user.insert(-3, (index_read("state", "user", 32768), Exchange(probe.INDEX_READ, b"user.json", 32768,
+                         value=1701111111111, data=BINARY + sha256(BINARY).hexdigest().encode())))
+    setup.insert(-3, (index_read("state", "setup", 32768), Exchange(probe.INDEX_READ, b"setup.json", 32768,
+                      value=1702222222222, data=SAVED_SETUP + SETUP_DIGEST)))
+    if save:
+        target = b"/state" + IDENTITY + b"setup.json"
+        setup[-3:-3] = [
+            (versioned_read(), Exchange(VERSIONED_READ, target, 6, len(IDENTITY), 32768,
+                                        1702222222222, SAVED_SETUP + SETUP_DIGEST + REVISION)),
+            (owned_replace(), Exchange(OWNED_REPLACE, target + SETUP_DIGEST + REVISION + b"\xff",
+                                       6, len(IDENTITY), 32768, data=b"d" * 64)),
+        ]
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) + user + setup)
+
+
 def health_program(turn):
     body, replies = [], []
     for instructions, exchange in turn:
@@ -264,7 +309,8 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
-              "layout": LAYOUT_NAME,
+              "layout": LAYOUT_NAME, "state": b"/state", "user": b"user.json", "setup": b"setup.json",
+              "user_path": USER_PATH, "digest": SETUP_DIGEST, "revision": REVISION,
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
@@ -302,7 +348,8 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        session = mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit")
+        session = mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit",
+                           "setup-save", "setup-read")
         asset = (mode == "asset" or session) and asset_name is not None
         length = probe.ASSET_CHANNEL if asset else 4096
         bulk = probe.ASSET_OFFSET if asset else probe.BULK
@@ -346,7 +393,8 @@ class CatalogGateTests(unittest.TestCase):
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
                         long_request = exchange.target == "net.received" and len(data) > 1024
-                        start = bulk if exchange.target in (probe.INDEX_READ, probe.LAYOUT_READ) or long_request else 32
+                        use_bulk = exchange.target in (probe.INDEX_READ, probe.LAYOUT_READ, VERSIONED_READ) or long_request
+                        start = bulk if use_bulk else 32
                         self.assertLessEqual(len(data), length - bulk if start == bulk else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
                         page[start:start+len(data)] = data
@@ -576,7 +624,8 @@ class CatalogGateTests(unittest.TestCase):
     def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
         padding = op("LABEL", "pad")
         for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
-                               ("layout-reopen", 10240), ("layout-edit", 10240)):
+                               ("layout-reopen", 10240), ("layout-edit", 10240),
+                               ("setup-save", 10240), ("setup-read", 10240)):
             with self.subTest(mode=mode):
                 # The return instruction is appended by edition().
                 body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
@@ -825,6 +874,99 @@ class CatalogGateTests(unittest.TestCase):
                     self.invoke([*body, *call], *replies, bad, mode="layout-edit",
                                 corrupt=choose_slots(*range(5)), failure=15)
 
+    def test_setup_runs_only_two_fixed_posts_and_reopens_in_read_mode(self):
+        for save, mode in ((True, "setup-save"), (False, "setup-read")):
+            body, replies = health_program(setup_turns(save))
+            self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode=mode,
+                                         corrupt=choose_slots(*range(4))), 1)
+            self.invoke([*body, *net_call("wait", 100)], *replies, mode=mode,
+                        corrupt=choose_slots(*range(4)), failure=15)
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                        denied="bad renderer session")
+            index = browser_turn(0, b"GET /", ("index", b"index.html"))
+            asset = browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+            skipped = index + browser_turn(1, bridge_post("user:get"))[:13]
+            oversized = index + asset + browser_turn(2, bridge_post("user:get", 257))[:12]
+            for events, slots in ((skipped, (0, 2)), (oversized, (0, 1))):
+                script, answers = health_program(events)
+                self.invoke(script, *answers, mode=mode, corrupt=choose_slots(*slots), failure=15)
+
+    def test_setup_binds_read_and_write_to_the_matching_turn(self):
+        for save, mode in ((True, "setup-save"), (False, "setup-read")):
+            events = setup_turns(save)
+            start = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE or row.payload == b"user.json")
+            for i, wrong in ((start, [write(True), index_read("state", "setup", 32768), versioned_read(),
+                                      index_read("state", "user", 32768) if save else user_write()]),
+                             (start + 1, [user_write(), index_read("state", "user", 32768)]),
+                             (len(events) - 3, [user_write(), versioned_read(), owned_replace(), layout_create(1),
+                                               net_call("send_some", PEER - 3, "oversize", 0)])):
+                body, replies = health_program(events[:i])
+                for call in wrong:
+                    with self.subTest(mode=mode, index=i, call=call[-1]):
+                        self.invoke([*body, *call], *replies, mode=mode, corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_setup_versioned_snapshot_retains_digest_revision_and_bytes(self):
+        events = setup_turns(True)
+        before, replies = health_program(events[:-5])
+        tail, rest = health_program(events[-4:])
+        snapshot = [*versioned_read(), op("UNWRAP_VARIANT", "1", VERSIONED_RESULT, VERSIONED), op("STORE_LOCAL", "s")]
+        for field, value in (("content", len(SAVED_SETUP)), ("modified_ms", 1702222222222),
+                             ("revision", REVISION.decode()), ("sha256", SETUP_DIGEST.decode())):
+            get = [op("LOAD_LOCAL", "s"), op("GET_FIELD", field)]
+            if field == "content":
+                get.append(op("LEN"))
+            result = self.invoke([*before, *snapshot, *tail, *get], *replies, events[-5][1], *rest,
+                                 mode="setup-save", kind="text" if type(value) is str else "i64",
+                                 corrupt=choose_slots(*range(4)))
+            self.assertEqual(result, value)
+
+    def test_setup_limits_file_bytes_separately_from_wire_metadata(self):
+        events = setup_turns(True)
+        write_at = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
+        for index in (write_at, -4):
+            body, replies = health_program(events[:index])
+            row = events[index][1]
+            before = row.payload[:-len(BINARY)] if index == write_at else row.payload[:-1]
+            for n in (0, 768, 769):
+                call = ([user_write()[0], *array_bytes(n), *write(True)[3:]] if index == write_at
+                        else owned_replace(size=n))
+                if n == 768:
+                    response = replace(row, payload=before + b"\xff" * n)
+                    self.assertEqual(self.invoke([*body, *call, op("POP"), op("PUSH_CONST", "1")], *replies, response,
+                                                 mode="setup-save", corrupt=choose_slots(*range(4))), 1)
+                else:
+                    self.invoke([*body, *call], *replies, mode="setup-save",
+                                corrupt=choose_slots(*range(4)), failure=15)
+        for index in (-6, -5):
+            body, replies = health_program(events[:index])
+            call, row = events[index]
+            suffix = row.data[len(SAVED_SETUP):]
+            data = b"x" * 768 + suffix
+            self.assertEqual(self.invoke([*body, *call, op("POP"), op("PUSH_CONST", "1")], *replies,
+                                         replace(row, data=data), mode="setup-save", corrupt=choose_slots(*range(4))), 1)
+            self.invoke([*body, *call], *replies, replace(row, data=b"x" + data),
+                        mode="setup-save", corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_setup_rejects_unbound_revision_and_malformed_replies(self):
+        events = setup_turns(True)
+        send = net_call("send_some", PEER - 3, "large", 0)
+        for index, wrong in ((-6, [index_read("state", "setup", 32769), versioned_read(), owned_replace(), send]),
+                             (-5, [versioned_read(32769), versioned_read(result=SNAPSHOT_RESULT), owned_replace(), send]),
+                             (-4, [versioned_read(), owned_replace("revision"), owned_replace(revision="digest"),
+                                   owned_replace(identity="host"), owned_replace(limit=32767), send])):
+            body, replies = health_program(events[:index])
+            for call in wrong:
+                self.invoke([*body, *call], *replies, mode="setup-save", corrupt=choose_slots(*range(4)), failure=15)
+            call, row = events[index]
+            oversize = 65 if row.target == OWNED_REPLACE else 1025
+            for data in (b"", row.data[:-1] + b"G", b"a" * oversize):
+                self.invoke([*body, *call], *replies, replace(row, data=data), mode="setup-save",
+                            corrupt=choose_slots(*range(4)), failure=15)
+        for mode in ("layout", "layout-reopen", "layout-edit"):
+            self.invoke(versioned_read(), mode=mode, failure=15)
+            self.invoke(owned_replace(), mode=mode, failure=15)
+
     def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
         body = [op("PUSH_CONST", "1")]
         for mode in ("session", "live", "lambda", "layout", "layout-reopen"):
@@ -841,7 +983,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_session_service_count_includes_non_network_operations(self):
         call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
         replies = [Exchange("std_time.now", value=1)] * 1024
-        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit"):
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit", "setup-save", "setup-read"):
             self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
             self.invoke(call * 1025, *replies, mode=mode, failure=15)
 
@@ -959,7 +1101,8 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
+        for mode, count, limit in (("setup-read", 1920, 288), ("setup-save", 1920, 288),
+                                   ("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
                                     ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
                                    ("asset", 192, 288),
                                    ("index", 192, 288), ("repeat", 192, 288),
@@ -1193,7 +1336,8 @@ class CatalogGateTests(unittest.TestCase):
         for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
                             ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
                             ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
-                            ("layout-reopen", 51200), ("layout-edit", 51200)):
+                            ("layout-reopen", 51200), ("layout-edit", 51200),
+                            ("setup-save", 51200), ("setup-read", 51200)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -1210,7 +1354,8 @@ class CatalogGateTests(unittest.TestCase):
 
         for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
                             ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
-                            ("layout-reopen", 3276800), ("layout-edit", 3276800)):
+                            ("layout-reopen", 3276800), ("layout-edit", 3276800),
+                            ("setup-save", 3276800), ("setup-read", 3276800)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -1221,7 +1366,8 @@ class CatalogGateTests(unittest.TestCase):
                     op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
         for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
                             ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
-                            ("layout-reopen", 32768), ("layout-edit", 32768)):
+                            ("layout-reopen", 32768), ("layout-edit", 32768),
+                            ("setup-save", 32768), ("setup-read", 32768)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
