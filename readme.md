@@ -17,6 +17,7 @@ programs feed two launch paths.
 | Restore a conversation in the v22 test | The server saves one pinned thread and reads it after restart | A new guest server reads the same bytes and the reopened WebView shows A2E notebook |
 | Edit a conversation in the v23 test | A stale save returns the accepted message without rewriting the file | The guest replaces the original once and reopens the same revision 2 message |
 | Checkpoint from the WebView in the v24 test | An unchanged save returns a compact receipt and keeps revision 2 | The reopened WebView submits the save and receives the guest server’s receipt on the same connection |
+| Restore a draft in the v25 test | An unsent draft advances the store to revision 3 and leaves the thread at revision 2 | The reopened WebView loads the draft and checkpoints it without another write |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -82,9 +83,10 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [layout persistence](docs/adr/0027-lambda-persistence.md),
 [versioned layout edits](docs/adr/0028-lambda-edit.md),
 [setup completion](docs/adr/0029-setup-completion.md),
-[conversation restart](docs/adr/0030-conversation-restart.md)
-[conversation edits](docs/adr/0031-conversation-edit.md)
-and [renderer checkpoints](docs/adr/0032-renderer-checkpoint.md).
+[conversation restart](docs/adr/0030-conversation-restart.md),
+[conversation edits](docs/adr/0031-conversation-edit.md),
+[renderer checkpoints](docs/adr/0032-renderer-checkpoint.md)
+and [unsent drafts](docs/adr/0033-conversation-draft.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -526,6 +528,28 @@ handles 22 requests in the reference build, including the autosave. The
 [full comparison](docs/adr/0032-renderer-checkpoint.md) covers 63 exchanges.
 Only the first exact autosave is admitted. Duplicates and changed content
 remain blocked. This test uses disposable profiles and sends no model prompt.
+
+## Restore an unsent draft
+
+Use the same Linux application in a new pair directory.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --conversation-draft
+python3 -B tests/check_live.py --conversation-draft "$PAIR" > "$PAIR/draft.json"
+```
+
+The disposable profile has no model configured, so Antimatter disables
+typing. A scripted client calls the application’s `conversations:save`
+with **Keep this draft.** and an empty attachment list. The server saves
+the draft, returns a compact receipt and handles a full load. A separate
+server reads the file again. The reopened WebView displays the draft and
+sends its own unchanged save to the guest.
+
+In `guest.history_draft.history.value`, check that `revision` is 3,
+`threads[0].revision` is 2 and `drafts["desk-1"].text` contains the draft.
+The 329-byte file must survive both later launches unchanged. The
+[comparison](docs/adr/0033-conversation-draft.md) covers 67 HTTP exchanges
+per side across eight server launches. It sends no message to a model.
 
 ## Execute a function without the Linux VM
 

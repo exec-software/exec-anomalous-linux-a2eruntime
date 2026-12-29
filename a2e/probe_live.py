@@ -14,11 +14,11 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import checkpoint_exchange, history_edit_patch, history_patch
+    from .probe_state import checkpoint_exchange, draft_request, history_edit_patch, history_patch
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import checkpoint_exchange, history_edit_patch, history_patch
+    from probe_state import checkpoint_exchange, draft_request, history_edit_patch, history_patch
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -119,9 +119,10 @@ class SetupListener(HealthListener):
     def __init__(self, reservation, files, state, policy):
         self.state = state
         member = policy["member"]
-        self._history = state.setup_phase in ("history_save", "history_edit", "history_read")
+        self._history = state.setup_phase in ("history_save", "history_edit", "history_draft", "history_read")
         self._editing = state.setup_phase == "history_edit"
-        operation = "save" if self._editing else state.setup_phase.removeprefix("history_")
+        self._draft = state.setup_phase == "history_draft"
+        operation = "save" if self._editing or self._draft else state.setup_phase.removeprefix("history_")
         self.names = ["index.html", member, *policy[operation]]
         self.slot = 0
         super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
@@ -137,7 +138,10 @@ class SetupListener(HealthListener):
             return super()._advance()
         self.asset, self.index = None, b""
         self.bridge_call = self.names[self.slot]
-        self._request = _bridge_request(self.bridge_call, self.port, edit_slot=self.slot if self._editing else None)
+        if self._draft and self.slot == 2:
+            self._request = _post(self.port, draft_request())
+        else:
+            self._request = _bridge_request(self.bridge_call, self.port, edit_slot=self.slot if self._editing else None)
         if len(self._request) > (1024 if self._history else 256):
             raise ValueError("oversized setup request")
 
@@ -272,7 +276,7 @@ class LiveRenderer(Renderer):
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
-                 checkpoint=False):
+                 checkpoint=False, draft=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -305,10 +309,12 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._checkpoint = None
+        if draft and not checkpoint:
+            raise ValueError("draft requires a renderer checkpoint")
         if checkpoint:
             if not history or not self._guest_channels or layout_version != 1:
                 raise ValueError("checkpoint requires a reopened conversation")
-            self._checkpoint = checkpoint_exchange(self._history)
+            self._checkpoint = checkpoint_exchange(self._history, draft=draft)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch

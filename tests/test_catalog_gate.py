@@ -59,6 +59,30 @@ CHECKPOINT = (
     b'"pinnedAt":1700000000001,"revision":2,"title":"A2E notebook"}],"activeThreadId":"desk-1",'
     b'"pinned":[],"drafts":{}},"receipt"]}'
 )
+# The scripted save and the WebView checkpoint have different object
+# ordering and different store revisions. Preserve both byte streams.
+DRAFT_SAVE = (
+    b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"id":"desk-1","title":"A2E notebook",'
+    b'"messages":[{"id":"note-1","role":"user","content":"Keep this note after restart."}],'
+    b'"createdAt":1700000000000,"pinnedAt":1700000000001,"revision":2}],"activeThreadId":"desk-1",'
+    b'"pinned":[],"drafts":{"desk-1":{"text":"Keep this draft.","attachments":[]}}},"receipt"]}'
+)
+DRAFT_RECEIPT = b'{"ok":true,"result":{"revision":3,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}}'
+
+
+def draft_records():
+    def snapshot(patch):
+        return json.dumps(dict(patch, version=1), sort_keys=True, separators=(",", ":")).encode()
+
+    browser = json.loads(CHECKPOINT)
+    current = browser["args"][0]
+    before = snapshot(current)
+    current.update(revision=3, drafts=json.loads(DRAFT_SAVE)["args"][0]["drafts"])
+    return before, snapshot(current), json.dumps(browser, separators=(",", ":")).encode()
+
+
+DRAFT_BASE, DRAFT_FILE, DRAFT_CHECKPOINT = draft_records()
+DRAFT_LOAD = b'{"ok":true,"result":' + DRAFT_FILE + b'}'
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -299,6 +323,42 @@ def checkpoint_turns():
     return events + layout + save
 
 
+def draft_turns(mode):
+    """Use the three existing guest protocols against the same draft record."""
+    def read_record(data):
+        call = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"),
+                service("text.from_bytes", 1, "i64"), op("STORE_LOCAL", "record"), op("LOAD_LOCAL", "record")]
+        return call, Exchange(probe.READ, HISTORY_PATH, 32505856, data=data)
+
+    def post(turn, request, key, reply):
+        events = browser_turn(turn, request)
+        peer = PEER - turn
+        events[-3] = net_call("send_some", peer, key, 0), Exchange("net.send_some", reply, first=peer, value=len(reply))
+        return events
+
+    editing = mode == "history-edit"
+    events = [read_record(DRAFT_BASE if editing else DRAFT_FILE)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+    if mode == "checkpoint":
+        events += browser_turn(2, bridge_post())
+        layout = browser_turn(3, bridge_post("surface:open-layout"))
+        layout.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+        events += layout
+        last = post(4, bridge_post(size=1024, body=DRAFT_CHECKPOINT), "draft_receipt", DRAFT_RECEIPT)
+    else:
+        if editing:
+            save = post(2, bridge_post(size=1024, body=DRAFT_SAVE), "draft_receipt", DRAFT_RECEIPT)
+            publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", "draft_file"),
+                       service("text.to_bytes", 1, "array<u8>"), *write(True)[3:]]
+            save[-3:-3] = [read_record(DRAFT_BASE),
+                           (publish, Exchange(probe.WRITE, HISTORY_PATH + DRAFT_FILE, len(HISTORY_PATH), 1, value=1))]
+            events += save
+        last = post(3 if editing else 2, bridge_post("conversations:load"), "draft_load", DRAFT_LOAD)
+    last.insert(-3, read_record(DRAFT_FILE))
+    return events + last
+
+
 def health_program(turn):
     body, replies = [], []
     for instructions, exchange in turn:
@@ -374,6 +434,8 @@ def edition(body, kind, *, types=None, helpers=()):
               "layout": LAYOUT_NAME, "state": b"/state", "user": b"user.json", "setup": b"setup.json",
               "user_path": USER_PATH, "history": HISTORY_PATH, "digest": SETUP_DIGEST, "revision": REVISION,
               "json_op": b"from_json", "checkpoint": CHECKPOINT, "deeper": b"[" + CHECKPOINT + b"]",
+              "draft_save": DRAFT_SAVE, "draft_checkpoint": DRAFT_CHECKPOINT, "draft_file": DRAFT_FILE,
+              "draft_receipt": DRAFT_RECEIPT, "draft_load": DRAFT_LOAD,
               "framed": "π\0π".encode(), "pi": "π".encode(), "nul": b"\x00",
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
@@ -1074,6 +1136,58 @@ class CatalogGateTests(unittest.TestCase):
                 with self.subTest(index=i, target=row.target, status=bad.status):
                     self.invoke([*body, *call], *replies, bad, mode="history-edit",
                                 corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_draft_reuses_edit_then_read_and_checkpoint_without_changing_the_thread(self):
+        for mode, clients in (("history-edit", 4), ("history-read", 3), ("checkpoint", 5)):
+            with self.subTest(mode=mode):
+                events = draft_turns(mode)
+                body, replies = health_program(events)
+                record = self.invoke([*body, op("LOAD_LOCAL", "record")], *replies, mode=mode,
+                                     kind="text", corrupt=choose_slots(*range(clients)))
+                self.assertEqual(record.encode(), DRAFT_FILE)
+                # The restarted server and WebView can read the record only.
+                # The second POST in the short edit phase is a load, never a replacement.
+                before, received = health_program(events[:-3])
+                self.invoke([*before, *history_write(replace=True)], *received, mode=mode,
+                            corrupt=choose_slots(*range(clients)), failure=15)
+                request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *received, mode=mode,
+                                      kind="text", corrupt=choose_slots(*range(clients)))
+                expected = DRAFT_CHECKPOINT if mode == "checkpoint" else b'{"channel":"conversations:load","args":[]}'
+                self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], expected)
+
+    def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
+        events = draft_turns("history-edit")
+        write_slot = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
+        before, replies = health_program(events[:write_slot])
+        request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *replies, mode="history-edit",
+                              kind="text", corrupt=choose_slots(0, 1, 2))
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], DRAFT_SAVE)
+        self.invoke([*before, *history_write()], *replies, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2), failure=15)
+        body, answers = health_program(events[:write_slot - 1])
+        self.invoke([*body, *events[write_slot][0]], *answers, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2), failure=15)
+        self.assertEqual(events[write_slot + 1][1].payload, DRAFT_RECEIPT)
+        self.assertEqual(json.loads(DRAFT_RECEIPT)["result"]["revision"], 3)
+        self.assertEqual(json.loads(DRAFT_RECEIPT)["result"]["threads"][0]["revision"], 2)
+
+    def test_draft_messages_match_captured_linux_bytes_and_guest_json_limits(self):
+        for raw, digest in ((DRAFT_BASE, "5fc159b3c629afbab11a3b1cffeeaccec473d56c28eddcbea5de7b242f3bf7db"),
+                            (DRAFT_SAVE, "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c"),
+                            (DRAFT_FILE, "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293"),
+                            (DRAFT_RECEIPT, "d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858"),
+                            (DRAFT_CHECKPOINT, "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")):
+            self.assertEqual(sha256(raw).hexdigest(), digest)
+        for mode, key, raw in (("history-edit", "draft_save", DRAFT_SAVE),
+                               ("history-read", "draft_file", DRAFT_FILE),
+                               ("checkpoint", "draft_checkpoint", DRAFT_CHECKPOINT)):
+            parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
+                op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
+                op("PUSH_CONST", "1"), op("GET_INDEX")]
+            self.assertEqual(self.invoke(parse, mode=mode, kind="text"),
+                             json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")))
+            if mode != "history-read":
+                self.invoke(parse, mode="history-read", failure=15)
 
     def test_checkpoint_reorders_assets_around_the_three_fixed_posts(self):
         for assets in (18, 19):
