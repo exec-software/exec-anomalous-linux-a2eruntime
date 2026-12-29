@@ -122,9 +122,7 @@ class SetupListener(HealthListener):
         self.state = state
         member = policy["member"]
         self._history = state.setup_phase in ("history_save", *HISTORY_EDITS, "history_read")
-        self._editing = state.setup_phase == "history_edit"
-        self._draft = state.setup_phase == "history_draft"
-        self._clear = state.setup_phase == "history_clear"
+        self._phase = state.setup_phase
         operation = "save" if state.setup_phase in HISTORY_EDITS else state.setup_phase.removeprefix("history_")
         self.names = ["index.html", member, *policy[operation]]
         self.slot = 0
@@ -141,12 +139,16 @@ class SetupListener(HealthListener):
             return super()._advance()
         self.asset, self.index = None, b""
         self.bridge_call = self.names[self.slot]
-        if self._clear:
+        if self._phase == "history_clear":
             self._request = _post(self.port, clear_request())
-        elif self._draft and self.slot == 2:
+        elif self._phase == "history_stale" and self.slot == 2:
+            # Resubmit the exact save from the earlier WebView after clearing.
+            self._request = _post(self.port, checkpoint_exchange(revision=3)[0])
+        elif self._phase == "history_draft" and self.slot == 2:
             self._request = _post(self.port, draft_request())
         else:
-            self._request = _bridge_request(self.bridge_call, self.port, edit_slot=self.slot if self._editing else None)
+            edit_slot = self.slot if self._phase == "history_edit" else None
+            self._request = _bridge_request(self.bridge_call, self.port, edit_slot=edit_slot)
         if len(self._request) > (1024 if self._history else 256):
             raise ValueError("oversized setup request")
 

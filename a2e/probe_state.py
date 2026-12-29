@@ -134,7 +134,7 @@ MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + fiel
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
-HISTORY_EDITS = ("history_edit", "history_draft", "history_clear")
+HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_stale")
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -172,11 +172,11 @@ def _history_bytes(revision):
     if revision:
         snapshot = history_patch()
         snapshot.update(version=1, revision=revision)
-        if revision in (2, 3, 4):
+        if revision in (2, 3, 4, 5):
             snapshot["threads"] = history_edit_patch(False)["threads"]
-        if revision == 3:
+        if revision in (3, 5):
             snapshot["drafts"] = _drafts()
-        snapshot["threads"][0]["revision"] = 2 if revision in (3, 4) else revision
+        snapshot["threads"][0]["revision"] = 2 if revision in (3, 4, 5) else revision
     else:
         snapshot = dict(version=1, revision=0, activeThreadId=None, threads=[], pinned=[], drafts={})
     return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
@@ -196,14 +196,14 @@ def clear_request():
 
 def checkpoint_exchange(history=None, *, revision=2):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
-    if type(revision) is not int or revision not in (2, 3, 4):
+    if type(revision) is not int or revision not in (2, 3, 4, 5):
         raise ValueError("unsupported checkpoint revision")
     snapshot = _history_bytes(revision)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
     # The composer overlays draft fields in text/attachments order.
-    request = _receipt_request(stored, _drafts() if revision == 3 else {})
+    request = _receipt_request(stored, _drafts() if stored["drafts"] else {})
     thread, = stored["threads"]
     row = {key: thread[key] for key in ("id", "revision", "title")}
     reply = {"ok": True, "result": {"revision": stored["revision"], "threads": [row]}}
@@ -416,7 +416,9 @@ def _acquire(directory, create, name=_LOCK):
 
 class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
-                 renderer_checkpoint=False, conversation_draft=False, clear_draft=False):
+                 renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False):
+        self.stale_draft = stale_draft
+        clear_draft = clear_draft or stale_draft
         self.clear_draft = clear_draft
         conversation_draft = conversation_draft or clear_draft
         self.conversation_draft = conversation_draft
@@ -537,7 +539,7 @@ class StateGrant:
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
                            conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit,
                            renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft,
-                           clear_draft=self.clear_draft)
+                           clear_draft=self.clear_draft, stale_draft=self.stale_draft)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -553,7 +555,8 @@ class StateGrant:
                                  "history_save": "history_edit" if self.conversation_edit else "history_read",
                                  "history_edit": "history_draft" if self.conversation_draft else "history_read",
                                  "history_draft": "history_clear" if self.clear_draft else "history_read",
-                                 "history_clear": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_clear": "history_stale" if self.stale_draft else "history_read",
+                                 "history_stale": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -578,7 +581,9 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not self.clear_draft:
             return 3
-        return 4
+        if self.setup_phase == "history_clear" or not self.stale_draft:
+            return 4
+        return 5
 
     @property
     def checkpoint(self):
@@ -625,6 +630,7 @@ class StateGrant:
                              "history_edit": ["conversations:save", "conversations:save"],
                              "history_draft": ["conversations:save", "conversations:load"],
                              "history_clear": ["conversations:save", "conversations:save"],
+                             "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
             if not self._surface or not lambda_layout:
@@ -1275,14 +1281,14 @@ class StateGrant:
     def history_response(self, channel):
         self._require_relay()
         self._verify_setup()
-        if self.setup_phase in ("history_draft", "history_clear"):
+        if self.setup_phase in ("history_draft", "history_clear", "history_stale"):
             save = self.setup_phase == "history_clear" or bool(self._surface)
             expected = "conversations:save" if save else "conversations:load"
             if channel != expected or not self._history or self._history[1] != _history_bytes(self.history_revision):
                 raise ValueError("wrong draft turn or generation")
             if save:
                 return checkpoint_exchange(revision=self.history_revision)[1]
-        saved = self.setup_phase in ("history_read", "history_draft") or channel == "conversations:save"
+        saved = self.setup_phase != "history_save" or channel == "conversations:save"
         if (not self.short_history or bool(self._history) != saved or
                 channel not in ("conversations:load", "conversations:save") or
                 (self.setup_phase == "history_read" and channel != "conversations:load") or

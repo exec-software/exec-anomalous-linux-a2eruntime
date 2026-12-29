@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 27)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 28)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -245,7 +245,8 @@ for role in ("server", "desktop"):
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
                         for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
-                                                             (26, "clear", 3, "conversations:save")):
+                                                             (26, "clear", 3, "conversations:save"),
+                                                             (27, "stale", 3, "conversations:load")):
                             if revision < minimum:
                                 continue
                             turn = policy["live"]["history_" + name]
@@ -253,7 +254,8 @@ for role in ("server", "desktop"):
                                     turn["request_limit"] != 1024 or turn["response_limit"] != 1024 or
                                     turn["base_revision"] != prior or turn["thread_revision"] != 2 or
                                     turn["mode"] != "receipt" or turn["save"] != ["conversations:save", second] or
-                                    (name == "clear" and turn["drafts"] != {})):
+                                    (name == "clear" and turn["drafts"] != {}) or
+                                    (name == "stale" and turn["current_revision"] != 4)):
                                 raise ValueError(f"wrong conversation {name} session")
                             # A separate launch, using the same private read/replace/read protocol.
                             with channel(session=[turn["member"]]) as turn_fd:
@@ -268,7 +270,7 @@ for role in ("server", "desktop"):
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4}[revision] or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -288,7 +290,7 @@ fn main() {
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
                   "layout-edit-server", "setup-save-server", "setup-read-server",
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
-                  "history-clear-server", "checkpoint-server"] {
+                  "history-clear-server", "history-stale-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -311,7 +313,7 @@ fn main() {
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
-                                  "history-clear-server" | "checkpoint-server") {
+                                  "history-clear-server" | "history-stale-server" | "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read
