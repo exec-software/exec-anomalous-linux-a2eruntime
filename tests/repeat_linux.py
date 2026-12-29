@@ -45,6 +45,14 @@ SAVED_HISTORY = dict(HISTORY_PATCH, version=1, revision=1, threads=[dict(HISTORY
 MESSAGE = dict(id="note-1", role="user", content="Keep this note after restart.")
 STALE_CONTENT = "Replace this with a stale note."
 EDITED_HISTORY = dict(SAVED_HISTORY, revision=2, threads=[dict(HISTORY_THREAD, messages=[MESSAGE], revision=2)])
+CHECKPOINT = "conversations:save"
+# The real renderer submits the existing thread in stored key order and asks for a compact receipt.
+CHECKPOINT_PAYLOAD = (b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"createdAt":1700000000000,'
+                      b'"id":"desk-1","messages":[{"content":"Keep this note after restart.","id":"note-1","role":"user"}],'
+                      b'"pinnedAt":1700000000001,"revision":2,"title":"A2E notebook"}],"activeThreadId":"desk-1",'
+                      b'"pinned":[],"drafts":{}},"receipt"]}')
+CHECKPOINT_REPLY = (b'{"ok":true,"result":{"revision":2,"threads":[{"id":"desk-1","revision":2,'
+                    b'"title":"A2E notebook"}]}}')
 
 
 def message_patch(*, stale=False):
@@ -137,6 +145,27 @@ def _history_exchange(root, port, channel, pid, *, fresh=False, edited=False, st
     if len(request) > 1024 or fields.get(b"content-type") != [b"application/json"] or body != preference_body(value):
         raise ValueError("Linux conversation response differs from the stored snapshot")
     return dict(_wire_receipt(peer, request, response, body), channel=channel, value=value)
+
+
+def _renderer_checkpoint(root, port, pid):
+    """Replay exactly one compact renderer save without changing the accepted generation."""
+    path = root / "state/conversations.json"
+    locks = _history_locks(root, pid)
+    _history(root, edited=True)
+    before = _snapshot(path)
+    changed_ns = path.lstat().st_ctime_ns
+    args = json.loads(CHECKPOINT_PAYLOAD)["args"]
+    request = _post(port, CHECKPOINT, args)
+    if len(request) > 1024 or request.partition(b"\r\n\r\n")[2] != CHECKPOINT_PAYLOAD:
+        raise ValueError("Unexpected renderer checkpoint request")
+    peer, fields, body, response = _request(port, "/api/bridge", request, 1024)
+    _history(root, edited=True)
+    if (locks != _history_locks(root, pid) or before != _snapshot(path)
+            or changed_ns != path.lstat().st_ctime_ns):
+        raise ValueError("Linux renderer checkpoint changed the conversation or locks")
+    if fields.get(b"content-type") != [b"application/json"] or body != CHECKPOINT_REPLY:
+        raise ValueError("Linux renderer checkpoint did not return the compact receipt")
+    return dict(_wire_receipt(peer, request, response, body), channel=CHECKPOINT, value=json.loads(body)["result"])
 
 
 def _preference_exchange(root, port, channel):
@@ -262,14 +291,19 @@ def _targets(asset, members, *, live=False):
     return (None, *(_member(name, live=live) for name in members))
 
 
-def _static_members(order, layout=None):
+def _static_members(order, layout=None, *, renderer_checkpoint=False):
     """Exclude guest POSTs when staging files, keeping their live order on the wire."""
     channels = list(SURFACE_BODIES)
     if layout is not None:
         layout_evidence(layout)
         channels.append(COMMIT)
+    if renderer_checkpoint:
+        if layout is not None:
+            raise ValueError("Renderer checkpoint requires the reopened layout")
+        channels.append(CHECKPOINT)
     if (type(order) is not list or not 1 <= len(order) - len(channels) <= 19
             or any(type(n) is not str for n in order)
+            or (CHECKPOINT in order and not renderer_checkpoint)
             or [name for name in order if name in channels] != channels):
         raise ValueError("Expected ordered Lambda desktop requests")
     return [name for name in order if name not in channels]
@@ -451,7 +485,8 @@ def _edit_layout(root, port, layout):
 
 
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
-         lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False):
+         lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False,
+         renderer_checkpoint=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -470,10 +505,12 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
     saved = completion in ("setup_read", "restart", "history_restart", *HISTORY_PHASES)
+    if renderer_checkpoint and not (completion == "history_restart" and edited_history and reopen and lambda_desktop):
+        raise ValueError("Renderer checkpoint requires an edited conversation after restart")
     if renderer:
         static = members
         if lambda_desktop and completion not in (*COMPLETION, *HISTORY_PHASES):
-            static = _static_members(members, None if reopen else layout)
+            static = _static_members(members, None if reopen else layout, renderer_checkpoint=renderer_checkpoint)
         targets = _targets(asset, static, live=live)
         bodies = {name: read_renderer(directory, name, live=live) for name in targets}
         order = (None, *members) if lambda_desktop else targets
@@ -500,8 +537,13 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
             time.sleep(0.1)
         options = {"live": True} if live else {}
         exchanges = []
+        loaded = None
         for name, body in requests:
-            if lambda_desktop and (name in SURFACE_BODIES or name == COMMIT):
+            if renderer_checkpoint and name == CHECKPOINT:
+                loaded = _history_exchange(root, port, "conversations:load", process.pid, edited=True)
+                exchanges.append(_renderer_checkpoint(root, port, process.pid))
+                _check_profile_state(root, lambda_desktop, saved=True)
+            elif lambda_desktop and (name in SURFACE_BODIES or name == COMMIT):
                 if name == COMMIT:
                     folder = root / "state/dimension-settings"
                     store = folder / "settings.bin"
@@ -544,7 +586,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                 result["bridge"][channel] = _bridge(port, channel)
                 _check_profile_state(root, lambda_desktop, saved=saved)
             if completion == "history_restart":
-                reply = _history_exchange(root, port, "conversations:load", process.pid, edited=edited_history)
+                reply = loaded or _history_exchange(root, port, "conversations:load", process.pid, edited=edited_history)
                 result["bridge"]["conversations:load"] = {k: reply[k] for k in
                                                            ("status", "value", "body_bytes", "body_sha256")}
                 result["history"] = _history(root, edited=edited_history)
@@ -560,7 +602,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
                 lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False,
-                conversation_restart=False, conversation_edit=False):
+                conversation_restart=False, conversation_edit=False, renderer_checkpoint=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -568,13 +610,14 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         raise ValueError("Lambda desktop requires first-run profile reads")
     static = _static_members(members, layout) if lambda_desktop else members
     if layout is not None:
-        if sorted(_static_members(reopen_members)) != sorted(static):
+        if sorted(_static_members(reopen_members, renderer_checkpoint=renderer_checkpoint)) != sorted(static):
             raise ValueError("Reopened Linux renderer members differ from first launch")
     elif reopen_members is not None:
         raise ValueError("Unexpected Linux renderer restart")
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
+    conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
     history_phases = HISTORY_PHASES if conversation_edit else HISTORY
     setup_completion = setup_completion or conversation_restart
@@ -635,7 +678,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             elif saved:
                 mode = "--history-restart-worker" if conversation_restart else "--complete-worker"
                 if conversation_edit:
-                    mode = "--message-restart-worker"
+                    mode = "--checkpoint-worker" if renderer_checkpoint else "--message-restart-worker"
                 order = reopen_members
             elif phase == "edit":
                 mode, order = "--edit-worker", [min(static), *SURFACE_BODIES]
@@ -731,12 +774,14 @@ if __name__ == "__main__":
     completion_modes = {"--save-worker": "setup_save", "--read-worker": "setup_read", "--complete-worker": "restart",
                         "--history-save-worker": "history_save", "--history-read-worker": "history_read",
                         "--history-restart-worker": "history_restart", "--message-edit-worker": "history_edit",
-                        "--message-read-worker": "history_read", "--message-restart-worker": "history_restart"}
+                        "--message-read-worker": "history_read", "--message-restart-worker": "history_restart",
+                        "--checkpoint-worker": "history_restart"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True, reopen=True,
                               layout=sys.stdin.buffer.read(3073), completion=completion_modes[sys.argv[1]],
-                              edited_history=sys.argv[1].startswith("--message-"))))
+                              edited_history=sys.argv[1].startswith(("--message-", "--checkpoint-")),
+                              renderer_checkpoint=sys.argv[1] == "--checkpoint-worker")))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,

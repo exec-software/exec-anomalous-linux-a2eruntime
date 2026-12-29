@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveRenderer, SetupListener
+from a2e.probe_state import checkpoint_exchange
 from test_probe_renderer import request, setup_request
 
 
@@ -449,6 +450,81 @@ class LiveTests(unittest.TestCase):
         preferences["user"]["sha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "differs from WebView bridge"):
             server.receipt()
+
+    def test_only_one_unchanged_checkpoint_reaches_the_guest_after_load(self):
+        name = "conversations:save"
+        body, reply = checkpoint_exchange()
+        self.assertEqual((len(body), len(reply)), (316, 99))
+        self.assertEqual(sha256(body).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+        self.assertEqual(sha256(reply).hexdigest(), "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
+        stored = dict(json.loads(body)["args"][0], version=1)
+        data = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+        layout = b'{"antimatter.lambda.views":"desk"}'
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        readback = {k: b'{"ok":true,"result":' + v + b'}' for k, v in
+                    (("setup:get", setup), ("user:get", user), ("conversations:load", data))}
+        receipt = json.dumps(json.loads(reply)["result"], separators=(",", ":")).encode()
+
+        def launch(listener):
+            start(listener)
+            for item in ("index.html", SCRIPT, *SURFACE):
+                exchange(listener, item, restored=layout if item == "surface:open-layout" else None)
+            exchange(listener, name, commit=body, result=result)
+            # The font may arrive after all three ordered POSTs.
+            exchange(listener, FONT)
+            return dict(user_json_absent=False,
+                        preferences={"user": {"sha256": sha256(user).hexdigest()},
+                                     "setup": {"sha256": sha256(setup + b"\n").hexdigest()}},
+                        surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"],
+                        layout={"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()},
+                        history={"value": stored, "sha256": sha256(data).hexdigest()})
+
+        def renderer(loaded):
+            return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
+                                restored_layout=layout, history=True, checkpoint=True, readback=loaded)
+
+        with self.assertRaisesRegex(ValueError, "requires the verified revision"):
+            renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
+
+        def navigate(server):
+            for path in ("/", "/" + SCRIPT):
+                self.assertEqual(request(server, path)[0], 200)
+            self.assertEqual(setup_request(server, body)[0], 403)
+            for channel in (*SURFACE, "setup:get", "user:get"):
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+            self.assertEqual(setup_request(server, body)[0], 403)
+            self.assertEqual(setup_request(server, query("conversations:load"))[2], readback["conversations:load"])
+
+        result = receipt
+        with renderer(readback) as server:
+            navigate(server)
+            for invalid in (body + b" ", body.replace(b"note-1", b"note-2"), query(name),
+                            body.replace(b"Keep this", b"Edit this"), body.replace(b'"revision":2', b'"revision":1'),
+                            body.replace(b',"receipt"', b''), body.replace(b'"args":', b'"args":[],"args":')):
+                self.assertEqual(setup_request(server, invalid)[0], 403)
+            self.assertEqual(setup_request(server, body, Origin="http://elsewhere")[0], 403)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(lambda _: setup_request(server, body), range(2)))
+            self.assertEqual(sorted(row[0] for row in responses), [200, 403])
+            accepted, = [row for row in responses if row[0] == 200]
+            self.assertEqual((accepted[1]["X-From-Guest"], accepted[2]), ("yes", reply))
+            self.assertEqual(setup_request(server, body)[0], 403)
+            self.assertEqual(request(server, "/" + FONT)[0], 200)
+        record = server.receipt()
+        self.assertEqual(record["order"][-2:], [name, FONT])
+        self.assertEqual(record["checkpoint_requests"], 1)
+        self.assertEqual(record["bridge_sha256"][name], sha256(reply).hexdigest())
+        server._bridge_sha256[name] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "incorrect WebView checkpoint"):
+            server.receipt()
+
+        result = receipt.replace(b"desk-1", b"desk-2")
+        with self.assertRaisesRegex(ValueError, "unexpected health response"), renderer(readback) as server:
+            navigate(server)
+            with self.assertRaises(RemoteDisconnected):
+                setup_request(server, body)
+        self.assertNotIn(name, server._order)
 
     def test_wrong_surface_reply_never_reaches_browser(self):
         name = "surface:get"

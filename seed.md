@@ -127,9 +127,14 @@ exactly and the remaining four passed the setup timestamp checks.
 saves a message to the original thread. A stale edit returns the same
 accepted message without a second write. The reopened WebView reads
 revision 2. Linux matched 58 of 62 responses exactly and the remaining
-four passed the setup timestamp checks. Next, exercise a conversation
-save originating in the renderer. Keep model requests, event streaming
-and personal profiles separate.
+four passed the setup timestamp checks.
+[ADR 0032](docs/adr/0032-renderer-checkpoint.md) covers v24. The reopened
+WebView sends one unchanged autosave to the guest. The application reads
+revision 2 and responds with a compact receipt without rewriting the file.
+Linux matched 59 of 63 replies exactly. The same four timestamp checks
+passed. Next, exercise an actual draft edit in the WebView, save it on
+the disposable profile and verify the draft after restart. Keep model
+requests, event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

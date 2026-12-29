@@ -546,7 +546,7 @@ class ProbeTests(unittest.TestCase):
 
     def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                       lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
-                      conversation_restart=False, conversation_edit=False):
+                      conversation_restart=False, conversation_edit=False, renderer_checkpoint=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -557,7 +557,7 @@ class ProbeTests(unittest.TestCase):
                                         first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop,
                                         lambda_layout=lambda_layout, lambda_edit=lambda_edit,
                                         setup_completion=setup_completion, conversation_restart=conversation_restart,
-                                        conversation_edit=conversation_edit)
+                                        conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -797,6 +797,26 @@ class ProbeTests(unittest.TestCase):
                 policy["live"]["history_edit"].update(change)
             with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, "conversation edit"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_checkpoint_requires_exact_wire_digests_and_a_single_reopened_slot_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"requests": 2}, {"requests": True}, {"revision": 1}, {"mode": "full"},
+                       {"body_sha256": "a" * 64}, {"reply_sha256": "b" * 64}, {"request_limit": 1025},
+                       {"channel": "conversations:load"}, {"extra": 1}, None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            live = report["linux_probe"]["live"]
+            if change is None:
+                del live["checkpoint"]
+            else:
+                live["checkpoint"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid renderer checkpoint"):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()

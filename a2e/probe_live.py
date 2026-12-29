@@ -14,11 +14,11 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import history_edit_patch, history_patch
+    from .probe_state import checkpoint_exchange, history_edit_patch, history_patch
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import history_edit_patch, history_patch
+    from probe_state import checkpoint_exchange, history_edit_patch, history_patch
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -29,6 +29,7 @@ _SURFACE = {
 }
 
 
+_CHECKPOINT = "conversations:save"
 _COMMIT = "surface:commit-layout"
 _COMMITTED = b'{"ok":true,"result":1}'
 
@@ -47,6 +48,10 @@ def _bridge_request(channel, port, layout=None, *, version=0, edit_slot=None):
         body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
     else:
         raise ValueError("unsupported live guest channel")
+    return _post(port, body)
+
+
+def _post(port, body):
     host = f"127.0.0.1:{port}"
     return (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
             f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
@@ -178,16 +183,23 @@ class LiveListener(HealthListener):
         deadline = monotonic() + 12
         while not self.browser.cancelled.is_set() and monotonic() < deadline:
             try:
-                name, self.layout, self._peer, self._done = self.browser.pending.get(timeout=0.05)
+                name, payload, self._peer, self._done = self.browser.pending.get(timeout=0.05)
                 break
             except Empty:
                 continue
         else:
             raise ValueError("live browser did not supply the next signed request")
         self.slot = self.names.index(name)
+        self.layout = payload if name == _COMMIT else None
         self.bridge_call = name if name in self.browser._guest_channels else None
         self.restoring = self.bridge_call == "surface:open-layout" and self.browser._restored is not None
-        if self.bridge_call:
+        if self.bridge_call == _CHECKPOINT:
+            self.asset = None
+            if payload != self.browser._checkpoint[0]:
+                raise ValueError("wrong renderer checkpoint")
+            self.index = self.browser._checkpoint[1]
+            self._request = _post(self.port, payload)
+        elif self.bridge_call:
             self.asset = None
             if self.restoring:
                 self.index = _opened(self.browser._restored, self.browser._version)
@@ -259,7 +271,8 @@ class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
-                 lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False):
+                 lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
+                 checkpoint=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -291,6 +304,12 @@ class LiveRenderer(Renderer):
             if not self._profile:
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
+        self._checkpoint = None
+        if checkpoint:
+            if not history or not self._guest_channels or layout_version != 1:
+                raise ValueError("checkpoint requires a reopened conversation")
+            self._checkpoint = checkpoint_exchange(self._history)
+            self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
         self._unused = {"index.html", *members, *self._guest_channels}
@@ -342,18 +361,22 @@ class LiveRenderer(Renderer):
             super().__exit__(*exc)
 
     def _dispatch(self, client, name):
-        name, layout = name if isinstance(name, tuple) else (name, None)
+        name, payload = name if isinstance(name, tuple) else (name, None)
         with self._lock:
             if (name not in self._unused or (name != "index.html" and "index.html" in self._unused)
                     or (name == "surface:open-layout" and "surface:get" in self._unused)
-                    or (name == _COMMIT and ("surface:open-layout" in self._unused or not layout))
+                    or (name == _COMMIT and ("surface:open-layout" in self._unused or not payload))
                     or self.cancelled.is_set()):
                 raise ValueError("live request outside renderer session")
+            if name == _CHECKPOINT:
+                if (not self._checkpoint or payload != self._checkpoint[0] or self._history_requests != 1
+                        or "surface:open-layout" not in self._order):
+                    raise ValueError("unexpected renderer checkpoint")
             if name == _COMMIT:
-                self._layout = layout
+                self._layout = payload
             self._unused.remove(name)
             done = Event()
-            self.pending.put_nowait((name, layout, client, done))
+            self.pending.put_nowait((name, payload, client, done))
         while not done.wait(0.05):
             if self.cancelled.is_set() or self._task.done():
                 break
@@ -367,6 +390,8 @@ class LiveRenderer(Renderer):
                 if name not in self._files or response["body_sha256"] != self._files[name][2]:
                     raise ValueError("wrong live renderer digest")
                 self._served[name] = response["body_sha256"]
+            if name == _CHECKPOINT:
+                self._bridge_sha256[name] = response["body_sha256"]
             self._order.append(name)
             self._bytes += response["body_bytes"]
             self._budget -= response["body_bytes"]
@@ -399,6 +424,11 @@ class LiveRenderer(Renderer):
                     or snapshot.get("sha256") != sha256(data).hexdigest()):
                 raise ValueError("missing or incorrect WebView history read")
             record["history_requests"] = self._history_requests
+        if self._checkpoint:
+            if (self._order.count(_CHECKPOINT) != 1 or
+                    self._bridge_sha256.get(_CHECKPOINT) != sha256(self._checkpoint[1]).hexdigest()):
+                raise ValueError("missing or incorrect WebView checkpoint")
+            record["checkpoint_requests"] = 1
         replies = len(self._order) + record["setup_requests"] + self._profile_requests + self._history_requests
         if (not self.server or self._unused or set(record["files"]) != set(self._files)
                 or not self._order or self._order[0] != "index.html" or not record["setup_requests"]

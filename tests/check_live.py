@@ -16,9 +16,9 @@ import time
 
 from check_repeat import (check_history, check_launch, check_preferences, check_snapshot, compare_sockets,
                           default_bytes, received_layout, reliquary, require, setup_bytes)
-from repeat_linux import (COMMIT, COMMITTED, COMPLETION, EDITED_HISTORY, HISTORY, HISTORY_PHASES, HISTORY_THREAD,
-                          MESSAGE, OPEN_LAYOUT, SAVED_HISTORY, STALE_CONTENT, SURFACE_BODIES, SURFACE_FILES,
-                          check_linux, edited_layout, layout_evidence,
+from repeat_linux import (CHECKPOINT, CHECKPOINT_PAYLOAD, CHECKPOINT_REPLY, COMMIT, COMMITTED, COMPLETION,
+                          EDITED_HISTORY, HISTORY, HISTORY_PHASES, HISTORY_THREAD, MESSAGE, OPEN_LAYOUT, SAVED_HISTORY,
+                          STALE_CONTENT, SURFACE_BODIES, SURFACE_FILES, check_linux, edited_layout, layout_evidence,
                           preference_body, read_renderer, reopened_body)
 
 
@@ -219,7 +219,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    editing_history = policy.get("schema") == "a2e.linux.probe.v23"
+    checkpoint = policy.get("schema") == "a2e.linux.probe.v24"
+    editing_history = checkpoint or policy.get("schema") == "a2e.linux.probe.v23"
     history = editing_history or policy.get("schema") == "a2e.linux.probe.v22"
     completing = history or policy.get("schema") == "a2e.linux.probe.v21"
     persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
@@ -242,6 +243,16 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
                 "wrong signed conversation edit scope")
     else:
         require("history_edit" not in signed, "unexpected conversation edit scope")
+    if checkpoint:
+        expected = dict(channel=CHECKPOINT, mode="receipt", revision=2, requests=1, request_limit=1024,
+                        response_limit=1024, body_sha256=sha256(CHECKPOINT_PAYLOAD).hexdigest(),
+                        reply_sha256=sha256(CHECKPOINT_REPLY).hexdigest())
+        require(reliquary.canonical(signed.get("checkpoint")) == reliquary.canonical(expected),
+                "wrong signed renderer checkpoint scope")
+    else:
+        require("checkpoint" not in signed, "unexpected renderer checkpoint scope")
+    if not checkpoint or not reopen:
+        require("checkpoint_requests" not in renderer, "unexpected renderer checkpoint")
     if not history or not reopen:
         require("history" not in guest["live_server"] and "history_requests" not in renderer,
                 "unexpected conversation read")
@@ -281,6 +292,10 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
             history_body = preference_body(EDITED_HISTORY if editing_history else SAVED_HISTORY)
             history_bytes = len(history_body) * history_requests
             expected["conversations:load"] = sha256(history_body).hexdigest()
+            if checkpoint:
+                require(type(renderer.get("checkpoint_requests")) is int and renderer["checkpoint_requests"] == 1,
+                        "expected one renderer checkpoint")
+                expected[CHECKPOINT] = sha256(CHECKPOINT_REPLY).hexdigest()
         require(renderer.get("bridge_sha256") == expected, "wrong delivered first-run bridge digests")
     else:
         require(signed["bridge"] == ["setup:get"] and "profile_function" not in signed and profile is None
@@ -299,14 +314,17 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
         require("edit" not in signed and "edit" not in guest, "unexpected Lambda edit")
     if persist:
         count = len(files) + len(channels)
+        reopened = count + int(checkpoint)
         expected = dict(expected_version=0, max_bytes=3072, commits=1,
-                        reopen=dict(clients=count, waits=2*count, response_limit=4096, read_limit=921600))
+                        reopen=dict(clients=reopened, waits=2*reopened, response_limit=4096, read_limit=921600))
         require(layout is not None and clients == count + 1
                 and reliquary.canonical(signed.get("layout")) == reliquary.canonical(expected),
                 "wrong signed Lambda layout scope")
         if reopen:
-            clients = count
+            clients = reopened
             channels[OPEN_LAYOUT] = reopened_body(layout, 2 if editing else 1)
+            if checkpoint:
+                channels[CHECKPOINT] = CHECKPOINT_REPLY
         else:
             channels[COMMIT] = COMMITTED
     else:
@@ -411,20 +429,32 @@ def check_restart(first, second):
             require(len(checkpoint) == 4 and restored == [*checkpoint[:2], checkpoint[-1]],
                     "conversation response changed on read-back")
             expected["conversations:load"] = restored[-1]
+            renderer = second["renderer"]
+            if "checkpoint_requests" in renderer:
+                order = renderer["order"]
+                sent = [row["body_sha256"] for row in after["services"] if row["operation"] == "net.send_some"]
+                require(editing_history and type(renderer["checkpoint_requests"]) is int
+                        and renderer["checkpoint_requests"] == 1 and order.count(CHECKPOINT) == 1
+                        and OPEN_LAYOUT in order and order.index(OPEN_LAYOUT) < order.index(CHECKPOINT)
+                        and len(sent) == len(order)
+                        and sent[order.index(CHECKPOINT)] == sha256(CHECKPOINT_REPLY).hexdigest(),
+                        "missing renderer checkpoint or incorrect compact reply")
+                expected[CHECKPOINT] = sent[order.index(CHECKPOINT)]
         require(second["renderer"]["bridge_sha256"] == expected,
                 "bridge bodies changed between save, read-back and final WebView")
     require(end <= start, "overlapping desktop launches")
 
 
 def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
-          setup_completion=False, conversation_restart=False, conversation_edit=False):
+          setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    editing_history = policy.get("schema") == "a2e.linux.probe.v23"
+    checkpoint = policy.get("schema") == "a2e.linux.probe.v24"
+    editing_history = checkpoint or policy.get("schema") == "a2e.linux.probe.v23"
     history = editing_history or policy.get("schema") == "a2e.linux.probe.v22"
     completing = history or policy.get("schema") == "a2e.linux.probe.v21"
     persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
@@ -438,6 +468,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(completing or not setup_completion, "package with --setup-completion first")
     require(history or not conversation_restart, "package with --conversation-restart first")
     require(editing_history or not conversation_edit, "package with --conversation-edit first")
+    require(checkpoint or not renderer_checkpoint, "package with --renderer-checkpoint first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -523,7 +554,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces.values()], setup=setup,
                            members=list(orders["fresh"]), live=True, first_run_profile=fresh,
                            lambda_desktop=surface, layout=initial, lambda_edit=editing, setup_completion=completing,
-                           conversation_restart=history, conversation_edit=editing_history,
+                           conversation_restart=history, conversation_edit=editing_history, renderer_checkpoint=checkpoint,
                            reopen_members=list(orders["restart"]) if persist else None)
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
         server = guest[phase] if desktop is None else desktop["live_server"]
@@ -546,7 +577,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         else:
             require("history" not in control, "unexpected Linux conversation checkpoint")
         compare_sockets(traces[phase], control, index=index, assets=orders[phase],
-                        preferences=server.get("preferences"), edited_history=edited, **options[phase])
+                        preferences=server.get("preferences"), edited_history=edited,
+                        renderer_checkpoint=checkpoint and phase == "restart", **options[phase])
         if fresh and desktop is not None:
             compare_bridge(control, setup, profile, saved=saved, history=history and saved, edited_history=edited)
         if surface:
@@ -578,6 +610,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     result["linux_" + phase] = control
                 if editing_history:
                     scope += ", and a pinned conversation edited once and restored unchanged after a stale save"
+                    if checkpoint:
+                        scope += " with one compact renderer checkpoint and no new publication"
                 else:
                     scope += ", and a pinned conversation saved and read back byte for byte"
         elif editing:
@@ -598,9 +632,10 @@ if __name__ == "__main__":
     parser.add_argument("--setup-completion", action="store_true", help="require signed v21 setup save and read-back")
     parser.add_argument("--conversation-restart", action="store_true", help="require signed v22 conversation restart")
     parser.add_argument("--conversation-edit", action="store_true", help="require signed v23 edit and stale save")
+    parser.add_argument("--renderer-checkpoint", action="store_true", help="require signed v24 renderer receipt")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
                            lambda_edit=args.lambda_edit, setup_completion=args.setup_completion,
-                           conversation_restart=args.conversation_restart, conversation_edit=args.conversation_edit),
-                     indent=2))
+                           conversation_restart=args.conversation_restart, conversation_edit=args.conversation_edit,
+                           renderer_checkpoint=args.renderer_checkpoint), indent=2))

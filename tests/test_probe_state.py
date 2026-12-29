@@ -216,7 +216,8 @@ class StateGrantTests(unittest.TestCase):
     def lock_startup(self, scenario="startup"):
         grant = self.first_launch.enter_context(StateGrant(
             self.parent, scenario, conversation_restart=getattr(self, "conversation_restart", False),
-            conversation_edit=getattr(self, "conversation_edit", False)))
+            conversation_edit=getattr(self, "conversation_edit", False),
+            renderer_checkpoint=getattr(self, "renderer_checkpoint", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1709,6 +1710,13 @@ class StateGrantTests(unittest.TestCase):
         self.assertEqual(editor.read_history(path, 32505856), self.edited_body if stale else self.history_body)
 
     def test_history_edit_reads_both_revisions_and_keeps_one_file_after_a_stale_save(self):
+        self.check_edited_history(checkpoint=False)
+
+    def test_renderer_checkpoint_requires_an_extra_read_and_forbids_publication(self):
+        self.check_edited_history(checkpoint=True)
+
+    def check_edited_history(self, checkpoint):
+        self.renderer_checkpoint = checkpoint
         self.conversation_edit = True
         path = self.state / "conversations.json"
         channel = "conversations:save"
@@ -1757,6 +1765,17 @@ class StateGrantTests(unittest.TestCase):
         with reader.reopen() as final:
             self.start_live_restart(final, full=True)
             self.restore_desk(final, self.desk_path, self.desk())
+            self.assertEqual(final.checkpoint, checkpoint)
+            if checkpoint:
+                with self.assertRaisesRegex(ValueError, "incomplete live renderer"):
+                    final.settings_evidence()
+                with patch("os.write", side_effect=AssertionError("checkpoint rewrote history")):
+                    self.begin_history_edit(final, stale=True)
+                    with self.assertRaises(ValueError):
+                        final.write_history(self.history_file, self.edited_body, True)
+                    with self.assertRaises(ValueError):
+                        final.read_history(self.history_file, 32505856)
+                    self.http_response(final)
             self.assertEqual(final.settings_evidence(), self.settings)
             self.assertEqual(final.history_evidence(), self.history)
         current = path.stat()

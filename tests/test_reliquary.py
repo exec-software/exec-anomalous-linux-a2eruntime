@@ -1412,20 +1412,23 @@ class SignedTests(unittest.TestCase):
             completion = self.completion_policy(layout)
             history = self.history_policy(completion)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
-                                     (completion, 3), (history, 3), (self.message_policy(history), 3)):
+                                     (completion, 3), (history, 3), (self.message_policy(history), 3),
+                                     (self.checkpoint_policy(self.message_policy(history)), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
-                               conversation_restart="history" in live, conversation_edit="history_edit" in live)
+                               conversation_restart="history" in live, conversation_edit="history_edit" in live,
+                               renderer_checkpoint="checkpoint" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
                     self.assertEqual(live["clients"], 20 + posts)
                     self.assertEqual(live["wait"]["count"], 2 * (20 + posts))
                     if posts == 3:
-                        self.assertEqual(live["layout"]["reopen"]["clients"], 22)
-                        self.assertEqual(live["layout"]["reopen"]["waits"], 44)
+                        reopened = 23 if "checkpoint" in live else 22
+                        self.assertEqual(live["layout"]["reopen"]["clients"], reopened)
+                        self.assertEqual(live["layout"]["reopen"]["waits"], 2 * reopened)
                 else:
                     with self.assertRaisesRegex(ValueError, "too many live renderer clients"):
                         re.admit(self.signed(), self.public)
@@ -1586,6 +1589,48 @@ class SignedTests(unittest.TestCase):
             "stale_content": "Replace this with a stale note.",
         }
         return dict(history, schema="a2e.linux.probe.v23", live=dict(live, history_edit=edit))
+
+    @staticmethod
+    def checkpoint_policy(edited):
+        live = deepcopy(edited["live"])
+        live["layout"]["reopen"].update(clients=live["clients"], waits=2 * live["clients"])
+        live["checkpoint"] = {
+            "channel": "conversations:save", "mode": "receipt", "revision": 2, "requests": 1,
+            "request_limit": 1024, "response_limit": 1024,
+            "body_sha256": "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231",
+            "reply_sha256": "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda",
+        }
+        return dict(edited, schema="a2e.linux.probe.v24", live=live)
+
+    def test_v24_binds_one_unchanged_renderer_checkpoint_to_the_reopened_browser(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        previous = self.message_policy(history)
+        policy = self.report["linux_probe"] = self.checkpoint_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], renderer_checkpoint=True)
+        with self.assertRaisesRegex(ValueError, "checkpoint requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], renderer_checkpoint=True)
+        options = live["checkpoint"]
+        mutations = [{k: v for k, v in options.items() if k != key} for key in options]
+        mutations.extend(dict(options, **{k: v}) for k, v in (
+            ("channel", "conversations:load"), ("mode", "snapshot"), ("requests", True),
+            ("requests", 2), ("revision", 2.0), ("revision", 1), ("body_sha256", options["reply_sha256"]),
+            ("reply_sha256", "f" * 64), ("request_limit", 1025), ("response_limit", 4096), ("extra", 0)))
+        for changed in [previous["live"], dict(live, layout=previous["live"]["layout"]),
+                        *(dict(live, checkpoint=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(checkpoint=changed.get("checkpoint")):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], renderer_checkpoint=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], conversation_edit=True)
 
     def test_v23_pins_the_message_and_stale_alternative_to_the_same_revision(self):
         _, profile, renderer = self.install_profile()
@@ -2043,6 +2088,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(edited, self.message_policy(history))
             self.assertEqual(edited["operations"], history["operations"])
             check_live(stage / re.DATA / "renderer", edited["live"], session["session"], conversation_edit=True)
+            install_probe(stage, self.report, renderer_checkpoint=True)
+            checkpoint = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(checkpoint, self.checkpoint_policy(edited))
+            self.assertEqual(checkpoint["operations"], edited["operations"])
+            check_live(stage / re.DATA / "renderer", checkpoint["live"], session["session"], renderer_checkpoint=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))
