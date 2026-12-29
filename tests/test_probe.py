@@ -547,7 +547,7 @@ class ProbeTests(unittest.TestCase):
     def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                       lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                      conversation_draft=False, clear_draft=False, stale_draft=False):
+                      conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -560,7 +560,7 @@ class ProbeTests(unittest.TestCase):
                                         setup_completion=setup_completion, conversation_restart=conversation_restart,
                                         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
                                         conversation_draft=conversation_draft, clear_draft=clear_draft,
-                                        stale_draft=stale_draft)
+                                        stale_draft=stale_draft, preserve_clear=preserve_clear)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -800,6 +800,32 @@ class ProbeTests(unittest.TestCase):
                 policy["live"]["history_edit"].update(change)
             with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, "conversation edit"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_preserve_clear_refuses_a_writable_or_downgraded_replay_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in (True, 0, "false", "downgrade", "checkpoint", None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, clear_draft=True, stale_draft=True, preserve_clear=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            error = "stale draft"
+            if change is None:
+                del live["history_stale"]["allow_replace"]
+            elif change == "downgrade":
+                policy["schema"] = "a2e.linux.probe.v27"
+            elif change == "checkpoint":
+                live["checkpoint"]["revision"] = 5
+                error = "renderer checkpoint"
+            else:
+                live["history_stale"]["allow_replace"] = change
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, error):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()

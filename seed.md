@@ -149,12 +149,18 @@ both paths. Both preserve the note at thread revision 2. Linux matched
 71 of 75 responses exactly and four passed the existing timestamp checks.
 The flag `stale_draft_restored` records an application bug.
 
-Next, compare a corrected build with this reference. Check that a stale
-save preserves both an empty draft map and newer unsent text. Require an
-unchanged file through restart in both cases and verify that a fresh edit
-can still succeed. Keep v27 reproducible on the affected build. The
-model-free profile disables typing. Keep model requests, event streaming
-and personal profiles separate.
+[ADR 0036](docs/adr/0036-preserve-clear.md) covers the corrected v28
+comparison. The identical old request now receives the revision 4 receipt.
+The same private file survives the delayed save, load, independent read
+and WebView checkpoint. A2E removes write access for the replay. A
+successful comparison requires the application to complete both calls.
+
+Next, promote the separate newer-text and fresh-edit experiments into
+a paired test. Keep the newer unsent text at revision 4 through a stale
+save, then require one replacement for a fresh edit and verify it after
+restart. Preserve v27 on the affected build and v28 as the empty-draft
+control. The model-free profile disables typing. Keep model requests,
+event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

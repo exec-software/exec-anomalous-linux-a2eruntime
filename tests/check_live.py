@@ -187,7 +187,7 @@ def check_default(decision, report, function, expected):
 
 
 def compare_bridge(control, setup, profile, *, saved=False, history=False, edited_history=False,
-                   draft=False, cleared=False, stale_draft=False):
+                   draft=False, cleared=False, stale_draft=False, preserve_clear=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
     require(control.get("user_json_absent") is (not saved), "unexpected Linux profile state")
     expected = {}
@@ -196,7 +196,8 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False, edite
         body = preference_body(value) if saved else bridge_body(value)
         expected[channel] = dict(status=200, value=value, body_bytes=len(body), body_sha256=sha256(body).hexdigest())
     if history:
-        value = history_value(edited=edited_history, draft=draft, cleared=cleared, stale_draft=stale_draft)
+        value = history_value(edited=edited_history, draft=draft, cleared=cleared or preserve_clear,
+                              stale_draft=stale_draft and not preserve_clear)
         body = preference_body(value)
         expected["conversations:load"] = dict(status=200, value=value,
                                                body_bytes=len(body), body_sha256=sha256(body).hexdigest())
@@ -222,7 +223,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    replaying = policy.get("schema") == "a2e.linux.probe.v27"
+    preserving = policy.get("schema") == "a2e.linux.probe.v28"
+    replaying = preserving or policy.get("schema") == "a2e.linux.probe.v27"
     clearing = replaying or policy.get("schema") == "a2e.linux.probe.v26"
     drafting = clearing or policy.get("schema") == "a2e.linux.probe.v25"
     checkpoint = drafting or policy.get("schema") == "a2e.linux.probe.v24"
@@ -269,11 +271,13 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
         expected = dict(member=signed["members"][0], save=STALE_PHASES["history_stale"], clients=4, waits=8,
                         base_revision=3, current_revision=4, thread_revision=2, request_limit=1024, response_limit=1024,
                         mode="receipt", body_sha256=sha256(STALE_PAYLOAD).hexdigest())
+        if preserving:
+            expected["allow_replace"] = False
         require(reliquary.canonical(signed.get("history_stale")) == reliquary.canonical(expected),
                 "wrong signed stale draft scope")
     else:
         require("history_stale" not in signed, "unexpected stale draft scope")
-    state = dict(draft=drafting, cleared=clearing, stale_draft=replaying)
+    state = dict(draft=drafting, cleared=clearing, stale_draft=replaying and not preserving)
     if checkpoint:
         payload = checkpoint_payload(**state)
         reply = compact_reply(**state)
@@ -401,7 +405,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     return {name: responses[name] for name in order[1:]}
 
 
-def check_restart(first, second):
+def check_restart(first, second, *, preserve_clear=False):
     """Bind the windows and optional edit to sequential launches on one private profile."""
     def directory(run):
         rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
@@ -429,6 +433,7 @@ def check_restart(first, second):
     require(not drafting or editing_history, "missing edit before draft")
     require(not clearing or drafting, "missing draft before clear")
     require(not replaying or clearing, "missing clear before stale draft")
+    require(not preserve_clear or replaying, "missing stale draft replay after clear")
     for phase in (*COMPLETION, *STALE_PHASES):
         if phase not in first:
             continue
@@ -441,10 +446,10 @@ def check_restart(first, second):
             check_history(run.get("history"), edited=editing_history and phase != "history_save",
                           draft=drafting and phase not in ("history_save", "history_edit"),
                           cleared=clearing and phase in ("history_clear", "history_stale", "history_read"),
-                          stale_draft=replaying and phase in ("history_stale", "history_read"))
+                          stale_draft=replaying and not preserve_clear and phase in ("history_stale", "history_read"))
             next_phase = {"history_save": "history_edit", "history_edit": "history_draft",
                           "history_draft": "history_clear", "history_clear": "history_stale"}.get(phase)
-            if next_phase in first:
+            if next_phase in first and not (preserve_clear and next_phase == "history_stale"):
                 check_history(first[next_phase].get("history"), edited=True, draft=next_phase == "history_draft",
                               cleared=next_phase == "history_clear", stale_draft=next_phase == "history_stale")
                 require(run["history"]["modified_ms"] < first[next_phase]["history"]["modified_ms"],
@@ -491,16 +496,17 @@ def check_restart(first, second):
             if replaying:
                 replay = [row["body_sha256"] for row in first["history_stale"]["services"]
                           if row["operation"] == "net.send_some"]
-                full = sha256(preference_body(STALE_HISTORY)).hexdigest()
-                require(replay == [*checkpoint[:2], sha256(STALE_REPLY).hexdigest(), full],
-                        "wrong stale draft receipt or restored draft body")
+                full = sha256(preference_body(CLEARED_HISTORY if preserve_clear else STALE_HISTORY)).hexdigest()
+                receipt = CLEAR_REPLY if preserve_clear else STALE_REPLY
+                require(replay == [*checkpoint[:2], sha256(receipt).hexdigest(), full],
+                        "wrong stale draft receipt or conversation body")
             require(restored == [*checkpoint[:2], full],
                     "conversation response changed on read-back")
             expected["conversations:load"] = restored[-1]
             renderer = second["renderer"]
             if "checkpoint_requests" in renderer:
                 order = renderer["order"]
-                reply = compact_reply(draft=drafting, cleared=clearing, stale_draft=replaying)
+                reply = compact_reply(draft=drafting, cleared=clearing, stale_draft=replaying and not preserve_clear)
                 sent = [row["body_sha256"] for row in after["services"] if row["operation"] == "net.send_some"]
                 require(editing_history and type(renderer["checkpoint_requests"]) is int
                         and renderer["checkpoint_requests"] == 1 and order.count(CHECKPOINT) == 1
@@ -516,14 +522,15 @@ def check_restart(first, second):
 
 def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
           setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-          conversation_draft=False, clear_draft=False, stale_draft=False):
+          conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    replaying = policy.get("schema") == "a2e.linux.probe.v27"
+    preserving = policy.get("schema") == "a2e.linux.probe.v28"
+    replaying = preserving or policy.get("schema") == "a2e.linux.probe.v27"
     clearing = replaying or policy.get("schema") == "a2e.linux.probe.v26"
     drafting = clearing or policy.get("schema") == "a2e.linux.probe.v25"
     checkpoint = drafting or policy.get("schema") == "a2e.linux.probe.v24"
@@ -544,7 +551,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(checkpoint or not renderer_checkpoint, "package with --renderer-checkpoint first")
     require(drafting or not conversation_draft, "package with --conversation-draft first")
     require(clearing or not clear_draft, "package with --clear-draft first")
-    require(replaying or not stale_draft, "package with --stale-draft first")
+    require(not stale_draft or (replaying and not preserving), "package with --stale-draft first")
+    require(preserving or not preserve_clear, "package with --preserve-clear first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -594,7 +602,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                 launches[phase] = None
         launches["restart"] = guest["reopen"]
         restored = edited_layout(initial) if editing else initial
-        check_restart(guest, guest["reopen"])
+        check_restart(guest, guest["reopen"], preserve_clear=preserving)
     else:
         require("reopen" not in guest, "unexpected second live desktop")
 
@@ -636,6 +644,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                            lambda_desktop=surface, layout=initial, lambda_edit=editing, setup_completion=completing,
                            conversation_restart=history, conversation_edit=editing_history, renderer_checkpoint=checkpoint,
                            conversation_draft=drafting, clear_draft=clearing, stale_draft=replaying,
+                           preserve_clear=preserving,
                            reopen_members=list(orders["restart"]) if persist else None)
     previous_history = None
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
@@ -651,13 +660,14 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         cleared = replay or clearing and phase in ("history_clear", "history_read", "restart")
         draft = cleared or drafting and phase in ("history_draft", "history_read", "restart")
         edited = draft or editing_history and phase in ("history_edit", "history_read", "restart")
-        state = dict(draft=draft, cleared=cleared, stale_draft=replay)
+        state = dict(draft=draft, cleared=cleared, stale_draft=replay, preserve_clear=preserving and replay)
         if history and phase in (*history_phases, "restart"):
             check_history(control.get("history"), edited=edited, **state)
-            if phase in ("history_edit", "history_draft", "history_clear", "history_stale"):
+            if phase in ("history_edit", "history_draft", "history_clear") or (
+                    phase == "history_stale" and not preserving):
                 require(previous_history["modified_ms"] < control["history"]["modified_ms"],
                         "Linux conversation publication did not follow the previous save")
-            elif phase in ("history_read", "restart"):
+            elif phase in ("history_stale", "history_read", "restart"):
                 require(control["history"] == previous_history, "Linux conversations changed on restart")
             previous_history = control["history"]
         else:
@@ -704,9 +714,13 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                         == reopened["history"]["value"]["drafts"] == {"desk-1": DRAFT}
                         for runs, prefix, reopened in ((guest, "", guest["reopen"]["live_server"]),
                                                        (result, "linux_", result["linux_reopen"])))
-                    require(result["stale_draft_restored"], "stale draft restoration was not reproduced")
-                    scope += ", and a known application bug reproduced on both runs. A stale revision 3 save "
-                    scope += "restored the cleared draft at revision 5 and the note stayed at revision 2"
+                    require(result["stale_draft_restored"] is not preserving, "wrong stale draft outcome")
+                    if preserving:
+                        scope += ", and a stale revision 3 save left the draft cleared at revision 4 and the note "
+                        scope += "at revision 2 without rewriting the conversation"
+                    else:
+                        scope += ", and a known application bug reproduced on both runs. A stale revision 3 save "
+                        scope += "restored the cleared draft at revision 5 and the note stayed at revision 2"
                 elif clearing:
                     scope += ", and a saved draft cleared once with the accepted note unchanged through a duplicate "
                     scope += "clear, read-back and renderer checkpoint"
@@ -741,10 +755,12 @@ if __name__ == "__main__":
     parser.add_argument("--conversation-draft", action="store_true", help="require signed v25 draft restoration")
     parser.add_argument("--clear-draft", action="store_true", help="require signed v26 draft clear and duplicate")
     parser.add_argument("--stale-draft", action="store_true", help="reproduce signed v27 stale draft restoration bug")
+    parser.add_argument("--preserve-clear", action="store_true", help="require signed v28 stale save without replacement")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
                            lambda_edit=args.lambda_edit, setup_completion=args.setup_completion,
                            conversation_restart=args.conversation_restart, conversation_edit=args.conversation_edit,
                            renderer_checkpoint=args.renderer_checkpoint, conversation_draft=args.conversation_draft,
-                           clear_draft=args.clear_draft, stale_draft=args.stale_draft), indent=2))
+                           clear_draft=args.clear_draft, stale_draft=args.stale_draft,
+                           preserve_clear=args.preserve_clear), indent=2))

@@ -416,7 +416,10 @@ def _acquire(directory, create, name=_LOCK):
 
 class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
-                 renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False):
+                 renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
+                 preserve_clear=False):
+        self.preserve_clear = preserve_clear
+        stale_draft = stale_draft or preserve_clear
         self.stale_draft = stale_draft
         clear_draft = clear_draft or stale_draft
         self.clear_draft = clear_draft
@@ -539,7 +542,8 @@ class StateGrant:
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
                            conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit,
                            renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft,
-                           clear_draft=self.clear_draft, stale_draft=self.stale_draft)
+                           clear_draft=self.clear_draft, stale_draft=self.stale_draft,
+                           preserve_clear=self.preserve_clear)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -581,9 +585,13 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not self.clear_draft:
             return 3
-        if self.setup_phase == "history_clear" or not self.stale_draft:
+        if self.setup_phase == "history_clear" or not self.stale_draft or self.preserve_clear:
             return 4
         return 5
+
+    @property
+    def replay_read_only(self):
+        return self.preserve_clear and self.setup_phase == "history_stale"
 
     @property
     def checkpoint(self):
@@ -1193,11 +1201,11 @@ class StateGrant:
             if self.setup_phase in HISTORY_EDITS:
                 # Only the first request can replace the previous generation.
                 # The stale edit or following load must read that exact result.
-                first = len(self._surface) == 2
-                prior = self.history_revision - 1 if first else self.history_revision
+                replacing = len(self._surface) == 2 and not self.replay_read_only
+                prior = self.history_revision - 1 if replacing else self.history_revision
                 if not self._history or self._history[1] != _history_bytes(prior):
                     raise ValueError("wrong conversation revision before edit")
-                if first:
+                if replacing:
                     actions += (("file.write_bytes_durable", _HISTORY_PATH),)
             elif self.setup_phase == "history_save" and channel == "conversations:save":
                 actions += (("file.write_bytes_durable", _HISTORY_PATH),)
@@ -1258,7 +1266,8 @@ class StateGrant:
 
     def write_history(self, path, data, replace):
         editing = self.setup_phase in HISTORY_EDITS
-        if (path != _HISTORY_PATH or type(data) is not bytes or len(data) > 768 or replace is not editing
+        if (self.replay_read_only or path != _HISTORY_PATH or type(data) is not bytes
+                or len(data) > 768 or replace is not editing
                 or data != _history_bytes(self.history_revision)
                 or (editing and (not self._history or self._history[1] != _history_bytes(self.history_revision - 1)))
                 or (not editing and (self.setup_phase != "history_save" or self._history is not None))):

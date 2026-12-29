@@ -1414,17 +1414,19 @@ class SignedTests(unittest.TestCase):
             edited = self.message_policy(history)
             checkpoint = self.checkpoint_policy(edited)
             draft = self.draft_policy(checkpoint)
+            clear = self.clear_policy(draft)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
-                                     (draft, 3), (self.clear_policy(draft), 3),
-                                     (self.stale_policy(self.clear_policy(draft)), 3)):
+                                     (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
+                                     (self.preserve_policy(clear), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
                                conversation_restart="history" in live, conversation_edit="history_edit" in live,
                                renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
-                               clear_draft="history_clear" in live, stale_draft="history_stale" in live)
+                               clear_draft="history_clear" in live, stale_draft="history_stale" in live,
+                               preserve_clear="allow_replace" in live.get("history_stale", {}))
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1655,6 +1657,40 @@ class SignedTests(unittest.TestCase):
             reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
         )
         return dict(cleared, schema="a2e.linux.probe.v27", live=live)
+
+    def preserve_policy(self, cleared):
+        live = deepcopy(cleared["live"])
+        live["history_stale"] = dict(self.stale_policy(cleared)["live"]["history_stale"], allow_replace=False)
+        return dict(cleared, schema="a2e.linux.probe.v28", live=live)
+
+    def test_v28_replay_cannot_replace_the_clear_or_claim_a_new_checkpoint(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        cleared = self.clear_policy(self.draft_policy(self.checkpoint_policy(self.message_policy(history))))
+        previous = self.stale_policy(cleared)
+        policy = self.report["linux_probe"] = self.preserve_policy(cleared)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], preserve_clear=True)
+        with self.assertRaisesRegex(ValueError, "preserving a clear requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], preserve_clear=True)
+        stale = live["history_stale"]
+        mutations = [dict(stale, allow_replace=value) for value in (True, 0, 0.0, None, "false")]
+        mutations.extend([previous["live"]["history_stale"], dict(stale, current_revision=5),
+                          dict(stale, body_sha256=live["checkpoint"]["body_sha256"])])
+        for changed in [cleared["live"], previous["live"], dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        *(dict(live, history_stale=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(stale=changed.get("history_stale"), checkpoint=changed["checkpoint"]):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], preserve_clear=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], stale_draft=True)
 
     def test_v27_binds_the_delayed_save_to_the_cleared_revision(self):
         _, profile, renderer = self.install_profile()
@@ -2263,6 +2299,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(stale, self.stale_policy(cleared))
             self.assertEqual(stale["operations"], cleared["operations"])
             check_live(stage / re.DATA / "renderer", stale["live"], session["session"], stale_draft=True)
+            install_probe(stage, self.report, preserve_clear=True)
+            preserved = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(preserved, self.preserve_policy(cleared))
+            self.assertEqual(preserved["operations"], cleared["operations"])
+            check_live(stage / re.DATA / "renderer", preserved["live"], session["session"], preserve_clear=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))
