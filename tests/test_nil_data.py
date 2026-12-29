@@ -60,6 +60,37 @@ class NilDataTests(unittest.TestCase):
             self.assertEqual(self.reply("bounded_json:8388608:size", source), ["", str(count)])
         self.assertEqual(self.reply("size", '"item"'), ["expected array or object", ""])
 
+    def test_key_returns_decoded_top_level_names_in_sdk_order(self):
+        # Sort the decoded bytes, including control characters, quotes and the empty key.
+        source = r'{"z":{"a":false},"\\":1,"\u0061":2,"\n":3,"":4,"a0":5,"\"":6,"\/":7,"\u000b":8}'
+        names = ["", "\n", "\v", '"', "/", "\\", "a", "a0", "z"]
+        for index, name in enumerate(names):
+            with self.subTest(index=index):
+                self.assertEqual(self.reply("key", source, index=index), ["", name])
+        full = json.dumps({str(i): i for i in reversed(range(16))})
+        for index, name in enumerate(sorted(json.loads(full))):
+            self.assertEqual(self.reply("key", full, index=index), ["", name])
+
+    def test_key_distinguishes_wrong_shape_and_out_of_range(self):
+        for source in ("[]", "[{}]", "null", "false", "0", '"key"'):
+            self.assertEqual(self.reply("key", source, index=-1), ["expected object", ""])
+        for index in (-2**63, -1, 1, 2**32, 2**63-1):
+            self.assertEqual(self.reply("key", '{"":1}', index=index), ["object key index out of range", ""])
+        self.assertEqual(self.reply("key", "{}"), ["object key index out of range", ""])
+        self.assertIsNone(self.reply("key", "{}", capacity=10))
+
+    def test_key_checks_the_entire_object_and_keeps_the_existing_input_limits(self):
+        for bad in (r'{"a":1,"\u0061":2}', '{"a":1,"b":}', '{"a":1}x', '{"a":1,}',
+                    '{"a":0,"b":{"x":1,"x":2}}', r'{"a":1,"\u0000":0}', '{"é":1}',
+                    '{"a":1,"b":' + '[' * 6 + '0' + ']' * 6 + '}', json.dumps(dict.fromkeys(range(17)))):
+            with self.subTest(source=bad):
+                self.assertIsNone(self.reply("key", bad))
+        source = '{"x":"value"}'
+        self.assertIsNone(self.reply("key", source, argument="x"))
+        self.assertIsNone(self.reply("key", source, capacity=len(source)-1))
+        self.assertEqual(self.reply("key", source, capacity=len(source)), ["", "x"])
+        self.assertIsNone(self.reply("bounded_json:128:key", source))
+
     def test_optional_at_selects_one_encoded_item_and_checks_the_whole_array(self):
         body = '{"antimatter.lambda.views":"' + 'a' * 1800 + '"}'
         args = '[' + body + ',0]'

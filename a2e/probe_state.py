@@ -356,7 +356,9 @@ class StateGrant:
         self._relay_dirs = {}
         self._relay_step = None
         self._final_queries = 0
-        self._setup = None
+        self._setup = self._initial_setup = self._user = None
+        self.setup_phase = self._stamp = None
+        self.readback = {}
         self._members = None
         self._pending_reads = set()
         self._fresh_profile = False
@@ -431,23 +433,34 @@ class StateGrant:
         if exc[0] is None:
             self._handoff = handoff
 
-    def reopen(self, *, edit=False):
+    def reopen(self, *, edit=False, completion=False):
         """Transfer the completed publication witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
                 or (self._scenario in _LIVE_SCENARIOS and not self._layout)
-                or (self._scenario.endswith("-reopen") and not self.edit_layouts)
-                or (edit and self._scenario != "live")):
+                or (self._scenario.endswith("-reopen") and not (self.edit_layouts or self.short_setup))
+                or ((edit or completion) and self._scenario != "live") or (edit and completion)
+                or (self.setup_phase == "read" and set(self.readback) != {"user:get", "setup:get"})):
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen")
         if edit:
             child.edit_layouts = _desk_edits(self._layout.data)
         child._restart, self._handoff = self._handoff, None
-        child._setup = self._setup
+        child._initial_setup = self._initial_setup
+        child._setup, child._user = self._setup, self._user
+        if completion:
+            child.setup_phase = "save"
+        elif self.short_setup:
+            child.setup_phase = "read" if self.setup_phase == "save" else "complete"
+            child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
             child._layout = _Layout(self._layout.data, self._layout.version)
             child._layout.published = True
         return child
+
+    @property
+    def short_setup(self):
+        return self.setup_phase in ("save", "read")
 
     @property
     def restored_layout(self):
@@ -457,7 +470,7 @@ class StateGrant:
 
     def prepare_index(self, setup, *, asset=None, session=None, fresh_profile=False, lambda_desktop=False,
                       lambda_layout=False):
-        """Seed the signed default once. The guest can only test its existence."""
+        """Seed the signed default once. Pin it independently of later setup edits."""
         if (self._scenario not in _INDEX_SCENARIOS or self._resources is None or self._renderer_steps is not None or
                 type(setup) is not bytes or not 0 < len(setup) <= 32768):
             raise ValueError("unexpected index setup")
@@ -477,6 +490,11 @@ class StateGrant:
             if not self._surface:
                 raise ValueError("edit requires a Lambda desktop")
             self._surface.extend(["surface:commit-layout"] * 2)
+        if self.short_setup:
+            if not self._surface or not lambda_layout:
+                raise ValueError("completion requires the saved Lambda desktop")
+            self._surface = (["user:set", "setup:complete"] if self.setup_phase == "save"
+                             else ["user:get", "setup:get"])
         if (asset is not None) != (self._scenario in _ASSET_SCENARIOS):
             raise ValueError("unexpected renderer asset")
         if (session is not None) != (self._scenario in _SESSION_SCENARIOS):
@@ -489,7 +507,7 @@ class StateGrant:
         if self._restart is not None:
             # The short edit only fetches the first asset. Preserve the
             # full inventory for the following WebView launch.
-            expected = self._members[:2] if self.edit_layouts else self._members
+            expected = self._members[:2] if self.edit_layouts or self.short_setup else self._members
             if expected != members:
                 raise ValueError("changed renderer selection")
         if self._restart is None:
@@ -499,10 +517,11 @@ class StateGrant:
             try:
                 if os.write(fd, setup) != len(setup):
                     raise ValueError("incomplete index setup")
+                self._initial_setup = setup
                 self._setup = _generation(os.fstat(fd)), setup
             finally:
                 os.close(fd)
-        if self._setup is None or self._setup[1] != setup:
+        if self._setup is None or self._initial_setup != setup:
             raise ValueError("wrong setup fixture")
         self._verify_setup()
         if self._restart is None:
@@ -529,21 +548,29 @@ class StateGrant:
         if self._fresh_profile:
             # A link, a directory or an inaccessible entry cannot stand in
             # for the missing regular file required by the fresh fallback.
-            names = ("user.json",) if self._surface is None else ("user.json", *_SURFACE_FILES.values())
+            names = [] if self._user else ["user.json"]
+            if self._surface is not None:
+                names.extend(_SURFACE_FILES.values())
             for name in names:
                 try:
                     os.stat(name, dir_fd=self._state, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
                 raise ValueError(f"unexpected user profile in fresh state at {name}")
-        witness, expected = self._setup
-        fd = os.open("setup.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
+        self._verify_record("setup.json", self._setup)
+        if self._user:
+            self._verify_record("user.json", self._user)
+
+    def _verify_record(self, name, record):
+        witness, expected = record
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
         try:
             held = os.fstat(fd)
             if (not _private_file(held) or _generation(held) != witness or
                     os.read(fd, len(expected) + 1) != expected or
-                    _generation(os.stat("setup.json", dir_fd=self._state, follow_symlinks=False)) != witness):
+                    _generation(os.stat(name, dir_fd=self._state, follow_symlinks=False)) != witness):
                 raise ValueError("setup fixture changed")
+            return held
         finally:
             os.close(fd)
 
@@ -948,6 +975,10 @@ class StateGrant:
         elif path == "/state" and op in ("file.inspect_rooted_directory", "file.is_private_directory"):
             identity = self._startup_identity()
             value = identity if op == "file.inspect_rooted_directory" else 1
+        elif self.short_setup and path in ("/state/setup.json", "/state/user.json"):
+            self._startup_identity()
+            self._verify_setup()
+            value = int(path == "/state/setup.json" or self._user is not None)
         elif path == "/state/setup.json" or op == "file.read_rooted_snapshot":
             self._startup_identity()
             self._verify_setup()
@@ -998,7 +1029,21 @@ class StateGrant:
         if (steps[cursor - 1:cursor] != (("net.received", ""),)
                 or steps[target:target + 1] != (("file.read_rooted_snapshot", "/renderer/"),)):
             raise ValueError("surface read outside guest request")
-        if channel == "surface:commit-layout":
+        if self.short_setup:
+            if layout is not None:
+                raise ValueError("unexpected preference payload")
+            path = "/state/" + channel.split(":")[0] + ".json"
+            actions = (("file.exists", path),)
+            if channel == "user:set":
+                actions += (("std_time.now", ""), ("file.write_bytes_durable", path))
+            else:
+                actions += (("file.is_private_regular_file", path), ("file.read_rooted_snapshot", path))
+            if channel == "setup:complete":
+                actions += (("std_time.now", ""), ("file.inspect_rooted_directory", "/state"),
+                            ("file.probe_verified_rooted_path", path),
+                            ("file.read_versioned_rooted_snapshot", path),
+                            ("file.replace_versioned_owned_rooted_file", path))
+        elif channel == "surface:commit-layout":
             if not self.edit_layouts:
                 self._layout = _Layout(layout)
                 actions = self._layout.steps
@@ -1020,6 +1065,124 @@ class StateGrant:
             raise ValueError("unexpected layout payload")
         self._renderer_steps = steps[:target] + actions + steps[target+1:]
         self._surface.pop(0)
+
+    def preference_time(self, stamp):
+        if self.setup_phase == "save":
+            self._stamp = stamp
+
+    def _revision(self, info):
+        # SDK workspace_path_revision deliberately excludes parent timestamps.
+        parent = os.fstat(self._state)
+        fields = (_identity(parent), parent.st_dev, parent.st_ino, info.st_dev, info.st_ino,
+                  info.st_mode, info.st_uid, info.st_gid, info.st_size, *divmod(info.st_mtime_ns, 10**9),
+                  *divmod(info.st_ctime_ns, 10**9), "setup.json")
+        return sha256(":".join(map(str, fields)).encode()).hexdigest()
+
+    def check_setup_target(self, root, identity, name, limit):
+        if (self.setup_phase != "save" or root != "/state" or name != "setup.json"
+                or limit != 32768 or identity != self._startup_identity()):
+            raise ValueError("outside setup grant")
+
+    def preference_snapshot(self, name, limit, *, versioned=False):
+        if (not self.short_setup or name not in ("setup.json", "user.json") or type(limit) is not int
+                or limit != 32768 or (versioned and (self.setup_phase != "save" or name != "setup.json"))):
+            raise ValueError("unexpected preference snapshot")
+        op = "file.read_versioned_rooted_snapshot" if versioned else "file.read_rooted_snapshot"
+        self._relay_request(op, "/state/" + name)
+        record = self._setup if name == "setup.json" else self._user
+        if not record or not 0 < len(record[1]) <= 768:
+            raise ValueError("missing or oversized preference")
+        info = self._verify_record(name, record)
+        return record[1], info.st_mtime_ns // 1_000_000, self._revision(info) if versioned else ""
+
+    def _refresh_state(self):
+        current = _generation(os.fstat(self._state))
+        if current[:6] != self._restart["state"][:6]:
+            raise ValueError("changed preference parent")
+        self._restart["state"] = current
+
+    def _publish_preference(self, name, data, previous=None):
+        # Only the fixed, private disposable profile is writable. Hold both
+        # application locks and revalidate the names after staging the bytes.
+        with ExitStack() as resources:
+            if previous:
+                old = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._state)
+                resources.callback(os.close, old)
+                fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stage = ".setup-" + os.urandom(16).hex()
+            fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._state)
+            resources.callback(os.close, fd)
+            # The private tree is discarded on any failure. No retries or
+            # cleanup by name after a failed generation check.
+            if os.write(fd, data) != len(data):
+                raise ValueError("short preference publication")
+            os.fsync(fd)
+            self._refresh_state()
+            self._require_relay()
+            self._verify_setup()
+            held = os.fstat(fd)
+            if (not _private_file(held) or
+                    _generation(os.stat(stage, dir_fd=self._state, follow_symlinks=False)) != _generation(held)):
+                raise ValueError("changed staged preference")
+            if previous:
+                info = os.fstat(old)
+                if (_generation(info) != self._setup[0] or
+                        previous != (sha256(self._setup[1]).hexdigest(), self._revision(info))):
+                    raise ValueError("changed setup version")
+                os.replace(stage, name, src_dir_fd=self._state, dst_dir_fd=self._state)
+            else:
+                _publish(self._state, stage, name)
+            os.fsync(self._state)
+            self._refresh_state()
+            record = _generation(os.fstat(fd)), data
+            self._verify_record(name, record)
+            return record
+
+    def write_preference(self, path, data, replace):
+        if (self.setup_phase != "save" or not self._stamp or type(data) is not bytes
+                or not 0 < len(data) <= 768):
+            raise ValueError("unexpected preference publication")
+        if path == "/state/user.json" and replace is True and not self._user:
+            value = dict(about="", name="Ada", pronouns="", updatedAt=self._stamp)
+            expected = json.dumps(value, separators=(",", ":")).encode()
+            if data != expected:
+                raise ValueError("wrong user edit")
+            self._relay_request("file.write_bytes_durable", path)
+            self._stamp = None
+            self._user = self._publish_preference("user.json", data)
+            return 1, ""
+        raise ValueError("unexpected user edit")
+
+    def replace_setup(self, data, previous):
+        if (self.setup_phase != "save" or not self._user or not self._stamp or not previous
+                or type(data) is not bytes or not 0 < len(data) <= 768 or self._setup[1] != self._initial_setup):
+            raise ValueError("unexpected setup completion")
+        value = json.loads(self._initial_setup)
+        value.update(completedAt=self._stamp, showOnStartup=False)
+        expected = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+        if data != expected:
+            raise ValueError("wrong setup completion")
+        self._relay_request("file.replace_versioned_owned_rooted_file", "/state/setup.json")
+        self._stamp = None
+        self._setup = self._publish_preference("setup.json", data, previous)
+        return self._revision(self._verify_record("setup.json", self._setup))
+
+    def preference_response(self, channel):
+        self._require_relay()
+        self._verify_setup()
+        record = self._user if channel in ("user:set", "user:get") else self._setup
+        if not self.short_setup or not record or (record is self._setup and record[1] == self._initial_setup):
+            raise ValueError("missing saved preference")
+        return b'{"ok":true,"result":' + record[1].removesuffix(b"\n") + b'}'
+
+    def preferences_evidence(self):
+        if not self.setup_phase or not self._user or self._setup[1] == self._initial_setup:
+            raise ValueError("incomplete setup publication")
+        self._require_relay()
+        self._verify_setup()
+        return {key: dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
+                          modified_ms=witness[7] // 1_000_000, value=json.loads(data))
+                for key, (witness, data) in (("setup", self._setup), ("user", self._user))}
 
     def index_snapshot(self, child, limit):
         if (self._scenario not in _INDEX_SCENARIOS or type(child) is not str or
@@ -1150,6 +1313,10 @@ class StateGrant:
             self._handoff = self._generations()
         elif self._restart is not None and self._catalog_phase != "reopened":
             raise ValueError("settings restart verification incomplete")
+        elif self.short_setup:
+            self.preferences_evidence()
+            self._check_restart()
+            self._handoff = self._generations()
         elif self.edit_layouts:
             if self._layout.version != 2 or self._obsolete:
                 raise ValueError("incomplete layout edit")

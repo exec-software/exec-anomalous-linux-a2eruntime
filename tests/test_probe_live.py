@@ -11,7 +11,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from a2e.probe_live import EditListener, LiveRenderer
+from a2e.probe_live import EditListener, LiveRenderer, SetupListener
 from test_probe_renderer import request, setup_request
 
 
@@ -109,6 +109,38 @@ class LiveTests(unittest.TestCase):
                     else:
                         self.assertTrue(client.complete)
                 finally:
+                    client.close()
+
+    def test_setup_client_binds_the_name_only_patch_and_replays_only_verified_reads(self):
+        plan = dict(member=SCRIPT, save=["user:set", "setup:complete"], read=["user:get", "setup:get"])
+        results = {"user": b'{"name":"Ada"}', "setup": b'{"showOnStartup":false}'}
+
+        def expected(name):
+            return b'{"ok":true,"result":' + results[name.split(":")[0]] + b'}'
+
+        for phase in ("save", "read"):
+            for changed in (None, *plan[phase]):
+                state = Mock(setup_phase=phase, readback={}, preference_response=expected)
+                with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    client = SetupListener(reservation, FILES, state, plan)
+                    self.addCleanup(client.close)
+                    start(client)
+                    for name in ("index.html", SCRIPT):
+                        exchange(client, name)
+                    for channel in plan[phase]:
+                        body = b'{"channel":"user:set","args":[{"name":"Ada"}]}' if channel == "user:set" else query(channel)
+                        if channel == changed:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, channel, commit=body, result=b"null")
+                            self.assertNotIn(channel, state.readback)
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, channel, commit=body, result=results[channel.split(":")[0]])
+                    else:
+                        self.assertTrue(client.complete)
+                        names = plan[phase] if phase == "read" else []
+                        self.assertEqual(state.readback, {name: expected(name) for name in names})
                     client.close()
 
     def test_browser_order_setup_and_exact_guest_headers(self):
@@ -289,6 +321,42 @@ class LiveTests(unittest.TestCase):
             server.server["layout"] = dict(evidence, sha256="0"*64)
             with self.assertRaisesRegex(ValueError, "missing live layout evidence"):
                 server.receipt()
+
+    def test_reopened_browser_gets_verified_responses_and_cannot_submit_wizard_edits(self):
+        layout = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        evidence = {"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()}
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        readback = {k + ":get": b'{"ok":true,"result":' + v + b'}' for k, v in (("user", user), ("setup", setup))}
+        preferences = {"user": {"sha256": sha256(user).hexdigest()},
+                       "setup": {"sha256": sha256(setup + b"\n").hexdigest()}}
+
+        def launch(listener):
+            start(listener)
+            for name in ("index.html", SCRIPT, FONT, *SURFACE):
+                exchange(listener, name, restored=layout if name == "surface:open-layout" else None)
+            return dict(layout=evidence, user_json_absent=False, preferences=preferences,
+                        surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"])
+
+        def renderer(data):
+            return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE,
+                                lambda_layout=True, restored_layout=layout, readback=data)
+
+        with self.assertRaisesRegex(ValueError, "missing completed profile"):
+            renderer({"user:get": readback["user:get"]})
+        with renderer(readback) as server:
+            for asset in ("", SCRIPT, FONT):
+                self.assertEqual(request(server, "/" + asset)[0], 200)
+            for channel in SURFACE:
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+            for channel, body in readback.items():
+                self.assertEqual(setup_request(server, query(channel))[2], body)
+            for channel in ("user:set", "setup:complete"):
+                self.assertEqual(setup_request(server, query(channel))[0], 403)
+        self.assertEqual(server.receipt()["bridge_sha256"], {k: sha256(v).hexdigest() for k, v in readback.items()})
+        preferences["user"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "differs from WebView bridge"):
+            server.receipt()
 
     def test_wrong_surface_reply_never_reaches_browser(self):
         name = "surface:get"

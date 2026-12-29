@@ -51,6 +51,8 @@ typedef struct {
     Instruction code[CODE];
     struct { Span name; Value value; } globals[GLOBALS];
     uint8_t *strings;
+    const uint8_t *setup_witness;
+    Span setup_identity;
     uint32_t text_limit, served;
     Span reply[REPLY];
     int64_t peers[SESSION_CLIENTS + SURFACE_POSTS];
@@ -465,7 +467,9 @@ static const SocketStep health_steps[] = {
     {PROBE_UNWATCH, PEER, 1}, {PROBE_NET_CLOSE, PEER, 1}
 };
 
-static int health_reply(Machine *m, const SocketStep *step, const ProbePage *page, const uint8_t *reply, uint32_t sent) {
+/* Keep the packet checks separate from file decoding. Inlining these
+ * paths together exceeds the eight executable pages on GCC. */
+static __attribute__((noinline)) int health_reply(Machine *m, const SocketStep *step, const ProbePage *page, const uint8_t *reply, uint32_t sent) {
     int64_t value = page->first, expected = step->reply;
     uint32_t n = page->length;
     switch (step->reply) {
@@ -497,7 +501,7 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
          * here so later controller messages cannot switch the snapshot. */
         m->slot = PROBE_LIVE ? page->session.slot : m->turn;
         if (m->slot >= m->clients || (!m->turn && m->slot) ||
-            (PROBE_LIVE == PROBE_EDIT && m->slot != m->turn)) return 0;
+            (PROBE_LIVE >= PROBE_EDIT && m->slot != m->turn)) return 0;
         uint32_t bit = 1u << m->slot;
         if (m->served & bit) return 0;
         /* Each POST requires every preceding POST slot. Static files
@@ -523,7 +527,7 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
  * resource and sequence separately before performing any action. */
 static int bytes_text(Machine *m, Value v, Span *out);
 static int bytes_array(Machine *m, const uint8_t *data, int64_t count, int64_t fill);
-static int probe(Machine *m, Span *a, uint32_t available) {
+static int probe(Machine *m, const Span *a, uint32_t available) {
     int loopback = PROBE_ACTIVE >= PROBE_LOOPBACK;
     if (!PROBE_ACTIVE || !m->entry || m->requests >= PROBE_LIMITS->requests) return 0;
     uint32_t op, count = 1;
@@ -585,7 +589,9 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     X("file.create_verified_rooted_file", PROBE_CREATE, 5, PROBE_SESSION, 0) \
     X("file.read_verified_rooted_snapshot_with_permissions", PROBE_RESTORE, 4, PROBE_SESSION, 0) \
     X("file.rooted_stage_removal_open", PROBE_REMOVE, 4, PROBE_SESSION, 0) \
-    X("file.rooted_stage_unlink_file", PROBE_UNLINK, 1, PROBE_SESSION, 0)
+    X("file.rooted_stage_unlink_file", PROBE_UNLINK, 1, PROBE_SESSION, 0) \
+    X("file.read_versioned_rooted_snapshot", PROBE_VERSIONED, 4, PROBE_SESSION, 0) \
+    X("file.replace_versioned_owned_rooted_file", PROBE_REPLACE, 7, PROBE_SESSION, 0)
 #define SERVICE_NAME(name, op, count, mode, desktop) name "\0"
         static const char names[] __attribute__((aligned(1))) = SERVICES(SERVICE_NAME);
 #undef SERVICE_NAME
@@ -609,7 +615,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         if (!op || (op == PROBE_LISTEN && !m->config[0].n)) return 0;
     }
     if (count > available || (a && (a[2].n != 1 || a[2].p[0] != '0' + count))) return 0;
-    enum { NUMBER, FLAG, SCALAR, TEXT, DIRECTORY, SEARCH, BYTES, LIST, SNAPSHOT, RESTORE };
+    enum { NUMBER, FLAG, SCALAR, TEXT, DIRECTORY, SEARCH, BYTES, LIST, SNAPSHOT, RESTORE, VERSIONED };
     static const uint8_t results[] = {
         [PROBE_MKDIR] = FLAG, [PROBE_PRIVATE] = FLAG, [PROBE_WRITE] = FLAG, [PROBE_REGULAR] = FLAG,
         [PROBE_HELD] = FLAG, [PROBE_CREATE] = FLAG, [PROBE_UNLINK] = FLAG,
@@ -618,7 +624,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         [PROBE_PATH] = TEXT, [PROBE_BYTES] = TEXT, [PROBE_DIGEST] = TEXT,
         [PROBE_ROOT] = DIRECTORY, [PROBE_CHILD] = DIRECTORY, [PROBE_INSPECT] = DIRECTORY,
         [PROBE_SEARCH] = SEARCH, [PROBE_READ] = BYTES, [PROBE_LIST] = LIST,
-        [PROBE_SNAPSHOT] = SNAPSHOT, [PROBE_INDEX_SNAPSHOT] = SNAPSHOT, [PROBE_RESTORE] = RESTORE
+        [PROBE_SNAPSHOT] = SNAPSHOT, [PROBE_INDEX_SNAPSHOT] = SNAPSHOT, [PROBE_RESTORE] = RESTORE,
+        [PROBE_VERSIONED] = VERSIONED, [PROBE_REPLACE] = TEXT
     };
     static const char *const types[] = {
         [NUMBER] = "nil::std::core::Result<i64,text>", [FLAG] = "nil::std::core::Result<bool,text>",
@@ -627,7 +634,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         [SEARCH] = "array<i64>", [BYTES] = "nil::std::core::Result<array<u8>,text>",
         [LIST] = "nil::std::core::Result<array<nil::std::io::RootedDirectoryEntry>,text>",
         [SNAPSHOT] = "nil::std::core::Result<nil::std::io::FileSnapshot,text>",
-        [RESTORE] = "nil::std::core::Result<nil::std::io::FileSnapshotWithPermissions,text>"
+        [RESTORE] = "nil::std::core::Result<nil::std::io::FileSnapshotWithPermissions,text>",
+        [VERSIONED] = "nil::std::core::Result<nil::std::io::VersionedFileSnapshot,text>"
     };
     uint8_t type = results[op];
     if (a && !IS(a[3],types[type])) return 0;
@@ -638,16 +646,16 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     const SocketStep *step = NULL;
     enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
     int asset = PROBE_ACTIVE >= PROBE_ASSET;
+    int state_read = m->send_state == STATE_PENDING;
     if (op == PROBE_INDEX_SNAPSHOT) {
-        if (m->send_state || m->network_step >= TOTAL_STEPS ||
-            health_steps[m->network_step].op != PROBE_SEND) return 0;
+        if ((m->send_state && !state_read) || m->network_step != TOTAL_STEPS - 3) return 0;
         const uint8_t *name = PROBE_BINDINGS->names[m->slot];
-        if (args[0].kind != NIL_TEXT || !IS(span(args[0]),"/renderer") ||
+        if (args[0].kind != NIL_TEXT || !IS(span(args[0]),state_read ? "/state" : "/renderer") ||
             args[1].kind != NIL_TEXT ||
             (asset ? (args[1].length > ASSET_NAME || name[args[1].length] ||
                       !same(span(args[1]), (Span){name,args[1].length})) :
                      !IS(span(args[1]),"index.html")) ||
-            args[2].kind != NIL_INT || args[2].num != 2097152) return 0;
+            args[2].kind != NIL_INT || args[2].num != (state_read ? 32768 : 2097152)) return 0;
         text = span(args[1]);
         first = args[2].num;
     } else if (PROBE_ACTIVE >= PROBE_HEALTH &&
@@ -691,14 +699,32 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         /* Join the text fields by byte length. A search carries pattern
          * and input, followed separately by the signed offset and flag. */
         uint32_t start = m->used;
-        int fields = op == PROBE_WRITE ? 1 : op == PROBE_SEARCH ? 2 : 3;
+        int fields = op == PROBE_WRITE ? 1 : op == PROBE_SEARCH ? 2 : op == PROBE_REPLACE ? 5 : 3;
         if (op >= PROBE_CREATE && m->network_step != TOTAL_STEPS - 3) return 0;
         for (int i = 0; i < fields; ++i) {
             if (args[i].kind != NIL_TEXT || (op >= PROBE_CREATE && !args[i].length) ||
                 !append_text(m,span(args[i]))) return 0;
         }
         first = args[0].length;
-        if (op == PROBE_CREATE) {
+        if (op >= PROBE_VERSIONED) {
+            if (!IS(span(args[0]),"/state") || !IS(span(args[2]),"setup.json") ||
+                args[count-1].kind != NIL_INT || args[count-1].num != 32768) return 0;
+            second = args[1].length;
+            third = 32768;
+            if (op == PROBE_REPLACE) {
+                /* Bind the single replacement to this task's rooted read.
+                 * The last two text arguments are the adjacent 64-byte
+                 * digest and revision, copied into the private text pool. */
+                if (m->send_state != REPLACE_PENDING || !same(span(args[1]),m->setup_identity) ||
+                    args[3].length != 64 || args[4].length != 64 ||
+                    !same((Span){m->strings+m->used-128,128},(Span){m->setup_witness,128}) ||
+                    args[5].kind != ARRAY || !bytes_text(m,args[5],&text) || text.n - 1 >= SETUP_BYTES) return 0;
+                m->send_state = POST_READY;
+            } else {
+                if (m->send_state != VERSION_PENDING) return 0;
+                m->setup_identity = span(args[1]);
+            }
+        } else if (op == PROBE_CREATE) {
             if (m->send_state != COMMIT_PENDING ||
                 args[4].kind != NIL_BOOL || args[4].num || args[3].kind != ARRAY ||
                 !bytes_text(m,args[3],&text) || text.n - 1 >= LAYOUT_BYTES) return 0;
@@ -708,9 +734,11 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         } else if (op == PROBE_WRITE) {
             if (args[2].kind != NIL_BOOL || !bytes_text(m,args[1],&text)) return 0;
             second = args[2].num;
-            if (PROBE_LIVE == PROBE_EDIT) {
-                if (m->send_state != STORE_PENDING || !second) return 0;
-                m->send_state = REMOVE_PENDING;
+            if (PROBE_LIVE >= PROBE_EDIT) {
+                if (m->send_state != STORE_PENDING || !second || m->network_step != TOTAL_STEPS - 3) return 0;
+                if (PROBE_LIVE == PROBE_SETUP_SAVE &&
+                    (!IS(span(args[0]),"/state/user.json") || text.n - 1 >= SETUP_BYTES)) return 0;
+                m->send_state = PROBE_LIVE == PROBE_EDIT ? REMOVE_PENDING : POST_READY;
             }
         } else if (op == PROBE_SEARCH) {
             if (args[2].kind != NIL_INT || args[3].kind != NIL_BOOL) return 0;
@@ -774,7 +802,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
                         m->send_state >= POST_READY ? sizeof page->text :
                         large ? ASSET_RESPONSE : sizeof page->bulk;
     uint32_t limit = bulk_send ? max_send : op == PROBE_CREATE ? LAYOUT_REQUEST :
-                     op == PROBE_DIGEST && PROBE_LIVE >= PROBE_LAYOUT ? LAYOUT_BYTES : sizeof page->text;
+                     op == PROBE_DIGEST && PROBE_LIVE >= PROBE_LAYOUT && PROBE_LIVE <= PROBE_EDIT ?
+                     LAYOUT_BYTES : sizeof page->text;
     uint8_t *payload = bulk_send || op == PROBE_CREATE || text.n > sizeof page->text ? bulk : page->text;
     if (text.n > limit ||
         __atomic_load_n(&page->state,__ATOMIC_ACQUIRE)) return 0;
@@ -795,7 +824,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         __asm__ volatile("pause");
         state = __atomic_load_n(&page->state,__ATOMIC_ACQUIRE);
     } while (state == 1);
-    uint32_t reply_limit = op == PROBE_INDEX_SNAPSHOT ? (large ? ASSET_BYTES : 2048) + 64 :
+    uint32_t reply_limit = op == PROBE_INDEX_SNAPSHOT ? (state_read ? SETUP_BYTES : large ? ASSET_BYTES : 2048) + 64 :
+                           op == PROBE_VERSIONED ? SETUP_BYTES + 128 :
                            op == PROBE_RESTORE ? LAYOUT_BYTES + 64 :
                            op == PROBE_GOT ? m->received : sizeof page->text;
     const uint8_t *reply = page->length > sizeof page->text ? bulk : page->text;
@@ -845,28 +875,31 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         m->send_state = UNLINK_PENDING;
     }
     /* A failed publication or retirement never advances the edit. */
-    if (PROBE_LIVE == PROBE_EDIT && (op == PROBE_CREATE || op == PROBE_WRITE || op == PROBE_UNLINK) &&
+    if (PROBE_LIVE >= PROBE_EDIT && (op == PROBE_CREATE || op == PROBE_WRITE || op == PROBE_UNLINK) &&
         (state != 2 || page->first != 1)) return 0;
     if (op == PROBE_LISTEN && state != 3 && (!loopback || page->first <= 0)) return 0;
     /* The fresh profile authorizes only an absent idle snapshot. */
     if (op == PROBE_SNAPSHOT && state != 3) return 0;
-    if (state == 2 && (op == PROBE_RANDOM || op == PROBE_DIGEST)) {
+    if (op == PROBE_REPLACE || (state == 2 && (op == PROBE_RANDOM || op == PROBE_DIGEST))) {
+        if (state != 2) return 0;
         if (page->first || page->length != (op == PROBE_RANDOM ? 2 * first : 64)) return 0;
         if (!lower_hex((Span){page->text,page->length})) return 0;
     }
     /* An entropy failure never authorizes a retry or the relay draw. */
     if (op == PROBE_RANDOM) m->hex_draws = state == 2 ? m->hex_draws + 1 : 2;
     if (op == PROBE_BYTES && state == 2 && (int64_t)page->length != first) return 0;
-    if (op == PROBE_INDEX_SNAPSHOT || op == PROBE_RESTORE) {
-        int restore = op == PROBE_RESTORE;
+    if (op == PROBE_INDEX_SNAPSHOT || op == PROBE_RESTORE || op == PROBE_VERSIONED) {
+        int restore = op == PROBE_RESTORE, versioned = op == PROBE_VERSIONED;
+        int renderer = op == PROBE_INDEX_SNAPSHOT && !state_read;
         /* Snapshot data and digest must outlive reuse of the transfer slot.
          * Large read-only asset bytes occupy one private span, never one
          * aggregate cell per byte. Earlier profiles keep their u8 arrays. */
-        uint32_t n = page->length - 64;
-        if (state != 2 || (!restore && page->first != 1700000000000LL) || page->length <= 64) return 0;
-        m->send_state = restore ? RESTORED : SNAPSHOT_READY;
+        uint32_t suffix = versioned ? 128 : 64, n = page->length - suffix;
+        if (state != 2 || (renderer && page->first != 1700000000000LL) || page->length <= suffix) return 0;
+        m->send_state = restore ? RESTORED : renderer ? SNAPSHOT_READY : versioned ? REPLACE_PENDING :
+                        PROBE_LIVE == PROBE_SETUP_SAVE ? VERSION_PENDING : POST_READY;
         Value content;
-        if (asset && !restore) {
+        if (asset && renderer) {
             content = named(SNAPSHOT_BYTES,0,((Span){m->strings + m->used,n}));
             if (!append_text(m,(Span){bulk,n})) return 0;
         } else {
@@ -874,9 +907,10 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             content = m->stack[--m->sp];
         }
         Span digest = {m->strings + m->used,64};
-        if (!append_text(m,(Span){bulk+n,64}) || !lower_hex(digest)) return 0;
+        if (!append_text(m,(Span){bulk+n,suffix}) || !lower_hex((Span){digest.p,suffix})) return 0;
         Span record = restore ? LITERAL("nil::std::io::FileSnapshotWithPermissions") :
-                                LITERAL("nil::std::io::FileSnapshot");
+                      versioned ? LITERAL("nil::std::io::VersionedFileSnapshot") :
+                                  LITERAL("nil::std::io::FileSnapshot");
         if (!aggregate(m,RECORD,record,0) ||
             !push(m,content) || !member(m,LITERAL("content"),1,2) ||
             !push_integer(m,page->first) || !member(m,LITERAL("modified_ms"),1,2) ||
@@ -884,6 +918,10 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         /* Only the descriptor-checked private layout (mode 0600) is
          * representable on the reopen channel. */
         if (restore && (!push_integer(m,0600) || !member(m,LITERAL("permissions"),1,2))) return 0;
+        if (versioned) {
+            m->setup_witness = digest.p;
+            if (!push_string(m,(Span){digest.p+64,64}) || !member(m,LITERAL("revision"),1,2)) return 0;
+        }
         result = m->stack[--m->sp];
     } else if (op == PROBE_READ && state == 2) {
         if (page->first || first < page->length || !bytes_array(m,page->text,page->length,0)) return 0;
@@ -1317,7 +1355,7 @@ static __attribute__((noinline)) int interpret(Machine *m) {
         } else if (!n && op == OP_TIME_NOW) {
             /* probe() applies the same server, entry and timed-mode checks to
              * this instruction and to an explicit std_time.now call. */
-            Span now[] = {LITERAL("std_time"), LITERAL("now"), LITERAL("0"), LITERAL("i64")};
+            static const Span now[] = {LITERAL("std_time"), LITERAL("now"), LITERAL("0"), LITERAL("i64")};
             if (!probe(m, now, available)) return 16;
         } else if (!n && (op == OP_TIME_SLEEP)) {
             if (!probe(m, NULL, available)) return 16;

@@ -217,7 +217,8 @@ def clock_descriptor(base):
 def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=False, settings=False,
                  relay=False, pattern="", engine=False, movie=False, health=False, wide=False, repeat=False,
                  renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
-                 first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False):
+                 first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
+                 setup_completion=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -240,7 +241,10 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not lambda_desktop or first_run_profile, "Lambda desktop requires first-run profile")
     require(not lambda_layout or lambda_desktop, "Lambda layout requires Lambda desktop")
     require(not lambda_edit or lambda_layout, "Lambda edit requires Lambda layout")
-    version = (20 if lambda_edit else 19 if lambda_layout else 18 if lambda_desktop else 17 if first_run_profile else
+    require(not setup_completion or (lambda_layout and not lambda_edit),
+            "setup completion requires the layout profile without a layout edit")
+    version = (21 if setup_completion else 20 if lambda_edit else 19 if lambda_layout else
+               18 if lambda_desktop else 17 if first_run_profile else
                16 if live_fonts is not None else
                15 if renderer_session else 14 if asset_members is not None else
                13 if renderer_index else 12 if repeat else
@@ -261,6 +265,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                                  "file.read_verified_rooted_snapshot_with_permissions"]}
     if lambda_edit:
         ops = {**ops, "server": [*ops["server"], "file.rooted_stage_removal_open", "file.rooted_stage_unlink_file"]}
+    if setup_completion:
+        ops = {**ops, "server": [*ops["server"], "file.read_versioned_rooted_snapshot",
+                                 "file.replace_versioned_owned_rooted_file"]}
     policy = {"schema": f"a2e.linux.probe.v{version}",
               "adapter_sha256": adapter, "operations": ops if adapter else dict(ops, desktop=[]),
               "desktop_anpg": clock_descriptor(desktop) if adapter else ""}
@@ -330,6 +337,13 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             policy["live"]["edit"] = {
                 "clients": 6, "waits": 12, "member": members[0], "expected_version": 1,
                 "commits": 2, "name": "Plan", "stale_name": "Old!",
+            }
+        if setup_completion:
+            policy["live"]["completion"] = {
+                "clients": 4, "waits": 8, "member": members[0],
+                "save": ["user:set", "setup:complete"], "read": ["user:get", "setup:get"],
+                "name": "Ada", "read_limit": 32768, "max_bytes": 768,
+                "request_limit": 256, "response_limit": 1024,
             }
     return policy
 
@@ -414,14 +428,15 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v8", "a2e.linux.probe.v9", "a2e.linux.probe.v10", "a2e.linux.probe.v11",
                  "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
                  "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
-                 "a2e.linux.probe.v20"),
+                 "a2e.linux.probe.v20", "a2e.linux.probe.v21"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            lambda_layout = lambda_edit or probe["schema"] == "a2e.linux.probe.v19"
+            setup_completion = probe["schema"] == "a2e.linux.probe.v21"
+            lambda_layout = setup_completion or lambda_edit or probe["schema"] == "a2e.linux.probe.v19"
             lambda_desktop = lambda_layout or probe["schema"] == "a2e.linux.probe.v18"
             first_run_profile = lambda_desktop or probe["schema"] == "a2e.linux.probe.v17"
             live = first_run_profile or probe["schema"] == "a2e.linux.probe.v16"
@@ -466,7 +481,7 @@ def check_roles(report, spans):
                                   health=health, wide=wide, repeat=repeat, renderer_index=renderer_index,
                                   asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
                                   first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
-                                  lambda_layout=lambda_layout, lambda_edit=lambda_edit)
+                                  lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

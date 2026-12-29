@@ -253,6 +253,57 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
+    def test_completed_desktop_must_deliver_both_verified_readback_bodies(self):
+        again = self.lambda_guest()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v21"
+        scope = dict(clients=4, waits=8, member=SCRIPT, name="Ada", save=["user:set", "setup:complete"],
+                     read=["user:get", "setup:get"], read_limit=32768, max_bytes=768,
+                     request_limit=256, response_limit=1024)
+        self.policy.update(clients=7, completion=scope, layout=dict(expected_version=0, max_bytes=3072, commits=1,
+                           reopen=dict(clients=6, waits=12, response_limit=4096, read_limit=921600)))
+        self.policy["guest_bridge"].update(max_bytes=4096)
+        self.policy["guest_bridge"]["channels"].append(linux.COMMIT)
+        layout = b'{"antimatter.lambda.views":"{}"}'
+        values = {"user": dict(about="", name="Ada", pronouns="", updatedAt=100),
+                  "setup": dict(completedAt=200, showOnStartup=False)}
+        records = {}
+        for name, value in values.items():
+            data = linux.preference_bytes(value) + (b"\n" if name == "setup" else b"")
+            records[name] = dict(bytes=len(data), mode=0o600, modified_ms=203, value=value,
+                                 sha256=sha256(data).hexdigest())
+        again["live_server"].update(preferences=records, user_json_absent=False)
+        setup, user = (linux.preference_body(values[k]) for k in ("setup", "user"))
+        renderer = again["renderer"]
+        renderer["bytes"] += len(layout) - 2 + len(setup) - len(live.bridge_body(json.loads(SETUP))) - 2 * 71
+        renderer.update(profile_requests=0, requests=renderer["requests"] - 2,
+                        bridge_sha256={"setup:get": sha256(setup).hexdigest()})
+
+        def verify():
+            return live.check_desktop(again, dict(sha256="image"), self.report, FILES, SETUP,
+                                      PORT, profile=PROFILE, layout=layout, reopen=True)
+
+        with self.assertRaises(ValueError):
+            verify()
+        renderer["bridge_sha256"]["user:get"] = sha256(user).hexdigest()
+        with self.assertRaises(ValueError):
+            verify()
+        renderer.update(profile_requests=1, requests=renderer["requests"] + 1, bytes=renderer["bytes"] + len(user))
+        self.assertEqual(verify()[linux.OPEN_LAYOUT], linux.reopened_body(layout))
+        for change in (dict(clients=5), dict(member=CSS), dict(waits=9), dict(name="Eve"), dict(max_bytes=769),
+                       dict(save=scope["save"][::-1]), dict(read=scope["save"]), dict(request_limit=4096)):
+            self.policy["completion"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["completion"] = scope
+        for change in (dict(name="Eve"), dict(updatedAt=True), dict(about="x")):
+            records["user"]["value"] = values["user"] | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        records["user"]["value"] = values["user"]
+        renderer["bridge_sha256"]["setup:get"] = sha256(live.bridge_body(json.loads(SETUP))).hexdigest()
+        with self.assertRaises(ValueError):
+            verify()
+
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",
                          path="/state/dimension-settings", value="12:34", error="")

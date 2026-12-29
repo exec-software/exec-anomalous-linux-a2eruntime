@@ -32,6 +32,47 @@ COMMITTED = b'{"ok":true,"result":1}'
 OPEN_LAYOUT = "surface:open-layout"
 EDITED = b'{"ok":true,"result":2}'
 CONFLICT = b'{"ok":true,"result":null}'
+COMPLETION = {"setup_save": ["user:set", "setup:complete"], "setup_read": ["user:get", "setup:get"]}
+
+
+def preference_bytes(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def preference_body(value):
+    return b'{"ok":true,"result":' + preference_bytes(value) + b'}'
+
+
+def _preference(root, kind):
+    path = root / "state" / (kind + ".json")
+    if path.lstat().st_mode != (stat.S_IFREG | 0o600):
+        raise ValueError("Expected a private Linux preference")
+    info = _snapshot(path)
+    data = info[-1]
+    if not 0 < len(data) <= 768:
+        raise ValueError("Unexpected Linux preference length")
+    value = json.loads(data.decode())
+    if type(value) is not dict or data != preference_bytes(value) + (b"\n" if kind == "setup" else b""):
+        raise ValueError("Unexpected Linux preference encoding")
+    return dict(bytes=len(data), sha256=sha256(data).hexdigest(), modified_ms=info[3] // 1_000_000,
+                mode=0o600, value=value)
+
+
+def _preference_exchange(root, port, channel):
+    request = _post(port, channel, [{"name": "Ada"}] if channel == "user:set" else [])
+    start = time.time_ns() // 1_000_000
+    peer, fields, body, response = _request(port, "/api/bridge", request, 1024)
+    end = time.time_ns() // 1_000_000
+    kind = channel.split(":")[0]
+    value = _preference(root, kind)["value"]
+    timestamp = value.get("updatedAt" if kind == "user" else "completedAt")
+    if (len(request) > 256 or fields.get(b"content-type") != [b"application/json"]
+            or body != preference_body(value) or type(timestamp) is not int or not 0 < timestamp <= end
+            or (channel in COMPLETION["setup_save"] and timestamp < start)
+            or (channel in COMPLETION["setup_read"] and timestamp > start)):
+        raise ValueError(f"Linux {channel} differs from its private file or wall clock")
+    return dict(_wire_receipt(peer, request, response, body), channel=channel, value=value,
+                header=response[:-len(body)].decode("ascii"), start_ms=start, end_ms=end)
 
 
 def layout_evidence(data, version=1):
@@ -238,9 +279,12 @@ def _bridge(port, channel):
     return {"status": 200, "value": reply["result"], "body_bytes": len(body), "body_sha256": sha256(body).hexdigest()}
 
 
-def _require_no_profile(root, lambda_desktop=False):
-    # Include symlinks with missing targets. No entry may be published by a read.
-    for path in ["/state/user.json", *(SURFACE_FILES if lambda_desktop else ())]:
+def _check_profile_state(root, lambda_desktop=False, *, saved=False):
+    # Include symlinks with missing targets when checking absence.
+    if saved:
+        _preference(root, "user")
+    paths = [] if saved else ["/state/user.json"]
+    for path in [*paths, *(SURFACE_FILES if lambda_desktop else ())]:
         if os.path.lexists(root / path.lstrip("/")):
             raise ValueError(f"Linux unexpectedly published {path}")
 
@@ -326,7 +370,7 @@ def _edit_layout(root, port, layout):
 
 
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
-         lambda_desktop=False, layout=None, reopen=False, edit=False, version=1):
+         lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -344,8 +388,11 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
+    saved = completion in ("setup_read", "restart")
     if renderer:
-        static = _static_members(members, None if reopen else layout) if lambda_desktop else members
+        static = members
+        if lambda_desktop and completion not in COMPLETION:
+            static = _static_members(members, None if reopen else layout)
         targets = _targets(asset, static, live=live)
         bodies = {name: read_renderer(directory, name, live=live) for name in targets}
         order = (None, *members) if lambda_desktop else targets
@@ -353,7 +400,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     command = [linux / "bin/nilinterpreter", "--no-ai", "--memory-mode=safe", data / "server.nil", "--"]
     env = dict(os.environ, ANTIMATTER_PORT=str(port), ANTIMATTER_RENDERER_DIR=str(directory))
     if first_run_profile:
-        _require_no_profile(root, lambda_desktop)
+        _check_profile_state(root, lambda_desktop, saved=saved)
         if os.path.lexists(root / "state/setup.json") != reopen:
             raise ValueError("Unexpected Linux setup state at launch")
     process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr)
@@ -384,19 +431,30 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                                                    reopen=reopen and name == OPEN_LAYOUT))
                 if name == COMMIT and (_snapshot(store)[:2] == before[:2] or store.read_bytes() != layout_store(layout)):
                     raise ValueError("Linux did not replace the settings reference")
-                _require_no_profile(root, lambda_desktop)
+                _check_profile_state(root, lambda_desktop, saved=saved)
             else:
                 exchanges.append(_exchange(port, index=body, asset=name, **options))
         if edit:
             exchanges.extend(_edit_layout(root, port, layout))
-            _require_no_profile(root, lambda_desktop)
+            _check_profile_state(root, lambda_desktop, saved=saved)
         result = {"pid": process.pid, "port": port, "exchanges": exchanges}
-        if first_run_profile and not edit:
-            _require_no_profile(root, lambda_desktop)
+        if completion in COMPLETION:
+            seed, profile = root / "state/setup.json", root / "state/user.json"
+            before = _snapshot(seed)
+            user, setup_channel = COMPLETION[completion]
+            exchanges.append(_preference_exchange(root, port, user))
+            if _snapshot(seed) != before:
+                raise ValueError("Linux profile operation changed setup")
+            saved_user = _snapshot(profile)
+            exchanges.append(_preference_exchange(root, port, setup_channel))
+            if _snapshot(profile) != saved_user:
+                raise ValueError("Linux setup operation changed the profile")
+        elif first_run_profile and not edit:
+            _check_profile_state(root, lambda_desktop, saved=saved)
             result["bridge"] = {}
             for channel in ("setup:get", "user:get"):
                 result["bridge"][channel] = _bridge(port, channel)
-                _require_no_profile(root, lambda_desktop)
+                _check_profile_state(root, lambda_desktop, saved=saved)
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if not renderer and len({e["response_sha256"] for e in exchanges}) != 1:
@@ -408,7 +466,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 
 
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
-                lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False):
+                lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -423,6 +481,10 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
+    if setup_completion:
+        if layout is None or lambda_edit:
+            raise ValueError("Setup completion requires an unedited first layout")
+        phases = ("fresh", *COMPLETION, "restart")
     if lambda_edit:
         updated = edited_layout(layout)
         phases = ("fresh", "edit", "restart")
@@ -454,10 +516,19 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         for phase, port in zip(phases, ports, strict=True):
             data, version, order = layout, 1, members
             mode = "--renderer-worker" if setup is not None else "--worker"
-            if phase == "edit":
+            saved = setup_completion and phase != "fresh"
+            if phase in COMPLETION:
+                mode, order = ("--save-worker" if phase == "setup_save" else "--read-worker"), [min(static)]
+                if phase == "setup_save":
+                    original = snapshots.pop(seed)
+                    if _snapshot(seed) != original or os.path.lexists(root / "state/user.json"):
+                        raise ValueError("Unexpected Linux state before setup")
+            elif saved:
+                mode, order = "--complete-worker", reopen_members
+            elif phase == "edit":
                 mode, order = "--edit-worker", [min(static), *SURFACE_BODIES]
                 old_blob, old_store, old_generation = _private_layout(root, layout, 1)
-                if old_store != saved or snapshots.pop(old_blob) != old_generation:
+                if old_store != saved_store or snapshots.pop(old_blob) != old_generation:
                     raise ValueError("Linux layout changed before the edit")
             elif phase == "restart" and lambda_edit:
                 mode, order, data, version = "--edited-worker", reopen_members, updated, 2
@@ -498,18 +569,25 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             published = generation[-1]
             result = json.loads(output)
             if first_run_profile:
-                _require_no_profile(root, lambda_desktop)
+                _check_profile_state(root, lambda_desktop, saved=saved)
                 seed = root / "state/setup.json"
-                if not stat.S_ISREG(seed.lstat().st_mode) or seed.read_bytes() != setup:
+                if saved:
+                    result["preferences"] = {kind: _preference(root, kind) for kind in ("user", "setup")}
+                    if phase == "setup_save":
+                        if _snapshot(seed)[:2] == original[:2]:
+                            raise ValueError("Linux did not replace the setup file")
+                        for path in (seed, root / "state/user.json"):
+                            snapshots[path] = _snapshot(path)
+                elif not stat.S_ISREG(seed.lstat().st_mode) or seed.read_bytes() != setup:
                     raise ValueError("Linux first-run setup differs from the guest default")
-                result["user_json_absent"] = True
+                result["user_json_absent"] = not saved
                 if lambda_desktop:
                     result["surface_files_absent"] = SURFACE_FILES.copy()
             if layout is not None:
                 if phase == "edit":
                     data, version = updated, 2
                 blob, store, current = _private_layout(root, data, version)
-                if generation != store or phase == "edit" and store[:2] == saved[:2]:
+                if generation != store or phase == "edit" and store[:2] == saved_store[:2]:
                     raise ValueError("Unexpected Linux settings generation")
                 result["layout"] = dict(layout_evidence(data, version), modified_ms=current[3] // 1_000_000)
                 if phase in ("fresh", "edit"):
@@ -517,14 +595,19 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             runs.append({"phase": phase, **result,
                          "settings_bytes": len(published), "settings_sha256": sha256(published).hexdigest()})
             if phase in ("fresh", "edit"):
-                saved = generation
-            elif not published or generation != saved:
+                saved_store = generation
+            elif not published or generation != saved_store:
                 raise ValueError("Linux did not retain the fresh settings after restart")
         return runs
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
+    completion_modes = {"--save-worker": "setup_save", "--read-worker": "setup_read", "--complete-worker": "restart"}
+    if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
+        print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
+                              live=True, first_run_profile=True, lambda_desktop=True, reopen=True,
+                              layout=sys.stdin.buffer.read(3073), completion=completion_modes[sys.argv[1]])))
+    elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,
                               layout=sys.stdin.buffer.read(3073), reopen=sys.argv[1] != "--layout-worker",

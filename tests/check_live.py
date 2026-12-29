@@ -14,10 +14,10 @@ import subprocess
 import tempfile
 import time
 
-from check_repeat import (check_launch, check_snapshot, compare_sockets, default_bytes, received_layout,
+from check_repeat import (check_launch, check_preferences, check_snapshot, compare_sockets, default_bytes, received_layout,
                           reliquary, require, setup_bytes)
-from repeat_linux import (COMMIT, COMMITTED, OPEN_LAYOUT, SURFACE_BODIES, SURFACE_FILES,
-                          check_linux, edited_layout, layout_evidence, read_renderer, reopened_body)
+from repeat_linux import (COMMIT, COMMITTED, COMPLETION, OPEN_LAYOUT, SURFACE_BODIES, SURFACE_FILES,
+                          check_linux, edited_layout, layout_evidence, preference_body, read_renderer, reopened_body)
 
 
 GUEST_FILES = (
@@ -56,6 +56,7 @@ def run_webview(bundle, image):
         command = [dbus, "--", xvfb, "-a", "-f", cookie, "/bin/sh", "-c",
                    'exec "$@" >receipt.json 2>probe.stderr', "probe",
                    bundle / "a2e", "probe", image, "desktop", "live"]
+        wall_start = time.time_ns() // 1_000_000
         before = time.monotonic_ns() // 1_000_000
         process = subprocess.Popen(command, cwd=root, env=env, start_new_session=True,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -69,6 +70,7 @@ def run_webview(bundle, image):
             process.wait(timeout=5)
             raise
         after = time.monotonic_ns() // 1_000_000
+        wall_end = time.time_ns() // 1_000_000
         errors = root / "probe.stderr"
         require(errors.is_file(), diagnostics.decode(errors="replace") or "WebView launch failed")
         require(process.returncode == 0 and not errors.stat().st_size,
@@ -76,8 +78,13 @@ def run_webview(bundle, image):
         guest = json.loads((root / "receipt.json").read_bytes())
         launches = [guest, guest["reopen"]] if "reopen" in guest else [guest]
         runs = [run for launch in launches for run in (launch, launch["live_server"])]
-        if "edit" in guest:
-            runs.append(guest["edit"])
+        runs.extend(guest[key] for key in ("edit", *COMPLETION) if key in guest)
+        if "setup_save" in guest:
+            records = guest["setup_save"]["preferences"]
+            times = [records["user"]["value"]["updatedAt"], records["setup"]["value"]["completedAt"],
+                     records["user"]["modified_ms"], records["setup"]["modified_ms"]]
+            require(all(type(t) is int and wall_start <= t <= wall_end for t in times),
+                    "saved preference timestamp outside guest launch")
         for run in runs:
             require(all(before <= t <= after for t in run["anpg"]["monotonic_ms"]),
                     "clock sample outside the live launch")
@@ -170,13 +177,13 @@ def check_default(decision, report, function, expected):
     return json.loads(expected, object_pairs_hook=fields)
 
 
-def compare_bridge(control, setup, profile):
-    """Bind each fresh Linux POST to both the decoded value and the exact guest reply body."""
-    require(control.get("user_json_absent") is True, "Linux did not preserve the missing profile")
+def compare_bridge(control, setup, profile, *, saved=False):
+    """Bind each Linux POST to its original default or the exact persisted response."""
+    require(control.get("user_json_absent") is (not saved), "unexpected Linux profile state")
     expected = {}
     for channel, default in (("setup:get", setup), ("user:get", profile)):
-        value = json.loads(default)
-        body = bridge_body(value)
+        value = control["preferences"][channel.split(":")[0]]["value"] if saved else json.loads(default)
+        body = preference_body(value) if saved else bridge_body(value)
         expected[channel] = dict(status=200, value=value, body_bytes=len(body), body_sha256=sha256(body).hexdigest())
     require(reliquary.canonical(control.get("bridge")) == reliquary.canonical(expected),
             "first-run bridge replies differ from Linux")
@@ -200,12 +207,23 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    persist = editing or policy.get("schema") == "a2e.linux.probe.v19"
+    completing = policy.get("schema") == "a2e.linux.probe.v21"
+    persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
     surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
+    saved = completing and reopen
+    if completing:
+        expected = dict(clients=4, waits=8, member=signed["members"][0], save=COMPLETION["setup_save"],
+                        read=COMPLETION["setup_read"], name="Ada", read_limit=32768, max_bytes=768,
+                        request_limit=256, response_limit=1024)
+        require(reliquary.canonical(signed.get("completion")) == reliquary.canonical(expected),
+                "wrong signed completion scope")
+    else:
+        require("completion" not in signed, "unexpected setup completion")
     if surface or policy.get("schema") == "a2e.linux.probe.v17":
         require(signed["bridge"] == ["setup:get", "user:get"]
                 and signed.get("profile_function") == "antimatter__preferences__default_profile"
-                and profile is not None and "profile" in guest and guest["live_server"].get("user_json_absent") is True,
+                and profile is not None and "profile" in guest
+                and guest["live_server"].get("user_json_absent") is (not saved),
                 "missing first-run profile evidence")
         person = check_default(guest["profile"], report, signed["profile_function"], profile)
         fresh = dict(name="", pronouns="", about="", updatedAt=0)
@@ -213,6 +231,13 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
         profile_requests = renderer.get("profile_requests")
         require(type(profile_requests) is int and profile_requests > 0, "missing live profile read")
         profile_body = bridge_body(person)
+        if saved:
+            prefs = guest["live_server"].get("preferences")
+            check_preferences(prefs, setup)
+            setup_body = preference_body(prefs["setup"]["value"])
+            profile_body = preference_body(prefs["user"]["value"])
+        else:
+            require("preferences" not in guest["live_server"], "unexpected saved preferences")
         profile_bytes = len(profile_body) * profile_requests
         expected = {"setup:get": sha256(setup_body).hexdigest(), "user:get": sha256(profile_body).hexdigest()}
         require(renderer.get("bridge_sha256") == expected, "wrong delivered first-run bridge digests")
@@ -303,17 +328,35 @@ def check_restart(first, second):
                 and before["settings"] != saved["settings"], "missing guest layout replacement")
         require(end <= saved["anpg"]["monotonic_ms"][0], "edit started before desktop shutdown")
         end = saved["anpg"]["monotonic_ms"][-1]
+    for phase in COMPLETION:
+        if phase not in first:
+            continue
+        run = first[phase]
+        require(directory(before) == directory(run) and run["layout"] == after["layout"]
+                and run["settings"] == after["settings"]
+                and reliquary.canonical(run["preferences"]) == reliquary.canonical(after["preferences"]),
+                "guest preferences or layout changed on restart")
+        require(end <= run["anpg"]["monotonic_ms"][0], "overlapping preference servers")
+        end = run["anpg"]["monotonic_ms"][-1]
+    if "setup_read" in first:
+        saved = [row["body_sha256"] for row in first["setup_save"]["services"] if row["operation"] == "net.send_some"]
+        reads = [row["body_sha256"] for row in first["setup_read"]["services"] if row["operation"] == "net.send_some"]
+        require(len(saved) == len(reads) == 4 and saved == reads and
+                second["renderer"]["bridge_sha256"] == dict(zip(COMPLETION["setup_read"], reads[2:], strict=True)),
+                "preference bodies changed between save, read-back and final WebView")
     require(end <= start, "overlapping desktop launches")
 
 
-def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False):
+def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
+          setup_completion=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    persist = editing or policy.get("schema") == "a2e.linux.probe.v19"
+    completing = policy.get("schema") == "a2e.linux.probe.v21"
+    persist = completing or editing or policy.get("schema") == "a2e.linux.probe.v19"
     surface = persist or policy.get("schema") == "a2e.linux.probe.v18"
     fresh = surface or policy.get("schema") == "a2e.linux.probe.v17"
     require(fresh or policy.get("schema") == "a2e.linux.probe.v16", "expected a signed live renderer probe")
@@ -321,6 +364,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(surface or not lambda_desktop, "package with --lambda-desktop first")
     require(persist or not lambda_layout, "package with --lambda-layout first")
     require(editing or not lambda_edit, "package with --lambda-edit first")
+    require(completing or not setup_completion, "package with --setup-completion first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -346,14 +390,21 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     launches = {"fresh": guest}
     initial = restored = None
     require(("edit" in guest) == editing, "unexpected or missing edit launch")
+    require(all((key in guest) == completing for key in COMPLETION), "wrong setup launch count")
     if persist:
-        require(type(guest.get("reopen")) is dict and "reopen" not in guest["reopen"] and "edit" not in guest["reopen"],
+        nested = {"edit", "reopen", *COMPLETION}
+        require(type(guest.get("reopen")) is dict and not nested.intersection(guest["reopen"]),
                 "expected exactly two live desktops")
         initial = received_layout(guest["live_server"]["services"])
         if editing:
             require(type(guest["edit"]) is dict and not {"edit", "reopen", "live_server"} & guest["edit"].keys(),
                     "expected one edit server")
             launches["edit"] = None
+        if completing:
+            for phase in COMPLETION:
+                require(type(guest[phase]) is dict and not (nested | {"live_server"}).intersection(guest[phase]),
+                        "expected an independent preference server")
+                launches[phase] = None
         launches["restart"] = guest["reopen"]
         restored = edited_layout(initial) if editing else initial
         check_restart(guest, guest["reopen"])
@@ -365,12 +416,20 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         edit, restart = phase == "edit", phase == "restart"
         layout = restored if restart else initial
         reopen = phase != "fresh"
-        server = guest["edit"] if edit else desktop["live_server"]
+        server = guest[phase] if desktop is None else desktop["live_server"]
+        completion = phase if completing and reopen else None
         require(server["event"] == "linux.probe" and "first_launch" not in server, "expected one guest server")
-        options[phase] = dict(layout=layout, reopen=reopen, edit=edit, version=2 if restart and editing else 1)
+        options[phase] = dict(layout=layout, reopen=reopen, edit=edit, version=2 if restart and editing else 1,
+                              completion=completion)
         rows = check_launch(server, "live", receipt, report, **options[phase])
         modified = None
-        if edit:
+        if phase in COMPLETION:
+            require(server.get("user_json_absent") is False and server.get("surface_files_absent") == SURFACE_FILES,
+                    "missing private user or unexpected desktop files")
+            check_preferences(server.get("preferences"), setup)
+            member = policy["live"]["completion"]["member"]
+            assets = {member: files[member]}
+        elif edit:
             require(server.get("user_json_absent") is True and server.get("surface_files_absent") == SURFACE_FILES,
                     "edit published unrelated state")
             member = policy["live"]["edit"]["member"]
@@ -380,24 +439,30 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
             assets = check_desktop(desktop, receipt, report, files, setup, rows[0]["port"],
                                    profile=profile, layout=layout, reopen=reopen)
         roots.append(check_snapshot(server, policy["live"], index, setup, assets=assets,
-                                    layout=layout, reopen=reopen, edit_ms=modified))
+                                    layout=layout, reopen=reopen, edit_ms=modified, completion=completion))
         traces[phase], orders[phase] = rows, assets
     require(len(set(roots)) == 1, "guest setup root changed on restart")
 
     controls = check_linux(linux, ports=[rows[0]["port"] for rows in traces.values()], setup=setup,
                            members=list(orders["fresh"]), live=True, first_run_profile=fresh,
-                           lambda_desktop=surface, layout=initial, lambda_edit=editing,
+                           lambda_desktop=surface, layout=initial, lambda_edit=editing, setup_completion=completing,
                            reopen_members=list(orders["restart"]) if persist else None)
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
-        server = guest["edit"] if phase == "edit" else desktop["live_server"]
+        server = guest[phase] if desktop is None else desktop["live_server"]
         require(control["phase"] == phase and server["settings"]["published_sha256"] == control["settings_sha256"]
                 and server["settings"]["published_bytes"] == control["settings_bytes"], "settings differ from Linux")
-        compare_sockets(traces[phase], control, index=index, assets=orders[phase], **options[phase])
-        if fresh and phase != "edit":
-            compare_bridge(control, setup, profile)
+        saved = completing and phase != "fresh"
+        if saved:
+            check_preferences(control.get("preferences"), setup)
+            require(reliquary.canonical(control["preferences"]) == reliquary.canonical(controls[1]["preferences"]),
+                    "Linux preferences changed on restart")
+        compare_sockets(traces[phase], control, index=index, assets=orders[phase],
+                        preferences=server.get("preferences"), **options[phase])
+        if fresh and desktop is not None:
+            compare_bridge(control, setup, profile, saved=saved)
         if surface:
-            require(control.get("surface_files_absent") == SURFACE_FILES and control.get("user_json_absent") is True,
-                    "Linux published unrelated desktop state")
+            require(control.get("surface_files_absent") == SURFACE_FILES
+                    and control.get("user_json_absent") is (not saved), "Linux published unrelated desktop state")
     scope = "live renderer static HTTP responses"
     if fresh:
         scope += " and first-run setup:get and user:get replies"
@@ -414,7 +479,12 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     reliquary.canonical(dict(evidence, modified_ms=modified)), "wrong Linux layout publication")
         require(controls[-2]["layout"] == controls[-1]["layout"], "Linux layout did not survive restart")
         result["linux_reopen"] = controls[-1]
-        if editing:
+        if completing:
+            require(all(control["layout"] == controls[0]["layout"] for control in controls),
+                    "setup changed the original Linux layout")
+            result["linux_setup_save"], result["linux_setup_read"] = controls[1:3]
+            scope += ", setup completion and profile read-back with only updatedAt and completedAt normalized"
+        elif editing:
             result["linux_edit"] = controls[1]
             scope += ", initial save, server edit, stale commit refusal and version-two desktop read-back"
         else:
@@ -429,7 +499,8 @@ if __name__ == "__main__":
     parser.add_argument("--lambda-desktop", action="store_true", help="require signed v18 Lambda desktop reads")
     parser.add_argument("--lambda-layout", action="store_true", help="require signed v19 Lambda layout commit")
     parser.add_argument("--lambda-edit", action="store_true", help="require signed v20 edit and conflict replay")
+    parser.add_argument("--setup-completion", action="store_true", help="require signed v21 setup save and read-back")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
-                           lambda_edit=args.lambda_edit), indent=2))
+                           lambda_edit=args.lambda_edit, setup_completion=args.setup_completion), indent=2))
