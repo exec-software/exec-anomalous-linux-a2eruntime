@@ -623,6 +623,11 @@ revision 2. The delayed save, independent read and WebView checkpoint
 have no permission to rewrite the conversation. A refused operation or
 an error reply fails the comparison.
 
+The [NILData and WebView checks](docs/adr/0038-array-append-and-checkpoint.md)
+also cover appending a message bookmark and carrying an exact save up to
+the signed 1,024-byte limit. The v28 profile continues to require the
+original cleared draft and empty message pin list.
+
 ## Execute a function without the Linux VM
 
 From the A2E bundle, call the original signed function by its compiled name.
