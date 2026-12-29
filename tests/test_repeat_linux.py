@@ -3,6 +3,7 @@
 """Linux HTTP control checks without a release or network access."""
 
 from copy import deepcopy
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -116,6 +117,83 @@ class LinuxRendererTests(unittest.TestCase):
                 bad[kind]["value"]["extra"] = 1
                 with self.assertRaises(ValueError):
                     check_repeat.timed_response(row, channel, records, bad)
+
+    def test_conversation_checkpoint_binds_the_linux_save_and_load_to_one_private_file(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        lock = path.parent / "dimension-settings/settings.lock"
+        lock.parent.mkdir()
+        server = path.parent / ".server.lock"
+        for item in (server, lock):
+            item.touch(mode=0o600)
+            with self.assertRaises(ValueError):
+                linux._history_locks(self.root, os.getpid())
+            handle = self.enterContext(item.open("rb"))
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(ValueError):
+            linux._history_locks(self.root, os.getppid())
+        saved = (b'{"activeThreadId":"desk-1","drafts":{},"pinned":[],"revision":1,"threads":['
+                 b'{"createdAt":1700000000000,"id":"desk-1","messages":[],"pinnedAt":1700000000001,'
+                 b'"revision":1,"title":"A2E notebook"}],"version":1}')
+        empty = b'{"activeThreadId":null,"drafts":{},"pinned":[],"revision":0,"threads":[],"version":1}'
+        post = (b'{"channel":"conversations:save","args":[{"revision":0,"threads":[{"id":"desk-1",'
+                b'"title":"A2E notebook","messages":[],"createdAt":1700000000000,"pinnedAt":1700000000001}],'
+                b'"activeThreadId":"desk-1","pinned":[],"drafts":{}}]}')
+        load = b'{"channel":"conversations:load","args":[]}'
+
+        def exchange(payload, data, *, fresh=False, publish=False, touch=False):
+            body = b'{"ok":true,"result":' + data + b'}'
+            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n")
+
+            def respond():
+                if publish:
+                    path.touch(mode=0o600)
+                    path.write_bytes(saved)
+                if touch:
+                    os.utime(path, ns=(1, 1))
+                yield head + body
+                yield b""
+
+            self.client.recv.side_effect = respond()
+            row = linux._history_exchange(self.root, 45678, json.loads(payload)["channel"], os.getpid(), fresh=fresh)
+            self.assertEqual(self.client.sendall.call_args.args[0].split(b"\r\n\r\n")[1], payload)
+            self.assertEqual(row["body_sha256"], sha256(body).hexdigest())
+            self.assertEqual(row["value"], json.loads(data))
+            return row
+
+        exchange(load, empty, fresh=True)
+        with self.assertRaises(ValueError):
+            exchange(load, empty, fresh=True, publish=True)
+        path.unlink()
+        written = exchange(post, saved, publish=True)
+        self.assertEqual(written["response_sha256"], exchange(load, saved)["response_sha256"])
+        record = linux._history(self.root)
+        check_repeat.check_history(record)
+        for field in record:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_repeat.check_history(record | {field: None})
+        for payload, data, options in ((post, saved, {}), (load, empty, dict(fresh=True)), (load, empty, {}),
+                                       (load, saved + b" ", {}), (load, saved, dict(touch=True))):
+            with self.subTest(payload=payload, data=data, options=options), self.assertRaises(ValueError):
+                exchange(payload, data, **options)
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
+        path.chmod(0o600)
+        link = path.with_suffix(".other")
+        link.hardlink_to(path)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
+        link.unlink()
+        for wrong in (empty, saved + b"\n", saved.replace(b'"revision":1', b'"revision":true'), b"x" * 769):
+            path.write_bytes(wrong)
+            with self.assertRaises(ValueError):
+                linux._history(self.root)
+        path.rename(link)
+        path.symlink_to(link)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
 
     def test_preference_publication_requires_the_initial_snapshot_and_a_new_revision(self):
         seed = b'{"showOnStartup":true}\n'
@@ -685,7 +763,7 @@ class RendererSessionTests(unittest.TestCase):
                           "file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"):
             with self.assertRaises(ValueError):
                 check_repeat.check_lambda_services([dict(operation=operation), *events], order)
-        for path in ("/state/user.json", "/state/setup.json"):
+        for path in ("/state/user.json", "/state/setup.json", "/state/conversations.json"):
             with self.assertRaisesRegex(ValueError, "preference access before HTTP"):
                 check_repeat.check_lambda_services([dict(operation="file.exists", path=path), *events], order)
         i = events.index(held)
@@ -725,6 +803,37 @@ class RendererSessionTests(unittest.TestCase):
                         verify([*actions[:i], dict(row, **{key: None}), *actions[i+1:]])
             with self.assertRaises(ValueError):
                 verify(actions + [actions[-1]])
+
+        for phase, channels in linux.HISTORY.items():
+            recovery = (check_repeat.history_events("history_read", "conversations:load")
+                        if phase == "history_read" else [dict(operation="file.exists", value=0, error="")])
+            trace = [dict(operation="file.exists"), dict(operation="file.create_private_directory"),
+                     dict(operation="file.is_private_directory"),
+                     dict(operation="file.acquire_file_lock", value=2, error=""), clock,
+                     *recovery, dict(operation="net.listen"), acquire]
+            for name in channels:
+                actions = check_repeat.history_events(phase, name)
+                trace.extend(events[start:offset] + actions + events[offset+2:])
+            check_repeat.check_lambda_services(trace, channels, completion=phase)
+            for invalid in (trace[:3] + trace[4:], trace[:5] + trace[6:], trace[:5] + recovery + trace[5:],
+                            trace[:3] + [dict(trace[3], value=12)] + trace[4:]):
+                with self.subTest(phase=phase), self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(invalid, channels, completion=phase)
+            if phase == "history_read":
+                recovery_prefix = trace[:9]
+                check_repeat.check_lambda_services(recovery_prefix + events, order, restored_history=True)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(recovery_prefix + events, order)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(events, order, restored_history=True)
+            for i, action in enumerate(trace):
+                if action.get("path") == "/state/conversations.json":
+                    for field in action:
+                        bad = [*trace[:i], action | {field: None}, *trace[i+1:]]
+                        with self.subTest(phase=phase, i=i, field=field), self.assertRaises(ValueError):
+                            check_repeat.check_lambda_services(bad, channels, completion=phase)
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services(trace, channels, completion="setup_read")
 
         original = sample_layout()
         edited = linux.edited_layout(original)

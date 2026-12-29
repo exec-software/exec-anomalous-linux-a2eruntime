@@ -17,6 +17,7 @@ from time import monotonic
 
 
 _PROFILE = object()
+_HISTORY = object()
 _HEADER = 8192
 _BODY = 512
 _CLIENTS = 24
@@ -43,7 +44,7 @@ def _unique(pairs):
     return obj
 
 
-def _read(client, host, setup, profile=None, guest_channels=()):
+def _read(client, host, setup, profile=None, guest_channels=(), history=None):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
 
@@ -115,6 +116,8 @@ def _read(client, host, setup, profile=None, guest_channels=()):
         return None
     if profile is not None and query == {"channel": "user:get", "args": []}:
         return _PROFILE
+    if history is not None and query == {"channel": "conversations:load", "args": []}:
+        return _HISTORY
     for channel in guest_channels:
         if channel != "surface:commit-layout" and query == {"channel": channel, "args": []}:
             return channel
@@ -143,7 +146,8 @@ class Renderer:
             raise ValueError("missing renderer entry")
         self._setup = self._profile = None
         self._guest_channels = ()
-        self._profile_requests = 0
+        self._profile_requests = self._history_requests = 0
+        self._history = None
         self._bridge_sha256 = {}
         if setup is not None:
             if not isinstance(setup, dict) or type(setup.get("showOnStartup")) is not bool:
@@ -222,11 +226,18 @@ class Renderer:
         status = None
         try:
             try:
-                name = _read(client, self._host, self._setup, self._profile, self._guest_channels)
+                name = _read(client, self._host, self._setup, self._profile, self._guest_channels, self._history)
                 if name is None:
                     mime, data = "application/json", self._setup
                 elif name is _PROFILE:
                     mime, data = "application/json", self._profile
+                elif name is _HISTORY:
+                    with self._lock:
+                        if "conversations:load" in self._bridge_sha256:
+                            raise ValueError("duplicate history read")
+                        # Reserve the single delivery before releasing the lock.
+                        self._bridge_sha256["conversations:load"] = sha256(self._history).hexdigest()
+                    mime, data = "application/json", self._history
                 else:
                     resource = self._dispatch(client, name)
                     if resource is None:  # The live guest owned this response.
@@ -255,6 +266,8 @@ class Renderer:
                         self._setup_requests += 1
                     elif name is _PROFILE:
                         self._profile_requests += 1
+                    elif name is _HISTORY:
+                        self._history_requests += 1
                     else:
                         self._served[name] = digest
         except OSError:

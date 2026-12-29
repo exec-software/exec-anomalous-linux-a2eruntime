@@ -117,9 +117,15 @@ loads the accepted edit. All 49 HTTP responses matched Linux.
 saves Ada, marks setup complete and reads both records under new locks.
 The reopened WebView receives those responses and skips the wizard.
 Of 51 responses, 47 matched Linux exactly and four matched after
-checking and normalizing the two application timestamps. Next, test
-an edit to the saved profile that preserves fields omitted from the
-patch. Keep event streaming and existing-profile access separate.
+checking and normalizing the two application timestamps.
+[ADR 0030](docs/adr/0030-conversation-restart.md) covers v22. The guest
+publishes a pinned conversation, reopens it under the server lock and
+serves the same bytes after restart. The reopened WebView requests the
+saved list and displays A2E notebook. Linux matched 54 of 58 responses
+exactly and the remaining four passed the setup timestamp checks.
+Next, exercise an edit to an existing conversation and refuse a stale
+revision. Keep renderer autosave, event streaming and personal profiles
+separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

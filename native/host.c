@@ -225,7 +225,9 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
+    int live = argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
+               argc > 2 && !strcmp(argv[1], "--history-read-probe-fd") ? PROBE_HISTORY_READ :
+               argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
                argc > 2 && !strcmp(argv[1], "--setup-read-probe-fd") ? PROBE_SETUP_READ :
                argc > 2 && !strcmp(argv[1], "--layout-edit-probe-fd") ? PROBE_EDIT :
                argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
@@ -355,7 +357,7 @@ int main(int argc, char **argv) {
         PROBE_LIVE = live;
         unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
         unsigned posts = live == PROBE_EDIT ? EDIT_POSTS : live == PROBE_LAYOUT ? SURFACE_POSTS :
-                         live >= PROBE_LAMBDA ? 2 : 0;
+                         live == PROBE_HISTORY_READ ? 1 : live >= PROBE_LAMBDA ? 2 : 0;
         unsigned post_mask = ((1u << posts) - 1u) << gets;
         *PROBE_NETWORK = (ProbeNetwork){
             .clients = gets + posts, .post_mask = post_mask,
@@ -363,9 +365,17 @@ int main(int argc, char **argv) {
             .long_posts = post_mask & (3u << (gets + 2)),
             .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
         };
-        /* The two fixed POST slots use their own private state names.
-         * Keep the public renderer binding count at two GET requests. */
-        if (live >= PROBE_SETUP_SAVE) {
+        /* Fixed bridge slots never extend the renderer binding table
+         * beyond the index and the first signed member. */
+        if (live == PROBE_HISTORY_SAVE) {
+            /* Fresh load needs no snapshot. Its following save alone can
+             * submit a larger bridge request and create conversations.json. */
+            PROBE_NETWORK->initial[1] = STORE_PENDING;
+            PROBE_NETWORK->long_posts = 1u << (gets + 1);
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_READ) {
+            PROBE_NETWORK->initial[0] = HISTORY_PENDING;
+        } else if (live == PROBE_SETUP_SAVE || live == PROBE_SETUP_READ) {
             PROBE_NETWORK->initial[0] = live == PROBE_SETUP_SAVE ? STORE_PENDING : STATE_PENDING;
             PROBE_NETWORK->initial[1] = STATE_PENDING;
             memcpy(PROBE_BINDINGS->names[2], "user.json", sizeof "user.json");

@@ -14,9 +14,11 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
+    from .probe_state import history_patch
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
+    from probe_state import history_patch
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -38,7 +40,9 @@ def _bridge_request(channel, port, layout=None, *, version=0):
         body = b'{"channel":"surface:commit-layout","args":[' + layout + b',%d]}' % version
     elif channel == "user:set" and layout is None:
         body = b'{"channel":"user:set","args":[{"name":"Ada"}]}'
-    elif channel in (*_SURFACE, "setup:complete", "user:get", "setup:get") and layout is None:
+    elif channel == "conversations:save" and layout is None:
+        body = json.dumps({"channel": channel, "args": [history_patch()]}, separators=(",", ":")).encode("ascii")
+    elif channel in (*_SURFACE, "setup:complete", "user:get", "setup:get", "conversations:load") and layout is None:
         body = json.dumps({"channel": channel, "args": []}, separators=(",", ":")).encode("ascii")
     else:
         raise ValueError("unsupported live guest channel")
@@ -101,7 +105,7 @@ class EditListener(HealthListener):
 
 
 class SetupListener(HealthListener):
-    """Run two signed POSTs after loading the index and one real asset."""
+    """Run the signed POSTs after loading the index and one real asset."""
 
     live = True
     layout = bridge_call = None
@@ -109,7 +113,8 @@ class SetupListener(HealthListener):
     def __init__(self, reservation, files, state, policy):
         self.state = state
         member = policy["member"]
-        self.names = ["index.html", member, *policy[state.setup_phase]]
+        self._history = state.setup_phase in ("history_save", "history_read")
+        self.names = ["index.html", member, *policy[state.setup_phase.removeprefix("history_")]]
         self.slot = 0
         super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
         self._remaining = len(self.names)
@@ -125,7 +130,7 @@ class SetupListener(HealthListener):
         self.asset, self.index = None, b""
         self.bridge_call = self.names[self.slot]
         self._request = _bridge_request(self.bridge_call, self.port)
-        if len(self._request) > 256:
+        if len(self._request) > (1024 if self._history else 256):
             raise ValueError("oversized setup request")
 
     def _response_limit(self):
@@ -135,8 +140,9 @@ class SetupListener(HealthListener):
         if not self.bridge_call:
             return super()._validate_response(data, expected)
         _check_json(data)
-        size = super()._validate_response(data, self.state.preference_response(self.bridge_call))
-        if self.state.setup_phase == "read":
+        check = self.state.history_response if self._history else self.state.preference_response
+        size = super()._validate_response(data, check(self.bridge_call))
+        if self.state.setup_phase in ("read", "history_read"):
             self.state.readback[self.bridge_call] = bytes(data.partition(b"\r\n\r\n")[2])
         return size
 
@@ -250,7 +256,7 @@ class LiveRenderer(Renderer):
     """Share one private listener between WebView, the setup bridge and A2E."""
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
-                 lambda_layout=False, restored_layout=None, layout_version=1, readback=None):
+                 lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -261,11 +267,18 @@ class LiveRenderer(Renderer):
                 raise ValueError("unexpected first-run profile")
             self._profile = json.dumps({"ok": True, "result": value}, separators=(",", ":")).encode()
         self._completed = readback is not None
+        if history and not self._completed:
+            raise ValueError("missing history read-back")
         if self._completed:
-            if (restored_layout is None or not self._profile or set(readback) != {"setup:get", "user:get"}
+            channels = {"setup:get", "user:get"}
+            if history:
+                channels.add("conversations:load")
+            if (restored_layout is None or not self._profile or set(readback) != channels
                     or json.loads(readback["setup:get"])["result"]["showOnStartup"] is not False):
                 raise ValueError("missing completed profile")
             self._setup, self._profile = readback["setup:get"], readback["user:get"]
+            if history:
+                self._history = readback["conversations:load"]
         if restored_layout is not None and (not lambda_layout or not 0 < len(restored_layout) <= 3072):
             raise ValueError("invalid reopened layout")
         self._version = layout_version
@@ -376,7 +389,14 @@ class LiveRenderer(Renderer):
             if (evidence.get("sha256") != sha256(self._layout).hexdigest()
                     or evidence.get("bytes") != len(self._layout) or evidence.get("version") != self._version):
                 raise ValueError("missing live layout evidence")
-        replies = len(self._order) + record["setup_requests"] + self._profile_requests
+        if self._history is not None:
+            snapshot = self.server.get("history", {})
+            data = json.dumps(snapshot.get("value"), sort_keys=True, separators=(",", ":")).encode()
+            if (self._history_requests != 1 or self._history != b'{"ok":true,"result":' + data + b'}'
+                    or snapshot.get("sha256") != sha256(data).hexdigest()):
+                raise ValueError("missing or incorrect WebView history read")
+            record["history_requests"] = self._history_requests
+        replies = len(self._order) + record["setup_requests"] + self._profile_requests + self._history_requests
         if (not self.server or self._unused or set(record["files"]) != set(self._files)
                 or not self._order or self._order[0] != "index.html" or not record["setup_requests"]
                 or record["requests"] != replies + record["rejected"]):

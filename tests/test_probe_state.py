@@ -214,7 +214,8 @@ class StateGrantTests(unittest.TestCase):
             pass
 
     def lock_startup(self, scenario="startup"):
-        grant = self.first_launch.enter_context(StateGrant(self.parent, scenario))
+        grant = self.first_launch.enter_context(StateGrant(
+            self.parent, scenario, conversation_restart=getattr(self, "conversation_restart", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1608,6 +1609,119 @@ class StateGrantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 final.reopen()
 
+    history_file = "/state/conversations.json"
+    history_body = (b'{"activeThreadId":"desk-1","drafts":{},"pinned":[],"revision":1,"threads":['
+                    b'{"createdAt":1700000000000,"id":"desk-1","messages":[],"pinnedAt":1700000000001,'
+                    b'"revision":1,"title":"A2E notebook"}],"version":1}')
+
+    def prepare_history(self):
+        self.conversation_restart = True
+        with self.finish_completion().reopen() as reader:
+            self.start_live_restart(reader)
+            for channel, body in (("user:get", SAVED_USER), ("setup:get", SAVED_SETUP)):
+                self.read_preference(reader, channel, body)
+                reader.readback[channel] = reader.preference_response(channel)
+                self.http_response(reader)
+            reader.settings_evidence()
+        return reader.reopen()
+
+    def begin_history(self, saver):
+        self.assertEqual(saver.setup_phase, "history_save")
+        self.start_live_restart(saver)
+        self.http_request(saver, "conversations:load")
+        self.assertEqual(saver.request(EXISTS, self.history_file), (0, ""))
+        self.assertEqual(json.loads(saver.history_response("conversations:load"))["result"],
+                         dict(activeThreadId=None, drafts={}, pinned=[], revision=0, threads=[], version=1))
+        self.http_response(saver)
+        self.http_request(saver, "conversations:save")
+        for _ in range(2):
+            self.assertEqual(saver.request(EXISTS, self.history_file), (0, ""))
+
+    def save_history(self):
+        with self.prepare_history() as saver:
+            self.begin_history(saver)
+            path, body = self.history_file, self.history_body
+            for target, data, replace in ((path, body, True), (path, body, 0), (path, body + b" ", False),
+                                           (path, body.replace(b"desk-1", b"desk-2"), False),
+                                           (path, body.replace(b"pinnedAt", b"pinnedOn"), False),
+                                           (path, body * 4, False), ("/state/user.json", body, False)):
+                with self.assertRaises(ValueError):
+                    saver.write_history(target, data, replace)
+            self.assertFalse((self.state / "conversations.json").exists())
+            self.assertEqual(saver.write_history(path, body, False), (1, ""))
+            with self.assertRaises(ValueError):
+                saver.write_history(path, body, False)
+            self.assertEqual(saver.history_response("conversations:save"), b'{"ok":true,"result":' + body + b'}')
+            self.http_response(saver)
+            self.assertEqual(saver.settings_evidence(), self.settings)
+            self.history = saver.history_evidence()
+            record = self.state / "conversations.json"
+            self.assertEqual(record.read_bytes(), body)
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            self.assertEqual(self.history, dict(value=json.loads(body), mode=0o600, bytes=205,
+                             modified_ms=record.stat().st_mtime_ns // 1_000_000, sha256=sha256(body).hexdigest()))
+        return saver.reopen()
+
+    def read_history(self, reader):
+        self.assertEqual(reader.setup_phase, "history_read")
+        self.start_live_restart(reader)
+        path = self.history_file
+        self.http_request(reader, "conversations:load")
+        self.assertEqual(reader.request(EXISTS, path), (1, ""))
+        self.assertEqual(reader.request("file.is_private_regular_file", path), (1, ""))
+        for target, size in ((path, 768), (path, 32505856.0), ("/state/setup.json", 32505856)):
+            with self.assertRaises(ValueError):
+                reader.read_history(target, size)
+        self.assertEqual(reader.read_history(path, 32505856), self.history_body)
+        reply = reader.history_response("conversations:load")
+        self.assertEqual(reply, b'{"ok":true,"result":' + self.history_body + b'}')
+        self.http_response(reader)
+        self.assertEqual(reader.settings_evidence(), self.settings)
+        self.assertEqual(reader.history_evidence(), self.history)
+        return reply
+
+    def test_history_publishes_once_then_reads_the_same_private_generation_on_reopen(self):
+        reader = self.save_history()
+        with patch("os.write", side_effect=AssertionError("unexpected rewrite")):
+            with reader:
+                reader.readback["conversations:load"] = self.read_history(reader)
+            with reader.reopen() as final:
+                self.start_live_restart(final, full=True)
+                self.restore_desk(final, self.desk_path, self.desk())
+                self.assertEqual(final.settings_evidence(), self.settings)
+                self.assertEqual(final.preferences_evidence(), self.preferences)
+                self.assertEqual(final.history_evidence(), self.history)
+            with self.assertRaises(ValueError):
+                final.reopen()
+
+    def test_history_readback_must_match_before_launching_the_reopened_desktop(self):
+        with self.save_history() as reader:
+            reply = self.read_history(reader)
+        with self.assertRaises(ValueError):
+            reader.reopen()
+        reader.readback["conversations:load"] = reply.replace(b"notebook", b"Notebook")
+        with self.assertRaises(ValueError):
+            reader.reopen()
+
+    def test_history_does_not_replace_an_unexpected_conversation(self):
+        with self.prepare_history() as saver:
+            self.begin_history(saver)
+            path = self.state / "conversations.json"
+            path.write_bytes(b"other")
+            with self.assertRaises((ValueError, FileExistsError)):
+                saver.write_history(self.history_file, self.history_body, False)
+            self.assertEqual(path.read_bytes(), b"other")
+
+    def test_history_rejects_an_identical_replacement_on_restart(self):
+        reader = self.save_history()
+        path = self.state / "conversations.json"
+        path.rename(self.state / "old")
+        path.write_bytes(self.history_body)
+        path.chmod(0o600)
+        with self.assertRaises(ValueError):
+            with reader:
+                self.read_history(reader)
+
     def test_completion_requires_both_verified_readback_replies(self):
         with self.finish_completion().reopen() as reader:
             self.start_live_restart(reader)
@@ -2021,6 +2135,20 @@ class StateGrantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             grant.request(ACQUIRE, LOCK, True)
         self.assertEqual(grant.request(ACQUIRE, LOCK)[1], "")
+        if grant.recovery_pending:
+            path = self.history_file
+            read = "file.read_regular_bytes"
+            with self.assertRaises(ValueError):
+                grant.recover_history(read, path, 32505856)
+            self.assertEqual(grant.recover_history(EXISTS, path, 0), (1, ""))
+            self.assertEqual(grant.recover_history("file.is_private_regular_file", path, 0), (1, ""))
+            for target, limit in ((path, 768), ("/state/user.json", 32505856)):
+                with self.assertRaises(ValueError):
+                    grant.recover_history(read, target, limit)
+            self.assertEqual(grant.recover_history(read, path, 32505856), (self.history_body, ""))
+            self.assertFalse(grant.recovery_pending)
+            with self.assertRaises(ValueError):
+                grant.recover_history(read, path, 32505856)
         root = identity(self.state)
         self.assertEqual(grant.request(INSPECT, "/state"), (root, ""))
         args = ("/state", root, CATALOG)

@@ -9,14 +9,15 @@
 #define PROBE_ACTIVE (*(uint32_t *)(uintptr_t)0x8000a0)
 /* Private host flags next to the mode, outside both signed launch records. */
 #define PROBE_WIDE_LOCALS (*(uint32_t *)(uintptr_t)0x8000a4)
-enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, PROBE_EDIT, PROBE_SETUP_SAVE, PROBE_SETUP_READ };
-enum { SURFACE_POSTS = 3, EDIT_POSTS = 4, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096, SETUP_BYTES = 768 };
+enum { PROBE_LAMBDA = 2, PROBE_LAYOUT, PROBE_REOPEN, PROBE_EDIT, PROBE_SETUP_SAVE, PROBE_SETUP_READ,
+       PROBE_HISTORY_SAVE, PROBE_HISTORY_READ };
+enum { SURFACE_POSTS = 3, EDIT_POSTS = 4, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 4096, STATE_BYTES = 768 };
 #define PROBE_LIVE (*(uint32_t *)(uintptr_t)0x8000a8)
 /* Private socket limits and initial state for each POST, set at launch.
  * Only a completed exchange can grant a send. A stale commit gets no
  * write capability even though it carries a full layout. */
 enum { NEED_SNAPSHOT, COMMIT_PENDING, REOPEN_PENDING, STORE_PENDING, REMOVE_PENDING, UNLINK_PENDING,
-       STATE_PENDING, VERSION_PENDING, REPLACE_PENDING, SNAPSHOT_READY, POST_READY, RESTORED };
+       HISTORY_PENDING, STATE_PENDING, VERSION_PENDING, REPLACE_PENDING, SNAPSHOT_READY, POST_READY, RESTORED };
 typedef struct {
     uint32_t clients, post_mask, receive_limit, long_posts;
     uint8_t initial[EDIT_POSTS];

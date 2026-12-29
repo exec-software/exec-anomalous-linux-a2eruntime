@@ -53,7 +53,7 @@ typedef struct {
     uint8_t *strings;
     const uint8_t *setup_witness;
     Span setup_identity;
-    uint32_t text_limit, served;
+    uint32_t text_limit, served, history_recovered;
     Span reply[REPLY];
     int64_t peers[SESSION_CLIENTS + SURFACE_POSTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
@@ -172,7 +172,7 @@ static int jump(Frame *f, Span target) {
     X(NEW_ARRAY_LITERAL) X(NEW_STRUCT) X(SET_FIELD) X(GET_FIELD) X(SET_INDEX) \
     X(GET_INDEX) X(LEN) X(NEW_VARIANT) X(IS_VARIANT) X(UNWRAP_VARIANT) \
     X(NEG) X(JMP) X(JMP_IF) X(JMP_IF_NOT) X(CALL) \
-    X(INTEROP_CALL) X(TIME_SLEEP) X(STRLEN) X(CAST) X(NOT) X(MATH_FLOOR) X(TIME_NOW)
+    X(INTEROP_CALL) X(TIME_SLEEP) X(STRLEN) X(CAST) X(NOT) X(MATH_FLOOR) X(TIME_NOW) X(TO_STRING)
 #define ENUM(name) OP_##name,
 enum { OPCODES(ENUM) OP_UNKNOWN };
 #undef ENUM
@@ -505,8 +505,8 @@ static __attribute__((noinline)) int health_reply(Machine *m, const SocketStep *
         uint32_t bit = 1u << m->slot;
         if (m->served & bit) return 0;
         /* Each POST requires every preceding POST slot. Static files
-         * remain independent. Only the layout commit can carry a body
-         * that exceeds the two read requests' limit. */
+         * remain independent. Only signed save slots can carry a body
+         * that exceeds the read requests' limit. */
         if (bit & PROBE_NETWORK->post_mask) {
             if ((PROBE_NETWORK->post_mask & (bit - 1) & ~m->served) ||
                 (n > 256 && !(bit & PROBE_NETWORK->long_posts)) ||
@@ -718,7 +718,7 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
                 if (m->send_state != REPLACE_PENDING || !same(span(args[1]),m->setup_identity) ||
                     args[3].length != 64 || args[4].length != 64 ||
                     !same((Span){m->strings+m->used-128,128},(Span){m->setup_witness,128}) ||
-                    args[5].kind != ARRAY || !bytes_text(m,args[5],&text) || text.n - 1 >= SETUP_BYTES) return 0;
+                    args[5].kind != ARRAY || !bytes_text(m,args[5],&text) || text.n - 1 >= STATE_BYTES) return 0;
                 m->send_state = POST_READY;
             } else {
                 if (m->send_state != VERSION_PENDING) return 0;
@@ -735,9 +735,10 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
             if (args[2].kind != NIL_BOOL || !bytes_text(m,args[1],&text)) return 0;
             second = args[2].num;
             if (PROBE_LIVE >= PROBE_EDIT) {
-                if (m->send_state != STORE_PENDING || !second || m->network_step != TOTAL_STEPS - 3) return 0;
-                if (PROBE_LIVE == PROBE_SETUP_SAVE &&
-                    (!IS(span(args[0]),"/state/user.json") || text.n - 1 >= SETUP_BYTES)) return 0;
+                int history = PROBE_LIVE == PROBE_HISTORY_SAVE;
+                if (m->send_state != STORE_PENDING || second != (history ? 0 : 1) || m->network_step != TOTAL_STEPS - 3) return 0;
+                if (PROBE_LIVE != PROBE_EDIT && (text.n - 1 >= STATE_BYTES ||
+                    !IS(span(args[0]),history ? "/state/conversations.json" : "/state/user.json"))) return 0;
                 m->send_state = PROBE_LIVE == PROBE_EDIT ? REMOVE_PENDING : POST_READY;
             }
         } else if (op == PROBE_SEARCH) {
@@ -788,6 +789,19 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
         if (op == PROBE_LOCK || op == PROBE_READ) {
             if (args[1].kind != (op == PROBE_LOCK ? NIL_BOOL : NIL_INT)) return 0;
             first = args[1].num;
+            if (op == PROBE_READ && (PROBE_LIVE >= PROBE_HISTORY_SAVE || PROBE_LIVE == PROBE_REOPEN)) {
+                /* Recovery can read the saved record once before listen.
+                 * Only the dedicated load slot can read it again. */
+                if (IS(text,"/state/conversations.json")) {
+                    if (first != 32505856) return 0;
+                    if (!m->network_step) {
+                        if (PROBE_LIVE == PROBE_HISTORY_SAVE || m->history_recovered) return 0;
+                        m->history_recovered = 1;
+                        m->send_state = HISTORY_PENDING;
+                    } else if (m->send_state != HISTORY_PENDING || m->network_step != TOTAL_STEPS - 3) return 0;
+                } else if (m->send_state == HISTORY_PENDING ||
+                           (m->network_step == TOTAL_STEPS - 3 && PROBE_LIVE >= PROBE_HISTORY_SAVE)) return 0;
+            }
         } else if (op == PROBE_WINDOW || op == PROBE_LISTEN) {
             if (args[1].kind != NIL_INT || args[2].kind != NIL_INT) return 0;
             first = args[1].num;
@@ -824,8 +838,8 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
         __asm__ volatile("pause");
         state = __atomic_load_n(&page->state,__ATOMIC_ACQUIRE);
     } while (state == 1);
-    uint32_t reply_limit = op == PROBE_INDEX_SNAPSHOT ? (state_read ? SETUP_BYTES : large ? ASSET_BYTES : 2048) + 64 :
-                           op == PROBE_VERSIONED ? SETUP_BYTES + 128 :
+    uint32_t reply_limit = op == PROBE_INDEX_SNAPSHOT ? (state_read ? STATE_BYTES : large ? ASSET_BYTES : 2048) + 64 :
+                           op == PROBE_VERSIONED ? STATE_BYTES + 128 :
                            op == PROBE_RESTORE ? LAYOUT_BYTES + 64 :
                            op == PROBE_GOT ? m->received : sizeof page->text;
     const uint8_t *reply = page->length > sizeof page->text ? bulk : page->text;
@@ -923,7 +937,11 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
             if (!push_string(m,(Span){digest.p+64,64}) || !member(m,LITERAL("revision"),1,2)) return 0;
         }
         result = m->stack[--m->sp];
-    } else if (op == PROBE_READ && state == 2) {
+    } else if (op == PROBE_READ && (state == 2 || m->send_state == HISTORY_PENDING)) {
+        if (m->send_state == HISTORY_PENDING) {
+            if (state != 2 || page->length - 1 >= STATE_BYTES) return 0;
+            m->send_state = m->network_step ? POST_READY : NEED_SNAPSHOT;
+        }
         if (page->first || first < page->length || !bytes_array(m,page->text,page->length,0)) return 0;
         result = m->stack[--m->sp];
     } else if (state == 3 || text_result || directory || op == PROBE_LIST) {
@@ -1035,23 +1053,52 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
         return 0;
     }
     if (!IS(a[0],"intrinsic")) return 0;
-    if (available >= 4 && signature(a,"nildata.request",4,"array<text>"))
+    /* Decode the complete intrinsic signature once. Unmatched names
+     * may still be controller services, checked separately by probe(). */
+#define INTRINSICS(X) \
+    X(NILDATA_REQUEST, "nildata.request", 4, "array<text>") \
+    X(TEXT_TO_BYTES, "text.to_bytes", 1, "array<u8>") \
+    X(TEXT_TO_BYTES_I64, "text.to_bytes", 1, "i64") \
+    X(TEXT_FROM_BYTES, "text.from_bytes", 1, "i64") \
+    X(CONVERT_I64_TO_TEXT, "convert.i64_to_text", 1, "i64") \
+    X(REGEX_VALIDATE, "regex.validate", 1, "text") \
+    X(CONVERT_TRY_TO_F64, "convert.try_to_f64", 1, "nil::std::core::Result<f64,text>") \
+    X(CONVERT_TRY_TO_I64, "convert.try_to_i64", 1, "nil::std::core::Result<i64,text>") \
+    X(PATH_IS_ABSOLUTE, "path.is_absolute", 1, "i64") \
+    X(PATH_BASENAME, "path.basename", 1, "i64") \
+    X(PATH_DIRNAME, "path.dirname", 1, "i64") \
+    X(PATH_NORMALIZE, "path.normalize", 1, "i64") \
+    X(PATH_ABSOLUTE, "path.absolute", 1, "i64") \
+    X(CONVERT_I32_TO_CHAR, "convert.i32_to_char", 1, "i64") \
+    X(TEXT_FROM_BYTE, "text.from_byte", 1, "i64") \
+    X(TEXT_INDEX_OF_LITERAL_FROM, "text.index_of_literal_from", 3, "i64") \
+    X(TEXT_BYTE_AT, "text.byte_at", 2, "i64") \
+    X(ENVIRONMENT_GET, "environment.get", 1, "nil::std::core::Option<text>")
+#define ID(key,name,arity,type) key,
+    enum { INTRINSICS(ID) INTRINSIC_COUNT };
+#undef ID
+#define SPEC(key,name,arity,type) #arity name "\0" type,
+    static const char *const signatures[] = { INTRINSICS(SPEC) };
+#undef SPEC
+#undef INTRINSICS
+    unsigned intrinsic = 0;
+    while (intrinsic < INTRINSIC_COUNT && !matches_signature(a,signatures[intrinsic])) ++intrinsic;
+    if (available >= 4 && intrinsic == NILDATA_REQUEST)
         return request(m);
     if (available) {
         Value v = m->stack[m->sp-1];
-        if (v.kind == NIL_TEXT && (signature(a,"text.to_bytes",1,"array<u8>") ||
-                                   signature(a,"text.to_bytes",1,"i64"))) {
+        if (v.kind == NIL_TEXT && (intrinsic == TEXT_TO_BYTES || intrinsic == TEXT_TO_BYTES_I64)) {
             --m->sp;
             return bytes_array(m,v.bytes,v.length,0);
         }
-        if (signature(a,"text.from_bytes",1,"i64")) {
+        if (intrinsic == TEXT_FROM_BYTES) {
             Span bytes;
             --m->sp;
             return bytes_text(m,v,&bytes) && push_string(m,bytes);
         }
-        if (signature(a,"convert.i64_to_text",1,"i64"))
+        if (intrinsic == CONVERT_I64_TO_TEXT)
             return integer_text(m, &m->stack[m->sp-1]);
-        if (signature(a,"regex.validate",1,"text") && v.kind == NIL_TEXT) {
+        if (intrinsic == REGEX_VALIDATE && v.kind == NIL_TEXT) {
             Span error;
             if (!nil_pattern_validate(span(v), m->scratch, &error)) return 0;
             ++NIL_RESULT->patterns;
@@ -1063,25 +1110,24 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
         /* Earlier probe profiles stop at conversion by contract. */
         if ((!PROBE_ACTIVE || PROBE_ACTIVE >= PROBE_MOVIE) &&
             m->db.f64_result == 1 && v.kind == NIL_TEXT &&
-            signature(a,"convert.try_to_f64",1,"nil::std::core::Result<f64,text>")) {
+            intrinsic == CONVERT_TRY_TO_F64) {
             Value value = v;
             if (!exact(&v)) return 0;
             value.kind = DECIMAL_LITERAL;
             --m->sp;
             return variant(m,a[3],LITERAL("Result::Ok"),value);
         }
-        if (signature(a,"convert.try_to_i64",1,"nil::std::core::Result<i64,text>") &&
-            v.kind == NIL_TEXT) {
+        if (intrinsic == CONVERT_TRY_TO_I64 && v.kind == NIL_TEXT) {
             --m->sp;
             return convert_integer(m, a[3], span(v));
         }
-        if (signature(a,"path.is_absolute",1,"i64") && v.kind == NIL_TEXT) {
+        if (intrinsic == PATH_IS_ABSOLUTE && v.kind == NIL_TEXT) {
             /* Match portable_path on Linux. This predicate performs no I/O. */
             m->stack[m->sp-1] = boolean(v.length && (v.bytes[0] == '/' || v.bytes[0] == 92));
             return 1;
         }
-        int filename = signature(a,"path.basename",1,"i64");
-        if ((filename || signature(a,"path.dirname",1,"i64")) && v.kind == NIL_TEXT) {
+        int filename = intrinsic == PATH_BASENAME;
+        if ((filename || intrinsic == PATH_DIRNAME) && v.kind == NIL_TEXT) {
             /* Match portable_path().filename()/parent_path() on Linux.
              * A trailing separator denotes an empty filename. Keep dots
              * literal and collapse repeated separators in the parent. */
@@ -1103,8 +1149,8 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             }
             return 1;
         }
-        int normalize = signature(a,"path.normalize",1,"i64");
-        if ((normalize || signature(a,"path.absolute",1,"i64")) && v.kind == NIL_TEXT) {
+        int normalize = intrinsic == PATH_NORMALIZE;
+        if ((normalize || intrinsic == PATH_ABSOLUTE) && v.kind == NIL_TEXT) {
             /* The Linux SDK folds both separators. Only normalize applies
              * lexically_normal(). Stay rooted and never consult host paths. */
             if (!v.length || (v.bytes[0] != '/' && v.bytes[0] != '\\') ||
@@ -1136,7 +1182,7 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             m->stack[m->sp-1] = string((Span){p,n});
             return 1;
         }
-        if (signature(a,"convert.i32_to_char",1,"i64") && v.kind == NIL_INT) {
+        if (intrinsic == CONVERT_I32_TO_CHAR && v.kind == NIL_INT) {
             if (v.num < 0 || v.num > 0x10ffff || (v.num >= 0xd800 && v.num <= 0xdfff)) return 0;
             uint32_t code = (uint32_t)v.num;
             unsigned n = code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
@@ -1151,7 +1197,7 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             m->stack[m->sp-1] = string((Span){p,n});
             return 1;
         }
-        if (signature(a,"text.from_byte",1,"i64") && v.kind == NIL_INT) {
+        if (intrinsic == TEXT_FROM_BYTE && v.kind == NIL_INT) {
             Span result = {m->strings + m->used, 0};
             if (v.num >= 0 && v.num <= 255) {
                 if (m->used == m->text_limit) return 0;
@@ -1162,12 +1208,33 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             return 1;
         }
     }
-    if (signature(a,"text.byte_at",2,"i64") && available >= 2) {
+    if (intrinsic == TEXT_INDEX_OF_LITERAL_FROM && available >= 3) {
+        m->sp -= 3;
+        Value *arg = m->stack + m->sp;
+        if (arg[0].kind != NIL_TEXT || arg[1].kind != NIL_TEXT || arg[2].kind != NIL_INT) return 0;
+        int64_t start = arg[2].num;
+        if (start < 0) start = 0;
+        if (start > arg[0].length) start = arg[0].length;
+        /* The SDK searches bytes including NUL. Bound repetitive scans
+         * to the size of one guest arena in byte comparisons. */
+        uint32_t remaining = 64u << 20;
+        for (; start + arg[1].length <= arg[0].length; ++start) {
+            uint32_t i = 0;
+            while (i < arg[1].length) {
+                if (!remaining--) return 0;
+                if (arg[0].bytes[start+i] != arg[1].bytes[i]) break;
+                ++i;
+            }
+            if (i == arg[1].length) return push_integer(m,start);
+        }
+        return push_integer(m,-1);
+    }
+    if (intrinsic == TEXT_BYTE_AT && available >= 2) {
         Value index = m->stack[--m->sp], s = m->stack[--m->sp];
         if (s.kind != NIL_TEXT || index.kind != NIL_INT || index.num < 0 || index.num >= s.length) return 0;
         return push_integer(m, s.bytes[index.num]);
     }
-    if (signature(a,"environment.get",1,"nil::std::core::Option<text>") && available) {
+    if (intrinsic == ENVIRONMENT_GET && available) {
         Value key = m->stack[--m->sp];
         if (key.kind != NIL_TEXT) return 0;
         /* Only the four descriptor entries are supplied by the launcher.
@@ -1362,6 +1429,8 @@ static __attribute__((noinline)) int interpret(Machine *m) {
         } else if (available && op == OP_MATH_FLOOR && !n) {
             Value value = m->stack[m->sp-1];
             if (value.kind != DECIMAL_LITERAL || !exact(&value)) return 14;
+        } else if (op == OP_TO_STRING && available && n == 1 && IS(a[0],"i64")) {
+            if (!integer_text(m, &m->stack[m->sp-1])) return 14;
         } else if (available && (op == OP_STRLEN) && !n) {
             Value *v = &m->stack[m->sp-1];
             if (v->kind != NIL_TEXT) return 14;

@@ -82,7 +82,8 @@ def build_loader(stage, scratch, records, *, vm=False):
         macros = subprocess.check_output([cc, "-dM", "-E", "-x", "c", "-"], input=b"")
         if b"__GNUC__" in macros and b"__clang__" not in macros:
             guest_flags.extend(["-fno-tree-dominator-opts", "-fno-tree-forwprop", "-fno-tree-fre",
-                                "-fno-tree-tail-merge", "-fno-tree-pta"])
+                                "-fno-tree-tail-merge", "-fno-tree-pta", "-fno-delete-null-pointer-checks",
+                                "-fno-if-conversion", "-fno-optimize-sibling-calls", "-fno-shrink-wrap"])
     for unit in units:
         run(cc, *flags, *guest_flags, "-c", NATIVE / f"{unit}.c", "-o", f"{unit}.o")
     run("as", "--64", "-o", "entry.o", NATIVE / "entry.S")
@@ -164,7 +165,9 @@ def signing_key(path, create):
 
 def install_probe(stage, report, *, wide_locals=False, repeat_health=False, renderer_index=False,
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
-                  lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False):
+                  lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
+                  conversation_restart=False):
+    setup_completion = setup_completion or conversation_restart
     lambda_layout = lambda_layout or lambda_edit or setup_completion
     lambda_desktop = lambda_desktop or lambda_layout
     first_run_profile = first_run_profile or lambda_desktop
@@ -227,7 +230,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         health=bool(pattern_hash), wide=wide_locals or repeat_health, repeat=repeat_health,
         renderer_index=renderer_index, asset_members=members, renderer_session=renderer_session, live_fonts=fonts,
         first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
-        lambda_edit=lambda_edit, setup_completion=setup_completion)
+        lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -294,7 +297,8 @@ def seal(stage, report, key_path, create):
 
 def package(source, destination, key_path=None, *, wide_locals=False, repeat_health=False, renderer_index=False,
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
-            lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False):
+            lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
+            conversation_restart=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -361,7 +365,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       renderer_index=renderer_index, renderer_assets=renderer_assets,
                       renderer_session=renderer_session, live_renderer=live_renderer,
                       first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
-                      lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion)
+                      lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
+                      conversation_restart=conversation_restart)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -395,10 +400,12 @@ if __name__ == "__main__":
                           help="sign v20 to edit the saved desk and reject a stale update before reopening (includes v19)")
     variants.add_argument("--setup-completion", action="store_true",
                           help="sign v21 for one name, setup completion and read-back (includes v19)")
+    variants.add_argument("--conversation-restart", action="store_true",
+                          help="sign v22 to save a pinned conversation and restore it in the WebView (includes v21)")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
             renderer_assets=args.renderer_assets, renderer_session=args.renderer_session,
             live_renderer=args.live_renderer, first_run_profile=args.first_run_profile,
             lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout, lambda_edit=args.lambda_edit,
-            setup_completion=args.setup_completion)
+            setup_completion=args.setup_completion, conversation_restart=args.conversation_restart)

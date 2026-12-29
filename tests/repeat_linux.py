@@ -35,6 +35,13 @@ CONFLICT = b'{"ok":true,"result":null}'
 COMPLETION = {"setup_save": ["user:set", "setup:complete"], "setup_read": ["user:get", "setup:get"]}
 
 
+HISTORY = {"history_save": ["conversations:load", "conversations:save"], "history_read": ["conversations:load"]}
+HISTORY_THREAD = dict(id="desk-1", title="A2E notebook", messages=[], createdAt=1700000000000, pinnedAt=1700000000001)
+HISTORY_PATCH = dict(revision=0, threads=[HISTORY_THREAD], activeThreadId="desk-1", pinned=[], drafts={})
+EMPTY_HISTORY = dict(version=1, revision=0, threads=[], activeThreadId=None, pinned=[], drafts={})
+SAVED_HISTORY = dict(HISTORY_PATCH, version=1, revision=1, threads=[dict(HISTORY_THREAD, revision=1)])
+
+
 def preference_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
@@ -56,6 +63,64 @@ def _preference(root, kind):
         raise ValueError("Unexpected Linux preference encoding")
     return dict(bytes=len(data), sha256=sha256(data).hexdigest(), modified_ms=info[3] // 1_000_000,
                 mode=0o600, value=value)
+
+
+def _history(root):
+    path = root / "state/conversations.json"
+    info = path.lstat()
+    if (info.st_mode != (stat.S_IFREG | 0o600) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or not 0 < info.st_size <= 768):
+        raise ValueError("Expected one private Linux conversation file")
+    data = path.read_bytes()
+    if data != preference_bytes(SAVED_HISTORY):
+        raise ValueError("Wrong Linux conversation bytes")
+    return dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
+                modified_ms=info.st_mtime_ns // 1_000_000, value=json.loads(data))
+
+
+def _history_locks(root, pid):
+    """Observe both locks owned by the Linux server without taking either one."""
+    rows = [row.split()[1:] for row in Path("/proc/locks").read_text().splitlines()]
+    identities = []
+    for name in (".server.lock", "dimension-settings/settings.lock"):
+        info = (root / "state" / name).lstat()
+        if (info.st_mode != (stat.S_IFREG | 0o600) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_size):
+            raise ValueError("Expected a private Linux lock file")
+        key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        if ["FLOCK", "ADVISORY", "WRITE", str(pid), key, "0", "EOF"] not in rows:
+            raise ValueError(f"Linux conversation operation outside {name}")
+        identities.append((info.st_dev, info.st_ino))
+    return identities
+
+
+def _history_exchange(root, port, channel, pid, *, fresh=False):
+    if channel not in HISTORY["history_save"] or (fresh and channel != "conversations:load"):
+        raise ValueError("Unexpected conversation operation")
+    locked = _history_locks(root, pid)
+    writing = channel == "conversations:save"
+    path = root / "state/conversations.json"
+    if fresh or writing:
+        if os.path.lexists(path):
+            raise ValueError("Unexpected Linux conversation before checkpoint")
+    else:
+        _history(root)
+        before = _snapshot(path)
+    request = _post(port, channel, [HISTORY_PATCH] if writing else [])
+    peer, fields, body, response = _request(port, "/api/bridge", request, 1024)
+    if fresh:
+        if os.path.lexists(path):
+            raise ValueError("Linux load published a conversation")
+        value = EMPTY_HISTORY
+    else:
+        value = _history(root)["value"]
+        if not writing and _snapshot(path) != before:
+            raise ValueError("Linux load changed conversations")
+    if _history_locks(root, pid) != locked:
+        raise ValueError("Linux lock replaced during conversation operation")
+    if len(request) > 1024 or fields.get(b"content-type") != [b"application/json"] or body != preference_body(value):
+        raise ValueError("Linux conversation response differs from the stored snapshot")
+    return dict(_wire_receipt(peer, request, response, body), channel=channel, value=value)
 
 
 def _preference_exchange(root, port, channel):
@@ -388,10 +453,10 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
-    saved = completion in ("setup_read", "restart")
+    saved = completion in ("setup_read", "restart", "history_restart", *HISTORY)
     if renderer:
         static = members
-        if lambda_desktop and completion not in COMPLETION:
+        if lambda_desktop and completion not in (*COMPLETION, *HISTORY):
             static = _static_members(members, None if reopen else layout)
         targets = _targets(asset, static, live=live)
         bodies = {name: read_renderer(directory, name, live=live) for name in targets}
@@ -449,12 +514,22 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
             exchanges.append(_preference_exchange(root, port, setup_channel))
             if _snapshot(profile) != saved_user:
                 raise ValueError("Linux setup operation changed the profile")
+        elif completion in HISTORY:
+            for channel in HISTORY[completion]:
+                fresh = completion == "history_save" and channel == "conversations:load"
+                exchanges.append(_history_exchange(root, port, channel, process.pid, fresh=fresh))
+            result["history"] = _history(root)
         elif first_run_profile and not edit:
             _check_profile_state(root, lambda_desktop, saved=saved)
             result["bridge"] = {}
             for channel in ("setup:get", "user:get"):
                 result["bridge"][channel] = _bridge(port, channel)
                 _check_profile_state(root, lambda_desktop, saved=saved)
+            if completion == "history_restart":
+                reply = _history_exchange(root, port, "conversations:load", process.pid)
+                result["bridge"]["conversations:load"] = {k: reply[k] for k in
+                                                           ("status", "value", "body_bytes", "body_sha256")}
+                result["history"] = _history(root)
         if process.poll() is not None or len({e["client_port"] for e in exchanges}) != len(exchanges):
             raise RuntimeError("Expected one Linux server and distinct client connections")
         if not renderer and len({e["response_sha256"] for e in exchanges}) != 1:
@@ -466,7 +541,8 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 
 
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
-                lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False):
+                lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False,
+                conversation_restart=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -481,10 +557,12 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     if first_run_profile and not live:
         raise ValueError("First-run profile reads require the live renderer")
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
+    setup_completion = setup_completion or conversation_restart
     if setup_completion:
         if layout is None or lambda_edit:
             raise ValueError("Setup completion requires an unedited first layout")
-        phases = ("fresh", *COMPLETION, "restart")
+        middle = (*COMPLETION, *HISTORY) if conversation_restart else tuple(COMPLETION)
+        phases = ("fresh", *middle, "restart")
     if lambda_edit:
         updated = edited_layout(layout)
         phases = ("fresh", "edit", "restart")
@@ -513,6 +591,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         env = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin", "ANTIMATTER_KEYRING": "off", **paths}
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
+        history = root / "state/conversations.json"
         for phase, port in zip(phases, ports, strict=True):
             data, version, order = layout, 1, members
             mode = "--renderer-worker" if setup is not None else "--worker"
@@ -523,8 +602,12 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                     original = snapshots.pop(seed)
                     if _snapshot(seed) != original or os.path.lexists(root / "state/user.json"):
                         raise ValueError("Unexpected Linux state before setup")
+            elif phase in HISTORY:
+                mode = "--history-save-worker" if phase == "history_save" else "--history-read-worker"
+                order = [min(static)]
             elif saved:
-                mode, order = "--complete-worker", reopen_members
+                mode = "--history-restart-worker" if conversation_restart else "--complete-worker"
+                order = reopen_members
             elif phase == "edit":
                 mode, order = "--edit-worker", [min(static), *SURFACE_BODIES]
                 old_blob, old_store, old_generation = _private_layout(root, layout, 1)
@@ -568,6 +651,16 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             generation = _snapshot(settings)
             published = generation[-1]
             result = json.loads(output)
+            if conversation_restart:
+                if phase in (*HISTORY, "restart"):
+                    if preference_bytes(result.get("history")) != preference_bytes(_history(root)):
+                        raise ValueError("Linux conversation changed after closing the server")
+                    if phase == "history_save":
+                        snapshots[history] = _snapshot(history)
+                        for lock in (settings.with_name("settings.lock"), history.with_name(".server.lock")):
+                            snapshots[lock] = _snapshot(lock)
+                elif os.path.lexists(history):
+                    raise ValueError("Linux published a conversation before the save phase")
             if first_run_profile:
                 _check_profile_state(root, lambda_desktop, saved=saved)
                 seed = root / "state/setup.json"
@@ -602,7 +695,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
 
 
 if __name__ == "__main__":
-    completion_modes = {"--save-worker": "setup_save", "--read-worker": "setup_read", "--complete-worker": "restart"}
+    completion_modes = {"--save-worker": "setup_save", "--read-worker": "setup_read", "--complete-worker": "restart",
+                        "--history-save-worker": "history_save", "--history-read-worker": "history_read",
+                        "--history-restart-worker": "history_restart"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True, reopen=True,

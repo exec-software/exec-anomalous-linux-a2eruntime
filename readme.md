@@ -14,6 +14,7 @@ programs feed two launch paths.
 | Save and restart in the v19 test | Two launches share a disposable profile | The first guest stores one layout and the second reopens it under new locks |
 | Edit and restart in the v20 test | The server accepts a rename and returns null for a stale save | The guest retires the old file and a new WebView loads version 2 |
 | Complete setup in the v21 test | A name-only edit and setup completion survive restart | The guest saves both private files. A second server reads them and the reopened WebView skips the wizard |
+| Restore a conversation in the v22 test | The server saves one pinned thread and reads it after restart | A new guest server reads the same bytes and the reopened WebView shows A2E notebook |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -77,8 +78,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [the first-run profile](docs/adr/0025-first-run-profile.md),
 [the Lambda desktop](docs/adr/0026-lambda-desktop.md),
 [layout persistence](docs/adr/0027-lambda-persistence.md),
-[versioned layout edits](docs/adr/0028-lambda-edit.md)
-and [setup completion](docs/adr/0029-setup-completion.md).
+[versioned layout edits](docs/adr/0028-lambda-edit.md),
+[setup completion](docs/adr/0029-setup-completion.md)
+and [conversation restart](docs/adr/0030-conversation-restart.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -442,6 +444,35 @@ and `guest.reopen.live_server.preferences` for the same two file records.
 The test exercises the application channels directly. It does not click
 through the wizard, modify the assistant or open the everyday profile.
 Other WebView calls outside the signed scenario still receive refusals.
+
+## Compare a pinned conversation after restart
+
+Use a fresh pair directory and the same Linux build as the setup test.
+The v22 option includes setup completion and keeps the original desk.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --conversation-restart
+python3 -B tests/check_live.py --conversation-restart "$PAIR" > "$PAIR/conversation.json"
+```
+
+After the guest saves and reads Ada’s profile, a scripted client loads
+an empty conversation list and saves **A2E notebook**. A new server
+reads the pinned thread from disk. The reopened WebView requests that
+verified response through the controller. Allow ten extra seconds for
+the renderer to finish its desktop registration wait and load the list.
+
+Compare `guest.history_save.history`, `guest.history_read.history` and
+`guest.reopen.live_server.history`. Each should describe the same
+205-byte private file at revision 1. Check that
+`guest.reopen.renderer.history_requests` is 1. On the reference build,
+all three conversation responses matched Linux byte for byte. Across
+six launches, 54 of 58 responses matched exactly. The other four passed
+the setup timestamp checks described above.
+
+The thread is pinned and has no messages. The test permits one scripted
+save and one read by the reopened WebView. Renderer autosaves, sending
+messages and opening a personal conversation store remain outside this
+[comparison](docs/adr/0030-conversation-restart.md).
 
 ## Execute a function without the Linux VM
 

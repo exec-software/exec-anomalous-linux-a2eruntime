@@ -132,6 +132,67 @@ class NilDataTests(unittest.TestCase):
         self.assertIsNone(self.reply("set", "{}", '["abc",12]', capacity=9))
         self.assertEqual(self.reply("set", "{}", '["abc",12]', capacity=10), ["", '{"abc":12}'])
 
+    def test_bounded_conversation_edits(self):
+        prefix = "bounded_json:33554432:"
+        source = {"version": 1, "revision": 0, "threads": [], "activeThreadId": None,
+                  "pinned": [], "drafts": {"old": "stale"}}
+        patch = {"threads": [{"id": "desk-1", "title": "New Conversation", "messages": []}],
+                 "activeThreadId": "desk-1", "drafts": {}, "revision": 1}
+        expected = json.dumps(source | patch, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(self.reply(prefix + "set_fields", json.dumps(source), json.dumps(patch)),
+                         ["", expected])
+        self.assertEqual(self.reply(prefix + "has", expected, "activeThreadId"), ["", "true"])
+        self.assertEqual(self.reply(prefix + "has", expected, "remoteDeletionRevision"), ["", "false"])
+        active = self.reply(prefix + "optional_get", expected, "activeThreadId")[1]
+        self.assertEqual(self.reply(prefix + "text", active), ["", "desk-1"])
+        self.assertEqual(self.reply(prefix + "text", "null"), ["expected text", ""])
+
+    def test_set_fields_merges_once_per_decoded_name(self):
+        for op in ("set_fields", "bounded_json:1024:set_fields"):
+            source = r'{"d":[1,2],"b":false,"a":{},"z":0}'
+            patch = r'{"c":null,"d":[],"\u0062":{"z":0,"a":1},"":true}'
+            self.assertEqual(self.reply(op, source, patch),
+                             ["", '{"":true,"a":{},"b":{"a":1,"z":0},"c":null,"d":[],"z":0}'])
+            self.assertEqual(self.reply(op, '{"z":1,"a":2}', "{}"), ["", '{"a":2,"z":1}'])
+            self.assertEqual(self.reply(op, "[]", "{}"), ["expected object", ""])
+            self.assertEqual(self.reply(op, "{}", "null"), ["expected object of replacement fields", ""])
+            for bad in (r'{"b":0,"\u0062":1}', '{"b":1,}', '{"b":0}x', '{"b":{"x":0,"x":1}}'):
+                self.assertIsNone(self.reply(op, source, bad))
+                self.assertIsNone(self.reply(op, bad, patch))
+            self.assertIsNone(self.reply(op, source, patch, index=1))
+
+    def test_erase_key_only_removes_the_top_level_member(self):
+        source = r'{"z":1,"\u0061":2,"\n":{"a":0}}'
+        for op in ("erase_key", "bounded_json:128:erase_key"):
+            self.assertEqual(self.reply(op, source, "\n"), ["", '{"a":2,"z":1}'])
+            self.assertEqual(self.reply(op, source, "a"), ["", r'{"\u000a":{"a":0},"z":1}'])
+            self.assertEqual(self.reply(op, source, "z"), ["", r'{"\u000a":{"a":0},"a":2}'])
+            self.assertEqual(self.reply(op, '{"":null}', ""), ["", "{}"])
+            self.assertEqual(self.reply(op, '{"z":0,"a":1}', "missing"), ["", '{"a":1,"z":0}'])
+            self.assertEqual(self.reply(op, "null", "a"), ["expected object", ""])
+            self.assertIsNone(self.reply(op, '{"a":0,"b":}', "a"))
+            self.assertIsNone(self.reply(op, '{"a":0,"a":1}', "a"))
+
+    def test_assignment_limits_and_diagnostics(self):
+        full = json.dumps(dict.fromkeys(range(16), 0))
+        self.assertEqual(json.loads(self.reply("set_fields", full, '{"4":1,"5":2}')[1]),
+                         json.loads(full) | {"4": 1, "5": 2})
+        self.assertIsNone(self.reply("set_fields", full, '{"4":1,"extra":2}'))
+        self.assertIsNone(self.reply("set_fields", "{}", '{"x":' + '[' * 6 + '0' + ']' * 6 + '}'))
+        self.assertIsNone(self.reply("set_fields", '{"x":0}', '{"x":[0]}', capacity=9))
+        # Each side consumes 2,048 nodes, including the object and its array.
+        source = json.dumps({"x": [0] * 2046}, separators=(",", ":"))
+        patch = json.dumps({"x": [1] * 2046}, separators=(",", ":"))
+        self.assertEqual(self.reply("set_fields", source, patch, capacity=16384), ["", patch])
+        self.assertIsNone(self.reply("set_fields", source, patch.replace("[", "[1,"), capacity=16384))
+        self.assertEqual(self.reply("bounded_json:7:set_fields", '{"a":1}', '{"b":2}'),
+                         ["JSON output exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:2:has", "{}", "x"),
+                         ["NILData result exceeds the caller's JSON byte limit", ""])
+        for pair, why in (("{}", "expected [key, value] pair"), ("[]", "set requires [key, value]"),
+                          ('["a",1,2]', "set requires [key, value]"), ("[0,1]", "expected text member name")):
+            self.assertEqual(self.reply("set", "{}", pair), [why, ""])
+
     def test_graphics_preferences(self):
         self.assertEqual(self.reply("to_json", ' { "x":false,"a":42}'), ["", '{"a":42,"x":false}'])
         for op, literal in (("object", "{}"), ("array", "[]"), ("null", "null")):

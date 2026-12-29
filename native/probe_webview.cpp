@@ -119,12 +119,12 @@ struct Task {
                                               : "webview: probe timed out awaiting window readiness"};
     }
 
-    Result finish_capture() {
-        // The script can finish before GTK paints the first WebKit frame.
-        // Only an explicit capture may defer close. Pump the actual provider
-        // without issuing a new script or synthesizing another guest event.
+    Result drain(bool history) {
+        // A captured frame needs one paint. A v22 restart must also allow
+        // the renderer's eight-second desktop-registration wait to finish.
+        // Keep pumping WebKit without issuing scripts or synthetic events.
         using namespace std::chrono;
-        const auto deadline = steady_clock::now() + milliseconds(1200);
+        const auto deadline = steady_clock::now() + milliseconds(history ? 10000 : 1200);
         while (steady_clock::now() < deadline) {
             auto event = context.poll(window);
             if (!event) return event;
@@ -248,11 +248,13 @@ struct Task {
             }
             return reply;
         }
-        if ((state == created || state == shown) && line == "close") {
+        const bool history = line == "close_after_history";
+        if ((state == created || state == shown) && (line == "close" || history)) {
             const auto *capture = std::getenv("A2E_CAPTURE_FRAME");
-            if (capture && std::string_view(capture) == "1" && state == shown &&
-                awaiting == script && completed && !snapshot) {
-                auto drained = finish_capture();
+            const bool ready = state == shown && awaiting == script && completed && !snapshot;
+            if (history && !ready) return invalid();
+            if (ready && (history || (capture && std::string_view(capture) == "1"))) {
+                auto drained = drain(history);
                 if (!drained) {
                     close();
                     return drained;
