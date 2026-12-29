@@ -138,10 +138,15 @@ client saves an unsent draft using the application API. The reopened
 WebView displays it and sends an unchanged checkpoint. The store reaches
 revision 3 while the thread stays at revision 2. Linux matched 63 of 67
 responses exactly and the four setup and profile timestamp checks passed.
-Next, clear the draft through the application and check that reopening
-keeps the accepted note and leaves the composer empty. The model-free
-profile disables typing. Keep model requests, event streaming and
-personal profiles separate.
+[ADR 0034](docs/adr/0034-clear-draft.md) covers v26. A scripted client
+clears the saved draft and retries the same request. The store reaches
+revision 4 exactly once. The original note remains at thread revision 2
+and the reopened WebView checkpoints the cleared state. Linux matched 67
+of 71 responses exactly and four passed the existing timestamp checks.
+Next, test whether a stale save that still contains the draft can bring
+it back after the clear. Keep the note, thread revision and file identity
+under observation. The model-free profile disables typing. Keep model
+requests, event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 ## What remains

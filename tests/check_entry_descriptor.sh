@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 26)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 27)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,27 +244,31 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
-                        if revision == 25:
-                            draft = policy["live"]["history_draft"]
-                            if (draft["member"] != live[0] or draft["clients"] != 4 or draft["waits"] != 8 or
-                                    draft["request_limit"] != 1024 or draft["response_limit"] != 1024 or
-                                    draft["base_revision"] != 2 or draft["thread_revision"] != 2 or
-                                    draft["mode"] != "receipt" or draft["save"] != ["conversations:save", "conversations:load"]):
-                                raise ValueError("wrong conversation draft session")
+                        for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
+                                                             (26, "clear", 3, "conversations:save")):
+                            if revision < minimum:
+                                continue
+                            turn = policy["live"]["history_" + name]
+                            if (turn["member"] != live[0] or turn["clients"] != 4 or turn["waits"] != 8 or
+                                    turn["request_limit"] != 1024 or turn["response_limit"] != 1024 or
+                                    turn["base_revision"] != prior or turn["thread_revision"] != 2 or
+                                    turn["mode"] != "receipt" or turn["save"] != ["conversations:save", second] or
+                                    (name == "clear" and turn["drafts"] != {})):
+                                raise ValueError(f"wrong conversation {name} session")
                             # A separate launch, using the same private read/replace/read protocol.
-                            with channel(session=[draft["member"]]) as draft_fd:
-                                capture(role, base, draft_fd, "history-edit", phase="history-draft")
+                            with channel(session=[turn["member"]]) as turn_fd:
+                                capture(role, base, turn_fd, "history-edit", phase="history-" + name)
                             for field in ("wire", "active", "network", "limits"):
-                                if (Path(f"history-draft-server.{field}").read_bytes() !=
+                                if (Path(f"history-{name}-server.{field}").read_bytes() !=
                                         Path(f"history-edit-server.{field}").read_bytes()):
-                                    raise ValueError(f"changed launch contract for conversation draft: {field}")
+                                    raise ValueError(f"changed launch contract for conversation {name}: {field}")
                         if revision >= 24:
                             checkpoint = policy["live"]["checkpoint"]
                             reopen = policy["live"]["layout"]["reopen"]
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != (3 if revision == 25 else 2) or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -284,7 +288,7 @@ fn main() {
                   "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
                   "layout-edit-server", "setup-save-server", "setup-read-server",
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
-                  "checkpoint-server"] {
+                  "history-clear-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -307,7 +311,7 @@ fn main() {
                                   "layout-server" | "layout-reopen-server" | "layout-edit-server" |
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
-                                  "checkpoint-server") {
+                                  "history-clear-server" | "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

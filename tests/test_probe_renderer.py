@@ -9,7 +9,7 @@ import json
 import socket
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 from a2e.probe_renderer import Renderer
@@ -39,6 +39,36 @@ def setup_request(server, body=BRIDGE, **overrides):
 
 
 class RendererTests(unittest.TestCase):
+    def test_history_body_and_checkpoint_permission_change_together(self):
+        # At the instant sendall hands its last byte to the browser, the
+        # browser can already submit a save on a second connection.
+        body = b'{"channel":"conversations:load","args":[]}'
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                server = Renderer(FILES, SETUP)
+                server._host = "127.0.0.1:12345"
+                server._history = b'{"ok":true,"result":{"revision":4}}'
+                client = Mock()
+                client.recv.return_value = (
+                    f"POST /api/bridge HTTP/1.1\r\nHost: {server._host}\r\nOrigin: http://{server._host}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+                server._clients.add(client)
+
+                def send(data):
+                    if data == server._history:
+                        self.assertTrue(server._lock.locked())
+                        self.assertEqual(server._history_requests, 0)
+                        if fail:
+                            raise BrokenPipeError
+
+                client.sendall.side_effect = send
+                server._serve(client)
+                self.assertEqual(client.sendall.call_args.args, (server._history,))
+                self.assertEqual(server._history_requests, 0 if fail else 1)
+                self.assertEqual(server._bytes, 0 if fail else len(server._history))
+                self.assertEqual(server._rejected, int(fail))
+                self.assertFalse(server._lock.locked())
+
     def test_main_document_assets_and_only_the_guest_setup(self):
         with Renderer(FILES, SETUP) as server:
             self.assertRegex(server.address, r"^http://127\.0\.0\.1:[1-9][0-9]*/$")

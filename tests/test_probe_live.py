@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveRenderer, SetupListener
-from a2e.probe_state import checkpoint_exchange, draft_request
+from a2e.probe_state import checkpoint_exchange, clear_request, draft_request
 from test_probe_renderer import request, setup_request
 
 
@@ -242,6 +242,38 @@ class LiveTests(unittest.TestCase):
                 else:
                     self.assertTrue(client.complete)
                 # Only the later, independent read server can seed the WebView.
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_scripted_clear_retries_the_identical_base_and_requires_both_receipts(self):
+        save = "conversations:save"
+        plan = dict(member=SCRIPT, save=[save, save])
+        body = clear_request()
+        self.assertEqual(len(body), 316)
+        self.assertEqual(sha256(body).hexdigest(), "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], patch["drafts"], mode),
+                         (3, 2, {}, "receipt"))
+        receipt = b'{"revision":4,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        for wrong in (None, 0, 1):
+            state = Mock(setup_phase="history_clear", readback={})
+            state.history_response.return_value = b'{"ok":true,"result":' + receipt + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for attempt in range(2):
+                    if wrong == attempt:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, save, commit=body, result=receipt.replace(b"4", b"3"))
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, save, commit=body, result=receipt)
+                else:
+                    self.assertTrue(client.complete)
                 self.assertFalse(state.readback)
                 client.close()
 
@@ -489,16 +521,28 @@ class LiveTests(unittest.TestCase):
             server.receipt()
 
     def test_only_one_unchanged_checkpoint_reaches_the_guest_after_load(self):
-        self.check_renderer_checkpoint(draft=False)
+        self.check_renderer_checkpoint(2)
 
     def test_renderer_must_preserve_the_draft_and_both_revisions(self):
-        self.check_renderer_checkpoint(draft=True)
+        self.check_renderer_checkpoint(3)
 
-    def check_renderer_checkpoint(self, draft):
+    def test_renderer_must_keep_the_draft_cleared_at_store_revision_four(self):
+        self.check_renderer_checkpoint(4)
+
+    def test_checkpoint_requires_a_known_integer_revision(self):
+        for rev in (1, 5, 3.0, True, "4", None):
+            with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
+                checkpoint_exchange(revision=rev)
+
+    def check_renderer_checkpoint(self, revision):
         name = "conversations:save"
-        body, reply = checkpoint_exchange(draft=draft)
-        self.assertEqual((len(body), len(reply)), (369 if draft else 316, 99))
-        if draft:
+        body, reply = checkpoint_exchange(revision=revision)
+        self.assertEqual((len(body), len(reply)), (369 if revision == 3 else 316, 99))
+        if revision == 4:
+            self.assertEqual(sha256(body).hexdigest(), "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665")
+            self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+            self.assertEqual(body, clear_request().replace(b'"revision":3', b'"revision":4'))
+        elif revision == 3:
             self.assertEqual(sha256(body).hexdigest(), "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
             self.assertEqual(sha256(reply).hexdigest(), "d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858")
         else:
@@ -529,7 +573,7 @@ class LiveTests(unittest.TestCase):
 
         def renderer(loaded):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
-                                restored_layout=layout, history=True, checkpoint=True, draft=draft, readback=loaded)
+                                restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
@@ -546,11 +590,16 @@ class LiveTests(unittest.TestCase):
         result = receipt
         with renderer(readback) as server:
             navigate(server)
-            if draft:
+            if revision == 4:
+                resurrected = checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":4')
+                self.assertEqual(setup_request(server, resurrected)[0], 403)
+            if revision == 3:
                 for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
                                 body.replace(b'"revision":3', b'"revision":2')):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
-            for invalid in (draft_request(), checkpoint_exchange(draft=not draft)[0],
+            for prior in {2, 3, 4} - {revision}:
+                self.assertEqual(setup_request(server, checkpoint_exchange(revision=prior)[0])[0], 403)
+            for invalid in (draft_request(), clear_request(),
                             body + b" ", body.replace(b"note-1", b"note-2"), query(name),
                             body.replace(b"Keep this", b"Edit this"), body.replace(b'"revision":2', b'"revision":1'),
                             body.replace(b',"receipt"', b''), body.replace(b'"args":', b'"args":[],"args":')):

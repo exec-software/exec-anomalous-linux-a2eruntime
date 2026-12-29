@@ -21,11 +21,11 @@ import time
 if __package__:
     from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
-    from .probe_state import StateGrant, checkpoint_exchange, draft_request
+    from .probe_state import HISTORY_EDITS, StateGrant, checkpoint_exchange, clear_request, draft_request
 else:
     from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
-    from probe_state import StateGrant, checkpoint_exchange, draft_request
+    from probe_state import HISTORY_EDITS, StateGrant, checkpoint_exchange, clear_request, draft_request
 
 
 # This is a private exchange with the A2E interpreter, outside the ANPG ABI.
@@ -671,7 +671,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
         # Finish both roles and close their descriptors before restarting.
         fresh = StateGrant(root / "live-server", "live", conversation_restart=version >= 22,
                            conversation_edit=version >= 23, renderer_checkpoint=version >= 24,
-                           conversation_draft=version == 25)
+                           conversation_draft=version >= 25, clear_draft=version == 26)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -700,11 +700,13 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                 phases.append("history_save")
                 if version >= 23:
                     phases.append("history_edit")
-                if version == 25:
+                if version >= 25:
                     phases.append("history_draft")
+                if version == 26:
+                    phases.append("history_clear")
                 phases.append("history_read")
             for phase in phases:
-                policy = live[phase if phase in ("history_edit", "history_draft") else
+                policy = live[phase if phase in HISTORY_EDITS else
                               "history" if phase.startswith("history_") else "completion"]
                 fresh = fresh.reopen(completion=phase == "setup_save")
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
@@ -714,7 +716,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                                          _server_command(command), snapshot, files, fresh, live_listener=client)
                 for key in ("layout", "settings", "preferences", "history"):
                     if key in previous:
-                        if key == "history" and phase in ("history_edit", "history_draft"):
+                        if key == "history" and phase in HISTORY_EDITS:
                             base = policy["base_revision"]
                             require(previous[key]["value"]["revision"] == base
                                     and result[key]["value"]["revision"] == base + 1,
@@ -749,7 +751,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 26)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 27)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -858,7 +860,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid conversation edit")
             else:
                 require("history_edit" not in limits, "unsigned conversation edit")
-            if version == 25:
+            if version >= 25:
                 draft = {
                     "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
                     "member": members[0], "base_revision": 2, "thread_revision": 2, "mode": "receipt",
@@ -870,10 +872,22 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid conversation draft")
             else:
                 require("history_draft" not in limits, "unsigned conversation draft")
+            if version == 26:
+                clear = {
+                    "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+                    "request_limit": 1024, "response_limit": 1024, "drafts": {},
+                    "body_sha256": sha256(clear_request()).hexdigest(),
+                }
+                require(json.dumps(limits.get("history_clear"), sort_keys=True) == json.dumps(clear, sort_keys=True),
+                        "invalid draft clear")
+            else:
+                require("history_clear" not in limits, "unsigned draft clear")
             if version >= 24:
-                request_body, reply_body = checkpoint_exchange(draft=version == 25)
+                revision = {24: 2, 25: 3, 26: 4}[version]
+                request_body, reply_body = checkpoint_exchange(revision=revision)
                 expected = {
-                    "channel": "conversations:save", "mode": "receipt", "revision": 3 if version == 25 else 2,
+                    "channel": "conversations:save", "mode": "receipt", "revision": revision,
                     "requests": 1,
                     "request_limit": 1024, "response_limit": 1024,
                     "body_sha256": sha256(request_body).hexdigest(), "reply_sha256": sha256(reply_body).hexdigest(),
@@ -965,7 +979,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
-            if not editing and phase not in ("save", "history_save", "history_edit", "history_draft"):
+            if not editing and phase not in ("save", "history_save", *HISTORY_EDITS):
                 allowed = [op for op in allowed if op != WRITE]
     else:
         allowed = [op for op in allowed if op not in SETTINGS_ONLY]
@@ -1056,7 +1070,8 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                                          lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
                                          restored_layout=restored_layout,
                                          readback=state.readback if phase == "complete" else None,
-                                         history=restoring_history, checkpoint=checkpoint, draft=checkpoint and version == 25,
+                                         history=restoring_history,
+                                         checkpoint_revision=revision if checkpoint else None,
                                          layout_version=2 if restored_layout and version == 20 else 1))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))
@@ -1079,7 +1094,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if session:
             switch = ("--history-save-probe-fd" if phase == "history_save"
-                      else "--history-edit-probe-fd" if phase in ("history_edit", "history_draft")
+                      else "--history-edit-probe-fd" if phase in HISTORY_EDITS
                       else "--history-read-probe-fd" if phase == "history_read"
                       else "--setup-save-probe-fd" if phase == "save" else "--setup-read-probe-fd" if phase == "read"
                       else "--checkpoint-probe-fd" if checkpoint
