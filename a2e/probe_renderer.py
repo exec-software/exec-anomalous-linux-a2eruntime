@@ -260,6 +260,15 @@ class Renderer:
             client.settimeout(2)
             client.sendall((f"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
                             + _SECURITY + "\r\n").encode("ascii"))
+            if status == "200 OK" and name is _HISTORY:
+                # The browser may POST a checkpoint as soon as it receives
+                # the last byte. Serialize this one bounded send with the
+                # checkpoint check. A failed send must never enable a save.
+                with self._lock:
+                    client.sendall(data)
+                    self._bytes += len(data)
+                    self._history_requests += 1
+                return
             client.sendall(data)
             if status == "403 Forbidden":
                 # A bad header can arrive before its POST body. Signal EOF
@@ -278,8 +287,6 @@ class Renderer:
                         self._setup_requests += 1
                     elif name is _PROFILE:
                         self._profile_requests += 1
-                    elif name is _HISTORY:
-                        self._history_requests += 1
                     else:
                         self._served[name] = digest
         except OSError:

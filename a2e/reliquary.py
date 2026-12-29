@@ -219,7 +219,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                  first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                 conversation_draft=False):
+                 conversation_draft=False, clear_draft=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -248,7 +248,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
     require(not conversation_edit or conversation_restart, "conversation edit requires conversation restart")
     require(not renderer_checkpoint or conversation_edit, "renderer checkpoint requires conversation edit")
     require(not conversation_draft or renderer_checkpoint, "conversation draft requires renderer checkpoint")
-    version = (25 if conversation_draft else 24 if renderer_checkpoint else 23 if conversation_edit else
+    require(not clear_draft or conversation_draft, "clearing requires a signed conversation draft")
+    version = (26 if clear_draft else 25 if conversation_draft else
+               24 if renderer_checkpoint else 23 if conversation_edit else
                22 if conversation_restart else 21 if setup_completion else
                20 if lambda_edit else 19 if lambda_layout else
                18 if lambda_desktop else 17 if first_run_profile else
@@ -388,6 +390,18 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
                 reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858",
             )
+        if clear_draft:
+            policy["live"]["history_clear"] = {
+                "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+                "request_limit": 1024, "response_limit": 1024, "drafts": {},
+                "body_sha256": "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f",
+            }
+            policy["live"]["checkpoint"].update(
+                revision=4,
+                body_sha256="b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665",
+                reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+            )
     return policy
 
 
@@ -472,14 +486,15 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v12", "a2e.linux.probe.v13", "a2e.linux.probe.v14", "a2e.linux.probe.v15",
                  "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
-                 "a2e.linux.probe.v24", "a2e.linux.probe.v25"),
+                 "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            conversation_draft = probe["schema"] == "a2e.linux.probe.v25"
+            clear_draft = probe["schema"] == "a2e.linux.probe.v26"
+            conversation_draft = clear_draft or probe["schema"] == "a2e.linux.probe.v25"
             renderer_checkpoint = conversation_draft or probe["schema"] == "a2e.linux.probe.v24"
             conversation_edit = renderer_checkpoint or probe["schema"] == "a2e.linux.probe.v23"
             conversation_restart = conversation_edit or probe["schema"] == "a2e.linux.probe.v22"
@@ -531,7 +546,8 @@ def check_roles(report, spans):
                                   first_run_profile=first_run_profile, lambda_desktop=lambda_desktop,
                                   lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
                                   conversation_restart=conversation_restart, conversation_edit=conversation_edit,
-                                  renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft)
+                                  renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
+                                  clear_draft=clear_draft)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

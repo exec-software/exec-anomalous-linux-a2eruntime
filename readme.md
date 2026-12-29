@@ -18,6 +18,7 @@ programs feed two launch paths.
 | Edit a conversation in the v23 test | A stale save returns the accepted message without rewriting the file | The guest replaces the original once and reopens the same revision 2 message |
 | Checkpoint from the WebView in the v24 test | An unchanged save returns a compact receipt and keeps revision 2 | The reopened WebView submits the save and receives the guest server’s receipt on the same connection |
 | Restore a draft in the v25 test | An unsent draft advances the store to revision 3 and leaves the thread at revision 2 | The reopened WebView loads the draft and checkpoints it without another write |
+| Clear the draft in the v26 test | Clearing twice advances the store once, to revision 4 | The guest keeps the note at thread revision 2 and the reopened WebView shows an empty composer |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -85,8 +86,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [setup completion](docs/adr/0029-setup-completion.md),
 [conversation restart](docs/adr/0030-conversation-restart.md),
 [conversation edits](docs/adr/0031-conversation-edit.md),
-[renderer checkpoints](docs/adr/0032-renderer-checkpoint.md)
-and [unsent drafts](docs/adr/0033-conversation-draft.md).
+[renderer checkpoints](docs/adr/0032-renderer-checkpoint.md),
+[unsent drafts](docs/adr/0033-conversation-draft.md)
+and [clearing a draft](docs/adr/0034-clear-draft.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -550,6 +552,27 @@ In `guest.history_draft.history.value`, check that `revision` is 3,
 The 329-byte file must survive both later launches unchanged. The
 [comparison](docs/adr/0033-conversation-draft.md) covers 67 HTTP exchanges
 per side across eight server launches. It sends no message to a model.
+
+## Clear a draft and retry
+
+Use the same Linux build in a fresh pair directory. Run v25 separately
+to compare the composer with and without the stored draft.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --clear-draft
+python3 -B tests/check_live.py --clear-draft "$PAIR" > "$PAIR/clear.json"
+```
+
+After saving and loading **Keep this draft.**, the client clears the draft
+and repeats the same request. Both replies report store revision 4 and
+thread revision 2. Only the first attempt may replace the file. The next
+server reads it again and the reopened WebView sends its own save at
+revision 4. Look for `guest.history_clear.history.value.drafts` equal to
+`{}` and the original message in `threads[0].messages`.
+
+The [nine-launch comparison](docs/adr/0034-clear-draft.md) covers 71
+HTTP exchanges on each side. The clear and retry use the application
+API on a disposable profile. The WebView supplies the final checkpoint.
 
 ## Execute a function without the Linux VM
 

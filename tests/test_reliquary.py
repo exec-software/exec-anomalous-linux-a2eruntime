@@ -1411,16 +1411,19 @@ class SignedTests(unittest.TestCase):
             layout = self.layout_policy(surface)
             completion = self.completion_policy(layout)
             history = self.history_policy(completion)
+            edited = self.message_policy(history)
+            checkpoint = self.checkpoint_policy(edited)
+            draft = self.draft_policy(checkpoint)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
-                                     (completion, 3), (history, 3), (self.message_policy(history), 3),
-                                     (self.checkpoint_policy(self.message_policy(history)), 3),
-                                     (self.draft_policy(self.checkpoint_policy(self.message_policy(history))), 3)):
+                                     (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
+                                     (draft, 3), (self.clear_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
                                conversation_restart="history" in live, conversation_edit="history_edit" in live,
-                               renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live)
+                               renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
+                               clear_draft="history_clear" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1619,6 +1622,56 @@ class SignedTests(unittest.TestCase):
             reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858",
         )
         return dict(checkpoint, schema="a2e.linux.probe.v25", live=live)
+
+    @staticmethod
+    def clear_policy(draft):
+        live = deepcopy(draft["live"])
+        live["history_clear"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024, "drafts": {},
+            "body_sha256": "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f",
+        }
+        live["checkpoint"].update(
+            revision=4,
+            body_sha256="b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665",
+            reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+        )
+        return dict(draft, schema="a2e.linux.probe.v26", live=live)
+
+    def test_v26_binds_the_clear_retry_and_the_distinct_reopened_save(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        previous = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        policy = self.report["linux_probe"] = self.clear_policy(previous)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], clear_draft=True)
+        with self.assertRaisesRegex(ValueError, "clearing requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], clear_draft=True)
+        clear = live["history_clear"]
+        mutations = [{k: v for k, v in clear.items() if k != key} for key in clear]
+        mutations.extend(dict(clear, **{k: v}) for k, v in (
+            ("base_revision", 3.0), ("base_revision", 4), ("thread_revision", True), ("thread_revision", 3),
+            ("save", ["conversations:save"]), ("save", live["history_draft"]["save"]), ("mode", "snapshot"),
+            ("clients", 5), ("waits", 10), ("request_limit", 2048), ("response_limit", 1024.0),
+            ("body_sha256", live["checkpoint"]["body_sha256"]), ("drafts", []),
+            ("drafts", {"desk-1": live["history_draft"]["draft"]}), ("member", "index.html"), ("extra", 0)))
+        for changed in [previous["live"], {k: v for k, v in live.items() if k != "history_draft"},
+                        dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        dict(live, checkpoint=dict(live["checkpoint"], body_sha256=clear["body_sha256"])),
+                        *(dict(live, history_clear=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(clear=changed.get("history_clear"), checkpoint=changed["checkpoint"]):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], clear_draft=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], conversation_draft=True)
 
     def test_v25_preserves_thread_revision_and_binds_both_draft_saves(self):
         _, profile, renderer = self.install_profile()
@@ -2149,6 +2202,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(draft, self.draft_policy(checkpoint))
             self.assertEqual(draft["operations"], checkpoint["operations"])
             check_live(stage / re.DATA / "renderer", draft["live"], session["session"], conversation_draft=True)
+            install_probe(stage, self.report, clear_draft=True)
+            cleared = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(cleared, self.clear_policy(draft))
+            self.assertEqual(cleared["operations"], draft["operations"])
+            check_live(stage / re.DATA / "renderer", cleared["live"], session["session"], clear_draft=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

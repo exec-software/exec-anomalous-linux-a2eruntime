@@ -134,6 +134,7 @@ MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + fiel
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
+HISTORY_EDITS = ("history_edit", "history_draft", "history_clear")
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -171,33 +172,42 @@ def _history_bytes(revision):
     if revision:
         snapshot = history_patch()
         snapshot.update(version=1, revision=revision)
-        if revision in (2, 3):
+        if revision in (2, 3, 4):
             snapshot["threads"] = history_edit_patch(False)["threads"]
         if revision == 3:
             snapshot["drafts"] = _drafts()
-        snapshot["threads"][0]["revision"] = 2 if revision == 3 else revision
+        snapshot["threads"][0]["revision"] = 2 if revision in (3, 4) else revision
     else:
         snapshot = dict(version=1, revision=0, activeThreadId=None, threads=[], pinned=[], drafts={})
     return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
 
 
-def checkpoint_exchange(history=None, *, draft=False):
+def _receipt_request(stored, drafts):
+    patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned")}
+    patch["drafts"] = drafts
+    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
+                      separators=(",", ":")).encode()
+
+
+def clear_request():
+    # Both attempts use the exact revision 3 snapshot with its draft removed.
+    return _receipt_request(json.loads(_history_bytes(3)), {})
+
+
+def checkpoint_exchange(history=None, *, revision=2):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
-    revision = 3 if draft else 2
+    if type(revision) is not int or revision not in (2, 3, 4):
+        raise ValueError("unsupported checkpoint revision")
     snapshot = _history_bytes(revision)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
-    patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned", "drafts")}
-    if draft:
-        # The composer overlays its live fields in text/attachments order
-        # on the canonical thread received through conversations:load.
-        patch["drafts"] = _drafts()
+    # The composer overlays draft fields in text/attachments order.
+    request = _receipt_request(stored, _drafts() if revision == 3 else {})
     thread, = stored["threads"]
     row = {key: thread[key] for key in ("id", "revision", "title")}
-    request = {"channel": "conversations:save", "args": [patch, "receipt"]}
     reply = {"ok": True, "result": {"revision": stored["revision"], "threads": [row]}}
-    return tuple(json.dumps(value, separators=(",", ":")).encode() for value in (request, reply))
+    return request, json.dumps(reply, separators=(",", ":")).encode()
 
 
 def _desk_edits(data):
@@ -406,7 +416,9 @@ def _acquire(directory, create, name=_LOCK):
 
 class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
-                 renderer_checkpoint=False, conversation_draft=False):
+                 renderer_checkpoint=False, conversation_draft=False, clear_draft=False):
+        self.clear_draft = clear_draft
+        conversation_draft = conversation_draft or clear_draft
         self.conversation_draft = conversation_draft
         renderer_checkpoint = renderer_checkpoint or conversation_draft
         self._renderer_checkpoint = renderer_checkpoint
@@ -524,7 +536,8 @@ class StateGrant:
             raise ValueError("no completed settings migration to reopen")
         child = StateGrant(self._parent, self._scenario.removesuffix("-reopen") + "-reopen",
                            conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit,
-                           renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft)
+                           renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft,
+                           clear_draft=self.clear_draft)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -539,7 +552,8 @@ class StateGrant:
             child.setup_phase = {"save": "read", "read": "history_save" if self.conversation_restart else "complete",
                                  "history_save": "history_edit" if self.conversation_edit else "history_read",
                                  "history_edit": "history_draft" if self.conversation_draft else "history_read",
-                                 "history_draft": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_draft": "history_clear" if self.clear_draft else "history_read",
+                                 "history_clear": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -553,7 +567,7 @@ class StateGrant:
 
     @property
     def short_history(self):
-        return self.setup_phase in ("history_save", "history_edit", "history_draft", "history_read")
+        return self.setup_phase in ("history_save", *HISTORY_EDITS, "history_read")
 
     @property
     def history_revision(self):
@@ -562,7 +576,9 @@ class StateGrant:
             return 1
         if self.setup_phase == "history_edit" or not self.conversation_draft:
             return 2
-        return 3
+        if self.setup_phase == "history_draft" or not self.clear_draft:
+            return 3
+        return 4
 
     @property
     def checkpoint(self):
@@ -608,6 +624,7 @@ class StateGrant:
             self._surface = {"history_save": ["conversations:load", "conversations:save"],
                              "history_edit": ["conversations:save", "conversations:save"],
                              "history_draft": ["conversations:save", "conversations:load"],
+                             "history_clear": ["conversations:save", "conversations:save"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
             if not self._surface or not lambda_layout:
@@ -1167,7 +1184,7 @@ class StateGrant:
                 actions += (exists,)
             if self.setup_phase != "history_save":
                 actions += (("file.is_private_regular_file", _HISTORY_PATH), ("file.read_regular_bytes", _HISTORY_PATH))
-            if self.setup_phase in ("history_edit", "history_draft"):
+            if self.setup_phase in HISTORY_EDITS:
                 # Only the first request can replace the previous generation.
                 # The stale edit or following load must read that exact result.
                 first = len(self._surface) == 2
@@ -1234,7 +1251,7 @@ class StateGrant:
         return value, ""
 
     def write_history(self, path, data, replace):
-        editing = self.setup_phase in ("history_edit", "history_draft")
+        editing = self.setup_phase in HISTORY_EDITS
         if (path != _HISTORY_PATH or type(data) is not bytes or len(data) > 768 or replace is not editing
                 or data != _history_bytes(self.history_revision)
                 or (editing and (not self._history or self._history[1] != _history_bytes(self.history_revision - 1)))
@@ -1245,7 +1262,7 @@ class StateGrant:
         return 1, ""
 
     def read_history(self, path, limit):
-        if ((self.setup_phase not in ("history_edit", "history_draft", "history_read") and not self.checkpoint)
+        if ((self.setup_phase not in (*HISTORY_EDITS, "history_read") and not self.checkpoint)
                 or path != _HISTORY_PATH or type(limit) is not int
                 or limit != 32505856 or not self._history or not 0 < len(self._history[1]) <= 768):
             raise ValueError("unexpected conversation read")
@@ -1258,12 +1275,13 @@ class StateGrant:
     def history_response(self, channel):
         self._require_relay()
         self._verify_setup()
-        if self.setup_phase == "history_draft":
-            expected = "conversations:save" if self._surface else "conversations:load"
-            if channel != expected or not self._history or self._history[1] != _history_bytes(3):
+        if self.setup_phase in ("history_draft", "history_clear"):
+            save = self.setup_phase == "history_clear" or bool(self._surface)
+            expected = "conversations:save" if save else "conversations:load"
+            if channel != expected or not self._history or self._history[1] != _history_bytes(self.history_revision):
                 raise ValueError("wrong draft turn or generation")
-            if channel == "conversations:save":
-                return checkpoint_exchange(draft=True)[1]
+            if save:
+                return checkpoint_exchange(revision=self.history_revision)[1]
         saved = self.setup_phase in ("history_read", "history_draft") or channel == "conversations:save"
         if (not self.short_history or bool(self._history) != saved or
                 channel not in ("conversations:load", "conversations:save") or
