@@ -169,6 +169,10 @@ control. The model-free profile disables typing. Keep model requests,
 event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
+[ADR 0040](docs/adr/0040-dimension-delivery-guest.md) adds an optional
+Dimension build of the C delivery guest. The host and interpreter still
+use the Linux toolchain.
+
 ## What remains
 
 1. Preserve the reference workflow and the observed input identities. Exercise

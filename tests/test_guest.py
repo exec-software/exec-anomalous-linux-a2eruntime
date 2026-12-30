@@ -11,8 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from a2e.package import build_loader, compress, descriptor
+from a2e.package import NATIVE, build_loader, compress, descriptor
 from test_inspect_nil import image, replace_word, text, word
 
 
@@ -78,3 +79,47 @@ class GuestTests(unittest.TestCase):
     def test_output_overrun_and_invalid_nil_after_successful_expansion(self):
         bad = image() + b"unclaimed tail"
         self.run_pair([(compress(b"xy"), b"x", 7), (compress(bad), bad, 8)])
+
+    def test_failed_dimension_build_does_not_fall_back_to_cc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            driver = root / "test dimension"
+            driver.write_text('#!/bin/sh\n[ "$1" = cc ] || exit 1\nexit 73\n')
+            driver.chmod(0o700)
+            with patch.dict(os.environ, A2E_DIMENSION=str(driver)):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    build_loader(root, root, bytes(160))
+            self.assertEqual(error.exception.returncode, 73)
+            self.assertFalse((root / "antimatter-next.an").exists())
+
+    def test_large_model_sections_in_delivery_image(self):
+        # Exercise the linker layout even when Dimension isn't installed.
+        source = """
+.section .text.entry,"ax"
+.globl _start
+_start: .byte 1
+.section .ltext.delivery,"axl"
+.globl load_program
+load_program: .byte 2
+.section .lrodata.version,"al"
+.byte 3
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for extra in ("", '.section .ldata.value,"awl",@progbits',
+                          '.section .lbss.value,"awl",@nobits'):
+                with self.subTest(extra=extra):
+                    body = source + (extra + "\n.zero 1\n" if extra else "")
+                    subprocess.run(["as", "--64", "-o", "guest.o", "-"],
+                                   input=body, text=True, cwd=root, check=True)
+                    link = subprocess.run(["ld", "-T", NATIVE / "guest.ld", "guest.o", "-o", "guest.elf"],
+                                          cwd=root, capture_output=True, text=True)
+                    if extra:
+                        self.assertNotEqual(link.returncode, 0)
+                        self.assertIn("Guest needs unsupported state", link.stderr)
+                    else:
+                        self.assertEqual(link.returncode, 0, link.stderr)
+                        subprocess.run(["objcopy", "-O", "binary", "-j", ".text", "guest.elf", "guest.rx"],
+                                       cwd=root, check=True)
+                        self.assertEqual((root / "guest.rx").read_bytes(), bytes([1, 2, 3]))

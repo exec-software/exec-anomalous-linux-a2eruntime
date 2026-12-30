@@ -15,8 +15,13 @@ trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 for crate in anomalous-elf-adapter anomalous-native-runtime; do
     name=$(printf '%s' "$crate" | tr - _)
+    src="$root/crates/${crate#anomalous-}/src/lib.rs"
+    # Older Anomalous trees used the full package name as the directory.
+    if [ ! -f "$src" ]; then
+        src="$root/crates/$crate/src/lib.rs"
+    fi
     rustc --edition 2024 --crate-name "$name" --crate-type rlib \
-        "$root/crates/$crate/src/lib.rs" -o "$tmp/lib$name.rlib"
+        "$src" -o "$tmp/lib$name.rlib"
 done
 rustc --edition 2024 "$here/verify_profile.rs" \
     --extern anomalous_elf_adapter="$tmp/libanomalous_elf_adapter.rlib" \

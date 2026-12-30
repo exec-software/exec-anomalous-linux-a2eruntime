@@ -289,8 +289,12 @@ for role in ("server", "desktop"):
                             with channel(session=live) as checkpoint_fd:
                                 capture(role, base, checkpoint_fd, "checkpoint")
 PY
+src="$kernel/crates/native-runtime/src/lib.rs"
+if [ ! -f "$src" ]; then
+    src="$kernel/crates/anomalous-native-runtime/src/lib.rs"
+fi
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
-    "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
+    "$src" -o libanomalous_native_runtime.rlib
 rustc --edition 2024 --extern anomalous_native_runtime=libanomalous_native_runtime.rlib -o check - <<'RS'
 use anomalous_native_runtime::{program_descriptor, service};
 

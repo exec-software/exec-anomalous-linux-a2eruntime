@@ -181,6 +181,30 @@ python3 tests/check_native.py "$A2E_BUNDLE"
 A2E_TRACE="$PWD/delivery.jsonl" "$A2E_BUNDLE/antimatter" --serve
 ```
 
+### Compile the C delivery guest with Dimension
+
+To run the [ANPG delivery program](native/guest.c) through Anomalous
+Dimension, set `A2E_DIMENSION` to its trusted `dimension` executable.
+Use a checkout with the `cc` command, Clang 18 or later and a NIL SDK
+containing `nilcc`. Set `NILCC` to that driver if the application's
+`NIL_SDK` selects an older SDK. The guest tests use small local editions
+and require no Antimatter checkout.
+
+```sh
+export A2E_DIMENSION=/path/to/exec-anomalous-dimension/dimension
+export NILCC=/path/to/nil-sdk/bin/nilcc
+python3 -B -m unittest discover -s tests -p test_guest.py -v
+```
+
+Leave the variables set to use the same compiler for the paired build
+or the repackaging commands above. A2E invokes `dimension cc` for the
+freestanding C11 loader. The Linux host and LTO guest interpreter keep
+using `CC`. Unset `A2E_DIMENSION` to restore the default compiler for
+all three. A failed Dimension build stops packaging.
+
+The tests execute Anomalous ABI code on Linux. Kernel admission remains
+separate. See [ADR 0040](docs/adr/0040-dimension-delivery-guest.md).
+
 ## Compare two requests per server launch
 
 Use a separate empty directory for `PAIR`. Set `NIL_SDK` to the CMake build
@@ -875,8 +899,8 @@ and the next native milestones.
 ## Explore the existing ABI
 
 The operating system repository already contains the
-[wire types](https://github.com/exec-software/exec-anomalous/tree/main/crates/anomalous-abi)
-and the [ELF adapter](https://github.com/exec-software/exec-anomalous/tree/main/crates/anomalous-elf-adapter).
+[wire types](https://github.com/exec-software/exec-anomalous/tree/main/crates/abi)
+and the [ELF adapter](https://github.com/exec-software/exec-anomalous/tree/main/crates/elf-adapter).
 On an x86-64 Linux development host with Git and rustup, run their library
 tests without booting a guest.
 
