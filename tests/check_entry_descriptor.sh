@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 35)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 36)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -252,7 +252,8 @@ for role in ("server", "desktop"):
                                                              (30, "unpin", 4, "conversations:save"),
                                                              (27, "stale", replay_base, "conversations:load"),
                                                              (31, "fresh", 4, "conversations:load"),
-                                                             (34, "rename", 5, "conversations:load")):
+                                                             (34, "rename", 5, "conversations:load"),
+                                                             (35, "rename_replay", 5, "conversations:load")):
                             if revision < minimum or (name == "unpin" and revision != 30):
                                 continue
                             turn = policy["live"]["history_" + name]
@@ -288,24 +289,33 @@ for role in ("server", "desktop"):
                             if name in ("unpin", "newer") or (name == "bookmark" and revision == 29):
                                 if turn["delayed_sha256"] != policy["live"]["history_stale"]["body_sha256"]:
                                     raise ValueError("wrong delayed save")
-                            read_only = revision >= 28 and name == "stale"
+                            if name == "rename_replay" and (
+                                    turn["current_revision"] != 6 or turn["current_thread_revision"] != 3 or
+                                    turn["body_sha256"] !=
+                                    "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"):
+                                raise ValueError("wrong delayed thread rename")
+                            read_only = revision >= 28 and name in ("stale", "rename_replay")
                             if (read_only and turn.get("allow_replace") is not False or
                                     not read_only and "allow_replace" in turn):
                                 raise ValueError("wrong delayed save write permission")
                             mode = "history-replay" if read_only else "history-edit"
+                            label = "history-" + name.replace("_", "-")
                             with channel(session=[turn["member"]]) as turn_fd:
-                                capture(role, base, turn_fd, mode, phase="history-" + name)
-                            # Replay has its own checked mode and long POST mask.
-                            fields = ("wire", "limits") if read_only else ("wire", "active", "network", "limits")
+                                capture(role, base, turn_fd, mode, phase=label)
+                            # Both read-only replays must have identical activation and POST masks.
+                            reference = "history-stale" if name == "rename_replay" else "history-edit"
+                            fields = ("wire", "active", "network", "limits")
+                            if read_only and name == "stale":
+                                fields = ("wire", "limits")
                             for field in fields:
-                                if (Path(f"history-{name}-server.{field}").read_bytes() !=
-                                        Path(f"history-edit-server.{field}").read_bytes()):
+                                if (Path(f"{label}-server.{field}").read_bytes() !=
+                                        Path(f"{reference}-server.{field}").read_bytes()):
                                     raise ValueError(f"changed launch contract for conversation {name}: {field}")
                         if revision >= 24:
                             checkpoint = policy["live"]["checkpoint"]
                             reopen = policy["live"]["layout"]["reopen"]
                             clients = 1 + len(live) + 3
-                            if revision == 34 and (
+                            if revision >= 34 and (
                                     checkpoint["body_sha256"] !=
                                     "e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f" or
                                     checkpoint["reply_sha256"] !=
@@ -317,7 +327,7 @@ for role in ("server", "desktop"):
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
                                     checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4,
-                                                               30: 5, 31: 5, 32: 5, 33: 5, 34: 6}[revision] or
+                                                               30: 5, 31: 5, 32: 5, 33: 5, 34: 6, 35: 6}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -343,7 +353,7 @@ fn main() {
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
                   "history-clear-server", "history-bookmark-server", "history-unpin-server",
                   "history-newer-server", "history-stale-server", "history-fresh-server",
-                  "history-rename-server", "checkpoint-server"] {
+                  "history-rename-server", "history-rename-replay-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -368,7 +378,7 @@ fn main() {
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
                                   "history-clear-server" | "history-bookmark-server" | "history-unpin-server" |
                                   "history-newer-server" | "history-stale-server" | "history-fresh-server" |
-                                  "history-rename-server" | "checkpoint-server") {
+                                  "history-rename-server" | "history-rename-replay-server" | "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

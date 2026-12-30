@@ -17,9 +17,9 @@ import tempfile
 from repeat_linux import (BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTORY, BOOKMARK_PAYLOAD, BOOKMARK_PHASES, CHECKPOINT,
                           CLEAR_PAYLOAD, CLEAR_REPLY, COMMIT, COMMITTED, COMPLETION,
                           CONFLICT, DRAFT_PAYLOAD, DRAFT_REPLY, EDITED, EMPTY_HISTORY, HISTORY, HISTORY_PATCH,
-                          FRESH_HISTORY, FRESH_PAYLOAD, MULTILINE_HISTORY, MULTILINE_PAYLOAD,
-                          NEWER_HISTORY, NEWER_PAYLOAD, OPEN_LAYOUT, RENAMED_HISTORY, RENAME_PAYLOAD, RENAME_PHASES,
-                          RENAME_REPLY, REVISIONS_PHASES,
+                          FRESH_HISTORY, FRESH_PAYLOAD, MULTILINE_CHECKPOINT_PAYLOAD, MULTILINE_HISTORY,
+                          MULTILINE_PAYLOAD, NEWER_HISTORY, NEWER_PAYLOAD, OPEN_LAYOUT, RENAMED_HISTORY, RENAME_PAYLOAD,
+                          RENAME_PHASES, RENAME_REPLY, REVISIONS_PHASES, STALE_RENAME_PHASES,
                           STALE_PAYLOAD, STALE_PHASES, STALE_REPLY, SURFACE_BODIES, SURFACE_FILES,
                           UNICODE_ESCAPES_PAYLOAD, UNPIN_HISTORY, UNPIN_PAYLOAD, UNPIN_PHASES, UNPIN_REPLY,
                           check_linux, checkpoint_payload, compact_reply,
@@ -33,12 +33,15 @@ from a2e.probe_state import INITIAL_STORE, MIGRATION_STORE
 
 # The bookmark server has different posts in v29 and v30. Never infer its
 # second request from the phase name or from the received network trace.
-HISTORY_ACTIONS = STALE_PHASES.keys() | BOOKMARK_PHASES.keys() | UNPIN_PHASES.keys() | RENAME_PHASES.keys()
+HISTORY_ACTIONS = STALE_PHASES.keys() | BOOKMARK_PHASES.keys() | UNPIN_PHASES.keys() | STALE_RENAME_PHASES.keys()
 HISTORY_EDITS = HISTORY_ACTIONS - HISTORY.keys()
-DRAFT_REVISION_PHASES = ("history_newer", "history_stale", "history_fresh", "history_rename", "history_read")
+DRAFT_REVISION_PHASES = ("history_newer", "history_stale", "history_fresh", "history_rename",
+                         "history_rename_replay", "history_read")
 
 
-def history_channels(phase, remove_bookmark, draft_revisions=False, thread_rename=False):
+def history_channels(phase, remove_bookmark, draft_revisions=False, thread_rename=False, stale_rename=False):
+    if stale_rename:
+        return STALE_RENAME_PHASES.get(phase, ())
     if thread_rename:
         return RENAME_PHASES.get(phase, ())
     if draft_revisions:
@@ -108,7 +111,8 @@ def check_preferences(records, setup):
 def check_history(record, *, edited=False, draft=False, cleared=False, stale_draft=False,
                   preserve_clear=False, message_bookmark=False, remove_bookmark=False,
                   draft_revisions=False, newer_draft=False, multiline_draft=False,
-                  unicode_escapes=False, thread_rename=False):
+                  unicode_escapes=False, thread_rename=False, stale_rename=False):
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     value = history_value(edited=edited, draft=draft, cleared=cleared or preserve_clear,
@@ -153,12 +157,13 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
                     edit=False, version=1, completion=None, preferences=None, edited_history=False,
                     renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
                     message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                    unicode_escapes=False, thread_rename=False):
+                    unicode_escapes=False, thread_rename=False, stale_rename=False):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
     if preserve_clear:
         require(completion in ("history_stale", "history_read", "restart") and cleared,
                 "unexpected clear preservation phase")
         stale_draft = False
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
@@ -171,12 +176,13 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
         require(completion in (*DRAFT_REVISION_PHASES, "restart")
                 and edited_history and draft and not (message_bookmark or cleared or preserve_clear or stale_draft),
                 "unexpected draft revision phase")
-    channels = history_channels(completion, remove_bookmark, draft_revisions, thread_rename)
+    channels = history_channels(completion, remove_bookmark, draft_revisions, thread_rename, stale_rename)
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                  remove_bookmark=remove_bookmark and completion != "history_bookmark", draft_revisions=draft_revisions,
                  newer_draft=draft_revisions and completion in ("history_newer", "history_stale"),
                  multiline_draft=multiline_draft,
-                 thread_rename=thread_rename and completion in ("history_rename", "history_read", "restart"))
+                 thread_rename=thread_rename and completion in (
+                     "history_rename", "history_rename_replay", "history_read", "restart"))
     port = reference["port"]
     requests = [(asset, index)] if index is not None else [(None, None)] * 2
     if assets is not None:
@@ -260,8 +266,8 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
                 payload = (UNICODE_ESCAPES_PAYLOAD if unicode_escapes else
                            MULTILINE_PAYLOAD if multiline_draft else FRESH_PAYLOAD).decode()
                 expected_body = UNPIN_REPLY
-            elif completion == "history_rename" and name == CHECKPOINT:
-                payload = RENAME_PAYLOAD.decode()
+            elif completion in ("history_rename", "history_rename_replay") and name == CHECKPOINT:
+                payload = (RENAME_PAYLOAD if completion == "history_rename" else MULTILINE_CHECKPOINT_PAYLOAD).decode()
                 expected_body = RENAME_REPLY
             elif completion == "history_unpin" and name == CHECKPOINT:
                 payload = (UNPIN_PAYLOAD if i == 2 else BOOKMARK_CHECKPOINT_PAYLOAD).decode()
@@ -525,14 +531,15 @@ def preference_events(channel, records, seed, root, actual):
 def history_events(phase, channel, *, edited=False, stale=False, draft=False, cleared=False, duplicate=False,
                    stale_draft=False, preserve_clear=False, message_bookmark=False, remove_bookmark=False,
                    draft_revisions=False, newer_draft=False, multiline_draft=False,
-                   unicode_escapes=False, thread_rename=False):
+                   unicode_escapes=False, thread_rename=False, stale_rename=False):
     """Only the v27 diagnostic publishes a new generation when a stale draft is replayed."""
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     message_bookmark = message_bookmark or remove_bookmark
     second_save = "history_newer" if draft_revisions else "history_unpin" if remove_bookmark else "history_bookmark"
-    require(channel in history_channels(phase, remove_bookmark, draft_revisions, thread_rename)
+    require(channel in history_channels(phase, remove_bookmark, draft_revisions, thread_rename, stale_rename)
             and (not stale or phase in ("history_edit", second_save))
             and (not duplicate or phase == "history_clear")
             and (phase != "history_bookmark" or message_bookmark), "unexpected conversation channel")
@@ -572,7 +579,8 @@ def history_events(phase, channel, *, edited=False, stale=False, draft=False, cl
         events += [dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
                    dict(operation="file.read_regular_bytes", path=path, bytes=len(data), error="",
                         sha256=sha256(data).hexdigest(), limit=32505856)]
-    replay = phase == "history_stale" and (preserve_clear or message_bookmark or draft_revisions)
+    replay = phase == "history_rename_replay" or (
+        phase == "history_stale" and (preserve_clear or message_bookmark or draft_revisions))
     if channel == "conversations:save" and not (stale or duplicate or replay):
         data = preference_bytes(history_value(edited=phase == "history_edit", draft=phase == "history_draft",
                                               cleared=phase == "history_clear", stale_draft=phase == "history_stale",
@@ -589,7 +597,7 @@ def history_events(phase, channel, *, edited=False, stale=False, draft=False, cl
 
 def check_history_startup(events, settings_lock, *, saved, edited=False, draft=False, cleared=False, stale_draft=False,
                           message_bookmark=False, remove_bookmark=False, draft_revisions=False, newer_draft=False,
-                          multiline_draft=False, unicode_escapes=False, thread_rename=False):
+                          multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False):
     """Recovery may read this one file after acquiring .server.lock and before listen."""
     require(len(events) >= (10 if saved else 8), "missing conversation startup events")
     handle, stamp = events[3].get("value"), events[4].get("value")
@@ -599,7 +607,7 @@ def check_history_startup(events, settings_lock, *, saved, edited=False, draft=F
                                cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                                remove_bookmark=remove_bookmark, draft_revisions=draft_revisions,
                                newer_draft=newer_draft, multiline_draft=multiline_draft or unicode_escapes,
-                               thread_rename=thread_rename)
+                               thread_rename=thread_rename or stale_rename)
                 if saved else [dict(operation="file.exists", error="", value=0)])
     expected = [dict(operation="file.acquire_file_lock", value=handle, error=""),
                 dict(operation="std_time.now", value=stamp, error=""), *recovery]
@@ -613,12 +621,13 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
                           completion=None, preferences=None, seed=None, restored_history=False, edited_history=False,
                           renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
                           message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                          unicode_escapes=False, thread_rename=False):
+                          unicode_escapes=False, thread_rename=False, stale_rename=False):
     """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
     if preserve_clear:
         require(completion in ("history_stale", "history_read") or restored_history,
                 "unexpected clear preservation phase")
         cleared, stale_draft = True, False
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
@@ -627,7 +636,7 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
         phase = completion in DRAFT_REVISION_PHASES
         require((phase or restored_history) and not (cleared or stale_draft or preserve_clear or message_bookmark),
                 "unexpected draft revision phase")
-    channels = history_channels(completion, remove_bookmark, draft_revisions, thread_rename)
+    channels = history_channels(completion, remove_bookmark, draft_revisions, thread_rename, stale_rename)
     if completion in HISTORY_ACTIONS:
         require(channels and order[-len(channels):] == channels, "wrong conversation request order")
     if message_bookmark:
@@ -658,8 +667,9 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
     startup = events[:begin]
     if completion in HISTORY_ACTIONS or restored_history:
         replay_clear = completion == "history_stale" and not (message_bookmark or draft_revisions)
-        renamed = thread_rename and (completion == "history_read" or restored_history)
-        fresh_draft = draft_revisions and (completion in ("history_rename", "history_read") or restored_history)
+        renamed = thread_rename and (completion in ("history_rename_replay", "history_read") or restored_history)
+        fresh_draft = draft_revisions and (completion in (
+            "history_rename", "history_rename_replay", "history_read") or restored_history)
         startup = check_history_startup(startup, locks[0], saved=completion != "history_save",
                                         edited=edited_history and completion != "history_edit",
                                         draft=completion in ("history_clear", "history_bookmark", "history_newer")
@@ -707,6 +717,7 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
                                           message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                           stale=late_save, draft_revisions=draft_revisions,
                                           multiline_draft=multiline_draft, thread_rename=thread_rename,
+                                          stale_rename=stale_rename,
                                           duplicate=completion == "history_clear" and i == len(order) - 1)
             elif name == COMMIT and edit:
                 # The stale request can only check the current setting, with no I/O or publication.
@@ -746,7 +757,13 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
         removing = "history_unpin" in policy
         revising = "history_newer" in policy
         renaming = "history_rename" in policy
+        stale_rename = "history_rename_replay" in policy
         require(not renaming or revising, "missing draft before rename")
+        if stale_rename:
+            replay = policy["history_rename_replay"]
+            require(renaming and replay.get("allow_replace") is False
+                    and replay.get("body_sha256") == sha256(MULTILINE_CHECKPOINT_PAYLOAD).hexdigest(),
+                    "unexpected signed rename replay")
         # The v32 and v33 wire encodings produce the same native document.
         multiline = False
         if revising:
@@ -765,7 +782,7 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
             if completion in HISTORY_EDITS:
                 plan = policy[completion]
                 count = plan["clients"]
-                posts = history_channels(completion, removing, revising, renaming)
+                posts = history_channels(completion, removing, revising, renaming, stale_rename)
             elif completion in HISTORY:
                 plan = policy["history"]
                 count = plan[completion.removeprefix("history_") + "_clients"]
@@ -786,6 +803,7 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
                                   stale_draft=replay_clear and completion == "history_read",
                                   draft_revisions=revising and draft_phase, multiline_draft=multiline and draft_phase,
                                   thread_rename=renaming and completion in ("history_rename", "history_read"),
+                                  stale_rename=stale_rename and completion == "history_rename_replay",
                                   message_bookmark=bookmarking and pin_phase, remove_bookmark=removing and pin_phase,
                                   preserve_clear=preserve_clear and completion in ("history_stale", "history_read"))
             sends = sends[:2]
@@ -869,7 +887,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(image.read_bytes(), (bundle / "libexec/reliquary.pub").read_bytes())
     policy = report["linux_probe"]
-    require(policy["schema"] in {f"a2e.linux.probe.v{version}" for version in range(12, 35)},
+    require(policy["schema"] in {f"a2e.linux.probe.v{version}" for version in range(12, 36)},
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

@@ -151,6 +151,9 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, bookmark_request())
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
+        elif self._phase == "history_rename_replay" and self.slot == 2:
+            delayed, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+            self._request = _post(self.port, delayed)
         elif self._phase == "history_rename" and self.slot == 2:
             self._request = _post(self.port, rename_request())
         elif self._phase in ("history_newer", "history_fresh") and self.slot == 2:

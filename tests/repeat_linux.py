@@ -54,6 +54,8 @@ REVISIONS_PHASES.update(history_newer=["conversations:save"] * 2, history_stale=
                         history_fresh=DRAFT_PHASES["history_draft"], history_read=HISTORY["history_read"])
 RENAME_PHASES = {key: value for key, value in REVISIONS_PHASES.items() if key != "history_read"}
 RENAME_PHASES.update(history_rename=REVISIONS_PHASES["history_fresh"], history_read=HISTORY["history_read"])
+STALE_RENAME_PHASES = {key: value for key, value in RENAME_PHASES.items() if key != "history_read"}
+STALE_RENAME_PHASES.update(history_rename_replay=RENAME_PHASES["history_rename"], history_read=HISTORY["history_read"])
 HISTORY_THREAD = dict(id="desk-1", title="A2E notebook", messages=[], createdAt=1700000000000, pinnedAt=1700000000001)
 HISTORY_PATCH = dict(revision=0, threads=[HISTORY_THREAD], activeThreadId="desk-1", pinned=[], drafts={})
 EMPTY_HISTORY = dict(version=1, revision=0, threads=[], activeThreadId=None, pinned=[], drafts={})
@@ -185,10 +187,10 @@ RENAME_CHECKPOINT_PAYLOAD = _rename_payload(checkpoint=True)
 
 def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
                   remove_bookmark=False, newer_draft=False, draft_revisions=False, multiline_draft=False,
-                  thread_rename=False):
+                  thread_rename=False, stale_rename=False):
     if newer_draft:
         return NEWER_HISTORY
-    if thread_rename:
+    if thread_rename or stale_rename:
         return RENAMED_HISTORY
     if multiline_draft:
         return MULTILINE_HISTORY
@@ -206,10 +208,10 @@ def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False
 
 
 def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
-                  newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False):
+                  newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False, stale_rename=False):
     if newer_draft:
         return CLEAR_REPLY
-    if thread_rename:
+    if thread_rename or stale_rename:
         return RENAME_REPLY
     if draft_revisions or multiline_draft or remove_bookmark:
         return UNPIN_REPLY
@@ -221,10 +223,10 @@ def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_book
 
 
 def checkpoint_payload(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
-                       newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False):
+                       newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False, stale_rename=False):
     if newer_draft:
         return NEWER_CHECKPOINT_PAYLOAD
-    if thread_rename:
+    if thread_rename or stale_rename:
         return RENAME_CHECKPOINT_PAYLOAD
     if multiline_draft:
         return MULTILINE_CHECKPOINT_PAYLOAD
@@ -399,6 +401,7 @@ def _revision_save(root, port, pid, operation, *, multiline_draft=False, unicode
         "replay": (STALE_PAYLOAD, newer, newer),
         "fresh": (fresh_payload, newer, fresh),
         "rename": (RENAME_PAYLOAD, fresh, renamed),
+        "rename_replay": (MULTILINE_CHECKPOINT_PAYLOAD, renamed, renamed),
         "checkpoint": (checkpoint_payload(**final), final, final),
     }[operation]
     return _save_receipt(root, port, pid, payload, publish=operation in ("newer", "fresh", "rename"),
@@ -442,7 +445,9 @@ def _renderer_checkpoint(root, port, pid, *, draft=False, cleared=False, stale_d
     return _compact_save(root, port, pid, draft=draft, publish=False, cleared=cleared, stale_draft=stale_draft)
 
 
-def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename=False):
+def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename=False, stale_rename=False):
+    if stale_rename:
+        return STALE_RENAME_PHASES
     if thread_rename:
         return RENAME_PHASES
     if draft_revisions:
@@ -452,20 +457,21 @@ def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_re
 
 def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draft, preserve_clear, message_bookmark,
                    remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
-                   thread_rename=False):
+                   thread_rename=False, stale_rename=False):
     """Issue the ordered scripted POSTs and keep the browser checkpoint separate."""
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
-    channels = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename)
+    channels = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename, stale_rename)
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft)
     turns = []
     for i, channel in enumerate(channels[phase]):
         if draft_revisions and channel == CHECKPOINT and phase in (
-                "history_newer", "history_stale", "history_fresh", "history_rename"):
+                "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay"):
             operation = {("history_newer", 0): "newer", ("history_newer", 1): "replay",
                          ("history_stale", 0): "replay", ("history_fresh", 0): "fresh",
-                         ("history_rename", 0): "rename"}[phase, i]
+                         ("history_rename", 0): "rename", ("history_rename_replay", 0): "rename_replay"}[phase, i]
             turns.append(_revision_save(root, port, pid, operation, multiline_draft=multiline_draft,
                                         unicode_escapes=unicode_escapes, thread_rename=thread_rename))
         elif remove_bookmark and phase in ("history_unpin", "history_stale") and channel == CHECKPOINT:
@@ -487,7 +493,8 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
             turns.append(_history_exchange(root, port, channel, pid, fresh=fresh, edited=edited, stale=stale,
                                            newer_draft=draft_revisions and phase == "history_stale",
                                            draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                                           thread_rename=thread_rename and phase in ("history_rename", "history_read"),
+                                           thread_rename=thread_rename and phase in (
+                                               "history_rename", "history_rename_replay", "history_read"),
                                            message_bookmark=message_bookmark,
                                            remove_bookmark=remove_bookmark and phase != "history_bookmark", **state))
     return turns
@@ -813,7 +820,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
          lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False,
          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
          message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-         unicode_escapes=False, thread_rename=False):
+         unicode_escapes=False, thread_rename=False, stale_rename=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -831,10 +838,11 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
-    phases = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename)
+    phases = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename, stale_rename)
     saved = completion in ("setup_read", "restart", "history_restart", *phases)
     if renderer_checkpoint and not (completion == "history_restart" and edited_history and reopen and lambda_desktop):
         raise ValueError("Renderer checkpoint requires an edited conversation after restart")
@@ -908,7 +916,8 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                 raise ValueError("Linux setup operation changed the profile")
         elif completion in phases:
             exchanges.extend(_history_turns(root, port, process.pid, completion, edited=edited_history,
-                                            preserve_clear=preserve_clear, unicode_escapes=unicode_escapes, **state))
+                                            preserve_clear=preserve_clear, unicode_escapes=unicode_escapes,
+                                            stale_rename=stale_rename, **state))
             if draft_revisions:
                 state["newer_draft"] = completion in ("history_newer", "history_stale")
             if completion == "history_bookmark":
@@ -941,7 +950,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 conversation_restart=False, conversation_edit=False, renderer_checkpoint=False, conversation_draft=False,
                 clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
                 remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
-                thread_rename=False):
+                thread_rename=False, stale_rename=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -956,6 +965,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         raise ValueError("Expected a boolean Unicode escape flag")
     if type(thread_rename) is not bool:
         raise ValueError("Expected a boolean thread rename flag")
+    if type(stale_rename) is not bool:
+        raise ValueError("Expected a boolean stale rename flag")
+    thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
@@ -974,7 +986,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
     conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
-    history_phases = (RENAME_PHASES if thread_rename else REVISIONS_PHASES if draft_revisions
+    history_phases = (STALE_RENAME_PHASES if stale_rename else
+                      RENAME_PHASES if thread_rename else REVISIONS_PHASES if draft_revisions
                       else UNPIN_PHASES if remove_bookmark
                       else BOOKMARK_PHASES if message_bookmark
                       else STALE_PHASES if stale_draft else CLEAR_PHASES
@@ -1029,7 +1042,10 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                         raise ValueError("Unexpected Linux state before setup")
             elif phase in history_phases:
                 mode = "--history-save-worker" if phase == "history_save" else "--history-read-worker"
-                if draft_revisions and phase in ("history_stale", "history_read"):
+                if phase == "history_rename_replay":
+                    # Keep the rename snapshot under observation for the entire read-only launch.
+                    mode = "--revisions-rename-replay-worker"
+                elif draft_revisions and phase in ("history_stale", "history_read"):
                     mode = "--revisions-replay-worker" if phase == "history_stale" else revision_worker + "-read-worker"
                 elif message_bookmark and phase in ("history_stale", "history_read"):
                     prefix = "--unpin" if remove_bookmark else "--bookmark"
@@ -1117,7 +1133,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             result = json.loads(output)
             if conversation_restart:
                 if phase in (*history_phases, "restart"):
-                    current_edit = phase in ("history_fresh", "history_rename", "history_read", "restart")
+                    current_edit = phase in ("history_fresh", "history_rename", "history_rename_replay",
+                                             "history_read", "restart")
                     record = _history(root, edited=conversation_edit and phase != "history_save",
                                       draft=conversation_draft and phase not in ("history_save", "history_edit"),
                                       cleared=clear_draft and phase in ("history_clear", "history_stale",
@@ -1206,6 +1223,7 @@ if __name__ == "__main__":
                         "--revisions-multiline-read-worker": "history_read",
                         "--revisions-multiline-restart-worker": "history_restart",
                         "--revisions-rename-save-worker": "history_rename",
+                        "--revisions-rename-replay-worker": "history_rename_replay",
                         "--revisions-rename-read-worker": "history_read",
                         "--revisions-rename-restart-worker": "history_restart"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
@@ -1231,7 +1249,8 @@ if __name__ == "__main__":
                               draft_revisions=sys.argv[1].startswith("--revisions-"),
                               multiline_draft=sys.argv[1].startswith("--revisions-multiline-"),
                               unicode_escapes=sys.argv[1] == "--revisions-multiline-escaped-fresh-worker",
-                              thread_rename=sys.argv[1].startswith("--revisions-rename-"))))
+                              thread_rename=sys.argv[1].startswith("--revisions-rename-"),
+                              stale_rename=sys.argv[1] == "--revisions-rename-replay-worker")))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,

@@ -676,8 +676,8 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                            conversation_draft=version >= 25, clear_draft=26 <= version <= 28,
                            stale_draft=version in (27, 28), preserve_clear=version == 28,
                            message_bookmark=version in (29, 30), remove_bookmark=version == 30,
-                           draft_revisions=version in (31, 32, 33, 34), multiline_draft=version in (32, 33, 34),
-                           thread_rename=version == 34)
+                           draft_revisions=version >= 31, multiline_draft=version >= 32,
+                           thread_rename=version >= 34, stale_rename=version == 35)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -712,16 +712,18 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                     phases.append("history_bookmark")
                     if version == 30:
                         phases.append("history_unpin")
-                elif version in (31, 32, 33, 34):
+                elif version >= 31:
                     phases.append("history_newer")
                 elif version >= 26:
                     phases.append("history_clear")
                 if version >= 27:
                     phases.append("history_stale")
-                if version in (31, 32, 33, 34):
+                if version >= 31:
                     phases.append("history_fresh")
-                if version == 34:
+                if version >= 34:
                     phases.append("history_rename")
+                if version == 35:
+                    phases.append("history_rename_replay")
                 phases.append("history_read")
             for phase in phases:
                 policy = live[phase if phase in HISTORY_EDITS else
@@ -729,7 +731,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                 fresh = fresh.reopen(completion=phase == "setup_save")
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
                     reservation.bind(("127.0.0.1", 0))
-                    escaped = version in (33, 34) and phase == "history_fresh"
+                    escaped = version >= 33 and phase == "history_fresh"
                     with closing(SetupListener(reservation, files, fresh, policy, unicode_escapes=escaped)) as client:
                         result = _launch(bundle, root / "live-server", receipt, report, "server", scenario,
                                          _server_command(command), snapshot, files, fresh, live_listener=client)
@@ -772,7 +774,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 35)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 36)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -932,10 +934,10 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid bookmark removal")
             else:
                 require("history_unpin" not in limits, "unsigned bookmark removal")
-            if version in (31, 32, 33, 34):
+            if version >= 31:
                 for turn, prior in (("history_newer", 3), ("history_fresh", 4)):
-                    body = revised_draft_request(prior, multiline_draft=version in (32, 33, 34),
-                                                 unicode_escapes=version in (33, 34) and turn == "history_fresh")
+                    body = revised_draft_request(prior, multiline_draft=version >= 32,
+                                                 unicode_escapes=version >= 33 and turn == "history_fresh")
                     change = dict(draft, base_revision=prior, body_sha256=sha256(body).hexdigest(),
                                   draft=json.loads(body)["args"][0]["drafts"]["desk-1"])
                     if turn == "history_newer":
@@ -944,7 +946,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                             "invalid draft revision")
             else:
                 require("history_newer" not in limits and "history_fresh" not in limits, "unsigned draft revision")
-            if version == 34:
+            if version >= 34:
                 body = rename_request()
                 rename = dict(draft, base_revision=5, title=json.loads(body)["args"][0]["threads"][0]["title"],
                               body_sha256=sha256(body).hexdigest())
@@ -977,12 +979,21 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid stale draft")
             else:
                 require("history_stale" not in limits, "unsigned stale draft")
+            if version == 35:
+                old, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+                replay = dict(stale, base_revision=5, current_revision=6, current_thread_revision=3,
+                              body_sha256=sha256(old).hexdigest())
+                require(json.dumps(limits.get("history_rename_replay"), sort_keys=True)
+                        == json.dumps(replay, sort_keys=True), "invalid stale rename")
+            else:
+                require("history_rename_replay" not in limits, "unsigned stale rename")
             if version >= 24:
-                revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5, 31: 5, 32: 5, 33: 5, 34: 6}[version]
+                revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5,
+                            31: 5, 32: 5, 33: 5, 34: 6, 35: 6}[version]
                 request_body, reply_body = checkpoint_exchange(revision=revision, message_bookmark=version == 29,
-                                                               draft_revisions=version in (31, 32, 33, 34),
-                                                               multiline_draft=version in (32, 33, 34),
-                                                               thread_rename=version == 34)
+                                                               draft_revisions=version >= 31,
+                                                               multiline_draft=version >= 32,
+                                                               thread_rename=version >= 34)
                 expected = {
                     "channel": "conversations:save", "mode": "receipt", "revision": revision,
                     "requests": 1,
@@ -1170,9 +1181,9 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                                          history=restoring_history,
                                          checkpoint_revision=revision if checkpoint else None,
                                          message_bookmark=checkpoint and version == 29,
-                                         draft_revisions=checkpoint and version in (31, 32, 33, 34),
-                                         multiline_draft=checkpoint and version in (32, 33, 34),
-                                         thread_rename=checkpoint and version == 34,
+                                         draft_revisions=checkpoint and version >= 31,
+                                         multiline_draft=checkpoint and version >= 32,
+                                         thread_rename=checkpoint and version >= 34,
                                          layout_version=2 if restored_layout and version == 20 else 1))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))
@@ -1195,7 +1206,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if session:
             switch = ("--history-save-probe-fd" if phase == "history_save"
-                      else "--history-replay-probe-fd" if phase == "history_stale" and version >= 28
+                      else "--history-replay-probe-fd" if phase in HISTORY_EDITS and state.replay_read_only
                       else "--history-edit-probe-fd" if phase in HISTORY_EDITS
                       else "--history-read-probe-fd" if phase == "history_read"
                       else "--setup-save-probe-fd" if phase == "save" else "--setup-read-probe-fd" if phase == "read"

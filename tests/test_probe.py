@@ -549,7 +549,7 @@ class ProbeTests(unittest.TestCase):
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                       message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                      multiline_draft=False, unicode_escapes=False, thread_rename=False):
+                      multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -565,7 +565,8 @@ class ProbeTests(unittest.TestCase):
                                         stale_draft=stale_draft, preserve_clear=preserve_clear,
                                         message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                         draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                                        unicode_escapes=unicode_escapes, thread_rename=thread_rename)
+                                        unicode_escapes=unicode_escapes, thread_rename=thread_rename,
+                                        stale_rename=stale_rename)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -922,6 +923,31 @@ class ProbeTests(unittest.TestCase):
                 report["linux_probe"]["live"][phase][field] = value
             with self.subTest(phase=phase, field=field), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_stale_rename_replay_is_bound_before_opening_the_loopback(self):
+        name = "assets/main-12345678.js"
+        for field, value in (("base_revision", 6), ("current_revision", 6.0), ("thread_revision", 3),
+                             ("current_thread_revision", 2), ("save", ["conversations:save"] * 2),
+                             ("body_sha256", "a" * 64), ("allow_replace", True), ("allow_replace", 0),
+                             ("schema", "a2e.linux.probe.v34"), ("missing", None)):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, draft_revisions=True, multiline_draft=True,
+                                        unicode_escapes=True, thread_rename=True, stale_rename=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if field == "missing":
+                del policy["live"]["history_rename_replay"]
+            elif field == "schema":
+                policy["schema"] = value
+            else:
+                policy["live"]["history_rename_replay"][field] = value
+            with self.subTest(field=field, value=value), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "stale rename"):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()

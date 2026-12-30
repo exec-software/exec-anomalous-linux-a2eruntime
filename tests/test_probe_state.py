@@ -226,7 +226,8 @@ class StateGrantTests(unittest.TestCase):
             remove_bookmark=getattr(self, "remove_bookmark", False),
             draft_revisions=getattr(self, "draft_revisions", False),
             multiline_draft=getattr(self, "multiline_draft", False),
-            thread_rename=getattr(self, "thread_rename", False)))
+            thread_rename=getattr(self, "thread_rename", False),
+            stale_rename=getattr(self, "stale_rename", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1751,6 +1752,22 @@ class StateGrantTests(unittest.TestCase):
     def test_rename_changes_both_revisions_and_survives_read_only_restart(self):
         self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True)
 
+    def test_old_checkpoint_after_rename_reads_current_title_without_another_publication(self):
+        self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True, stale_rename=True)
+
+    def test_stale_rename_scope_requires_boolean_flags_and_a_live_rename(self):
+        grant = StateGrant(self.parent, "live", stale_rename=True)
+        self.assertTrue(grant.thread_rename and grant.multiline_draft and grant.draft_revisions)
+        for flag in (1, 0, None, ""):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", stale_rename=flag)
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", stale_rename=True, thread_rename=flag)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "startup", stale_rename=True)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "live", stale_rename=True, message_bookmark=True)
+
     def test_rename_requires_a_live_scope_and_boolean_flags(self):
         grant = StateGrant(self.parent, "live", thread_rename=True)
         self.assertTrue(grant.multiline_draft and grant.draft_revisions)
@@ -2058,21 +2075,23 @@ class StateGrantTests(unittest.TestCase):
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         return writer, saved
 
-    def replay_saved_history(self, editor, *, bookmark=False, remove=False, newer=False):
+    def replay_saved_history(self, editor, *, bookmark=False, remove=False, newer=False, renamed=False):
         target = self.history_file
         save, load = "conversations:save", "conversations:load"
         expected = self.stale_body if remove else self.bookmark_body if bookmark else self.clear_body
         if newer:
             expected = self.newer_body
         receipt = self.stale_receipt if remove else self.clear_receipt
+        if renamed:
+            expected, receipt = self.renamed_body, self.renamed_receipt
         self.assertEqual(self.history_body, expected)
         with editor.reopen() as replay, patch("os.write", side_effect=AssertionError("replay wrote history")):
-            self.assertEqual(replay.setup_phase, "history_stale")
-            self.assertEqual(replay.stale_draft, not (bookmark or newer))
+            self.assertEqual(replay.setup_phase, "history_rename_replay" if renamed else "history_stale")
+            self.assertEqual(replay.stale_draft, not (bookmark or newer or renamed))
             self.assertEqual(replay.message_bookmark, bookmark)
             self.assertTrue(replay.replay_read_only)
             self.assertTrue(replay.recovery_pending)
-            self.assertEqual(replay.history_revision, 5 if remove else 4)
+            self.assertEqual(replay.history_revision, 6 if renamed else 5 if remove else 4)
             self.start_live_restart(replay)
             for channel, reply in ((save, receipt), (load, b'{"ok":true,"result":' + expected + b'}')):
                 self.http_request(replay, channel)
@@ -2089,7 +2108,7 @@ class StateGrantTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replay.read_history(target, 32505856)
                 for body in (self.clear_body, self.draft_body, self.stale_body, self.bookmark_body,
-                             self.newer_body, self.fresh_body, self.multiline_body):
+                             self.newer_body, self.fresh_body, self.multiline_body, self.renamed_body):
                     for replace in (False, True):
                         with self.assertRaises(ValueError):
                             replay.write_history(target, body, replace)
@@ -2106,7 +2125,8 @@ class StateGrantTests(unittest.TestCase):
         return replay
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
-                             remove=False, revisions=False, multiline=False, rename=False):
+                             remove=False, revisions=False, multiline=False, rename=False, stale_rename=False):
+        self.stale_rename = stale_rename
         self.thread_rename = rename
         self.multiline_draft = multiline
         self.draft_revisions = revisions
@@ -2131,6 +2151,12 @@ class StateGrantTests(unittest.TestCase):
             editor, saved = self.publish_history_draft(editor, saved, fresh=True)
             if rename:
                 editor, saved = self.publish_history_draft(editor, saved, rename=True)
+            if stale_rename:
+                editor = self.replay_saved_history(editor, renamed=True)
+                current = path.stat()
+                self.assertTrue(os.path.samestat(saved, current))
+                self.assertEqual((current.st_mtime_ns, current.st_ctime_ns), (saved.st_mtime_ns, saved.st_ctime_ns))
+                self.assertEqual(path.read_bytes(), self.renamed_body)
         elif remove:
             editor, saved = self.publish_history_draft(editor, saved, pin=True)
             editor, saved = self.publish_two_saves(editor, saved, remove=True)
