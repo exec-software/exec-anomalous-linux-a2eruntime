@@ -134,6 +134,15 @@ BOOKMARK = bookmark_case()
 UNPIN = replace(STALE, name="unpin", prior=BOOKMARK.record,
                 save=DRAFT_CHECKPOINT.replace(b'"revision":3', b'"revision":4', 1),
                 second_save=BOOKMARK.checkpoint)
+NEWER_SAVE = DRAFT_CHECKPOINT.replace(b"Keep this draft.", b"This is a newer unsent message.")
+NEWER = DraftCase("newer", 4, DRAFT_FILE, NEWER_SAVE,
+                  DRAFT_FILE.replace(b"Keep this draft.", b"This is a newer unsent message.").replace(
+                      b'"revision":3', b'"revision":4', 1),
+                  CLEAR_RECEIPT, NEWER_SAVE.replace(b'"revision":3', b'"revision":4', 1), DRAFT_CHECKPOINT)
+FRESH = replace(STALE, name="fresh", prior=NEWER.record,
+                save=NEWER.checkpoint.replace(b"This is a newer unsent message.", b"Fresh edit after restart."),
+                record=STALE_FILE.replace(b"Keep this draft.", b"Fresh edit after restart."),
+                checkpoint=STALE_CHECKPOINT.replace(b"Keep this draft.", b"Fresh edit after restart."))
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -497,7 +506,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1293,6 +1302,13 @@ class CatalogGateTests(unittest.TestCase):
         self.check_draft_replacement(UNPIN)
         self.check_draft_sessions(UNPIN)
         replay = replace(UNPIN, prior=UNPIN.record, save=BOOKMARK.checkpoint, second_save=None)
+        self.check_draft_sessions(replay, save_mode="history-replay")
+
+    def test_only_the_newer_and_fresh_draft_edits_can_replace_the_record(self):
+        for edit in (NEWER, FRESH):
+            self.check_draft_replacement(edit)
+            self.check_draft_sessions(edit)
+        replay = replace(NEWER, prior=NEWER.record, save=DRAFT_CHECKPOINT, second_save=None)
         self.check_draft_sessions(replay, save_mode="history-replay")
 
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):

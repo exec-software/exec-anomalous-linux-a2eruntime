@@ -15,12 +15,12 @@ if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
     from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                              history_edit_patch, history_patch, unpin_request)
+                              history_edit_patch, history_patch, revised_draft_request, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
     from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                             history_edit_patch, history_patch, unpin_request)
+                             history_edit_patch, history_patch, revised_draft_request, unpin_request)
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -145,7 +145,10 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, bookmark_request())
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
-        elif self._phase in ("history_bookmark", "history_unpin", "history_stale") and self.bridge_call == "conversations:save":
+        elif self._phase in ("history_newer", "history_fresh") and self.slot == 2:
+            self._request = _post(self.port, revised_draft_request(3 if self._phase == "history_newer" else 4))
+        elif (self._phase in ("history_bookmark", "history_unpin", "history_newer", "history_stale")
+              and self.bridge_call == "conversations:save"):
             # Only the removal profile replays a pinned checkpoint.
             pinned = self.state.remove_bookmark
             delayed, _ = checkpoint_exchange(revision=4 if pinned else 3, message_bookmark=pinned)
@@ -300,7 +303,7 @@ class LiveRenderer(Renderer):
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
-                 checkpoint_revision=None, message_bookmark=False):
+                 checkpoint_revision=None, message_bookmark=False, draft_revisions=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -333,13 +336,15 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._layout_sent = False
+        if draft_revisions and checkpoint_revision is None:
+            raise ValueError("draft revisions require a renderer checkpoint")
         if message_bookmark and checkpoint_revision is None:
             raise ValueError("bookmark requires a renderer checkpoint")
         if checkpoint_revision is not None:
             if not history or not self._guest_channels or layout_version != 1:
                 raise ValueError("checkpoint requires a reopened conversation")
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
-                                                   message_bookmark=message_bookmark)
+                                                   message_bookmark=message_bookmark, draft_revisions=draft_revisions)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch

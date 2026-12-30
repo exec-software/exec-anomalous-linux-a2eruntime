@@ -82,7 +82,7 @@ def check_session(renderer, policy, asset):
 def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False,
                lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False,
                renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
-               preserve_clear=False, message_bookmark=False, remove_bookmark=False):
+               preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -110,8 +110,8 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     message_bookmark = message_bookmark or remove_bookmark
-    require(not (message_bookmark and clear_draft), "bookmark and clear are separate profiles")
-    conversation_draft = conversation_draft or clear_draft or message_bookmark
+    require(sum((message_bookmark, clear_draft, draft_revisions)) <= 1, "mixed conversation profiles")
+    conversation_draft = conversation_draft or clear_draft or message_bookmark or draft_revisions
     renderer_checkpoint = renderer_checkpoint or conversation_draft
     conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
@@ -214,14 +214,31 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
             reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
         )
-    if stale_draft or message_bookmark:
+    if draft_revisions:
+        expected["history_newer"] = dict(
+            expected["history_draft"], base_revision=3, save=["conversations:save"] * 2,
+            draft={"text": "This is a newer unsent message.", "attachments": []},
+            body_sha256="cf849d576929d09309b22b10a4efe81ccfabddf1e8bc4bb16bab978374e21047",
+            delayed_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+        )
+        expected["history_fresh"] = dict(
+            expected["history_draft"], base_revision=4,
+            draft={"text": "Fresh edit after restart.", "attachments": []},
+            body_sha256="f43646c792466eadf0976ac76a37be9091497fbccb276d5426d0f7b024b729ea",
+        )
+        expected["checkpoint"].update(
+            revision=5,
+            body_sha256="a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f",
+            reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
+        )
+    if stale_draft or message_bookmark or draft_revisions:
         expected["history_stale"] = {
             "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
             "member": min(members), "base_revision": 3, "current_revision": 4, "thread_revision": 2,
             "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
             "body_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
         }
-        if preserve_clear or message_bookmark:
+        if preserve_clear or message_bookmark or draft_revisions:
             expected["history_stale"]["allow_replace"] = False
     if remove_bookmark:
         expected["history_bookmark"]["save"] = ["conversations:save", "conversations:load"]
@@ -331,7 +348,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 31)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 32)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -552,7 +569,8 @@ def check(bundle, scratch):
                    conversation_restart=revision >= 22, conversation_edit=revision >= 23,
                    renderer_checkpoint=revision >= 24, conversation_draft=revision >= 25,
                    clear_draft=26 <= revision <= 28, stale_draft=revision in (27, 28),
-                   preserve_clear=revision == 28, message_bookmark=revision == 29, remove_bookmark=revision == 30)
+                   preserve_clear=revision == 28, message_bookmark=revision == 29, remove_bookmark=revision == 30,
+                   draft_revisions=revision == 31)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

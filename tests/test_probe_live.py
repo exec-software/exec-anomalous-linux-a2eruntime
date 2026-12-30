@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
-from a2e.probe_state import bookmark_request, checkpoint_exchange, clear_request, draft_request, unpin_request
+from a2e.probe_state import (bookmark_request, checkpoint_exchange, clear_request, draft_request,
+                             revised_draft_request, unpin_request)
 from test_probe_renderer import request, setup_request
 
 
@@ -274,6 +275,15 @@ class LiveTests(unittest.TestCase):
         self.assertEqual((len(body), len(pinned)), (369, 516))
         self.check_two_saves("history_unpin", body, pinned)
 
+    def test_newer_draft_then_the_unchanged_revision_three_checkpoint(self):
+        old = checkpoint_exchange(revision=3)[0]
+        newer = revised_draft_request(3)
+        self.assertEqual(newer, old.replace(b"Keep this draft.", b"This is a newer unsent message."))
+        self.check_two_saves("history_newer", newer, old)
+        for base in (2, 3.0, 5, True):
+            with self.assertRaises(ValueError):
+                revised_draft_request(base)
+
     def check_two_saves(self, phase, first, second):
         save = "conversations:save"
         plan = dict(member=SCRIPT, save=[save, save])
@@ -304,16 +314,28 @@ class LiveTests(unittest.TestCase):
                 client.close()
 
     def test_delayed_save_replays_revision_three_then_loads_the_restored_revision_five(self):
-        save, load = "conversations:save", "conversations:load"
-        plan = dict(member=SCRIPT, save=[save, load])
         body = checkpoint_exchange(revision=3)[0]
         receipt = b'{"revision":5,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
         snapshot = dict(json.loads(body)["args"][0], version=1, revision=5)
         data = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
         self.assertEqual(sha256(data).hexdigest(), "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed")
+        self.check_save_then_load("history_stale", body, receipt, data)
+
+    def test_fresh_edit_returns_the_new_receipt_then_the_full_document(self):
+        body = revised_draft_request(4)
+        checkpoint, reply = checkpoint_exchange(revision=5, draft_revisions=True)
+        self.assertEqual(body, checkpoint.replace(b'"revision":5', b'"revision":4', 1))
+        snapshot = dict(json.loads(checkpoint)["args"][0], version=1)
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(sha256(data).hexdigest(), "8b719e0573075997ca2f3867e67efadc54f660a8808675e21b428720b75e27ba")
+        self.check_save_then_load("history_fresh", body, reply[len(b'{"ok":true,"result":'):-1], data)
+
+    def check_save_then_load(self, phase, body, receipt, data):
+        save, load = "conversations:save", "conversations:load"
+        plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
         for wrong in (None, save, load):
-            state = Mock(setup_phase="history_stale", readback={}, remove_bookmark=False)
+            state = Mock(setup_phase=phase, readback={}, remove_bookmark=False)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -654,11 +676,21 @@ class LiveTests(unittest.TestCase):
             with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
                 checkpoint_exchange(revision=rev)
 
-    def check_renderer_checkpoint(self, revision, *, bookmark=False):
+    def test_reopened_fresh_draft_requires_the_correct_text_at_revision_five(self):
+        for rev, flag in ((3, True), (4, True), (5, 1)):
+            with self.assertRaisesRegex(ValueError, "fresh draft checkpoint"):
+                checkpoint_exchange(revision=rev, draft_revisions=flag)
+        self.check_renderer_checkpoint(5, revised=True)
+
+    def check_renderer_checkpoint(self, revision, *, bookmark=False, revised=False):
         name = "conversations:save"
-        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark)
-        self.assertEqual((len(body), len(reply)), (516 if bookmark else 369 if revision in (3, 5) else 316, 99))
-        if bookmark:
+        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark, draft_revisions=revised)
+        size = 378 if revised else 516 if bookmark else 369 if revision in (3, 5) else 316
+        self.assertEqual((len(body), len(reply)), (size, 99))
+        if revised:
+            self.assertEqual(sha256(body).hexdigest(), "a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f")
+            self.assertEqual(reply, checkpoint_exchange(revision=5)[1])
+        elif bookmark:
             self.assertEqual(sha256(body).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
             self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
             self.assertEqual(json.loads(body)["args"][0], dict(json.loads(bookmark_request())["args"][0], revision=4))
@@ -702,7 +734,7 @@ class LiveTests(unittest.TestCase):
         def renderer(loaded):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
                                 restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded,
-                                message_bookmark=bookmark)
+                                message_bookmark=bookmark, draft_revisions=revised)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
@@ -732,7 +764,11 @@ class LiveTests(unittest.TestCase):
                 for invalid in (bookmark_request(), reordered, body.replace(b"pin-note-1", b"pin-note-2"),
                                 body.replace(b"Ada", b"Eve"), body.replace(b"this draft.", b"that draft.")):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
-            if revision in (3, 5):
+            if revised:
+                for invalid in (checkpoint_exchange(revision=5)[0], revised_draft_request(4),
+                                body.replace(b"Fresh edit", b"Older edit"), body.replace(b'[]}}', b'[1]}}')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+            elif revision in (3, 5):
                 for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
                                 body.replace(f'"revision":{revision}'.encode(), b'"revision":2')):
                     self.assertEqual(setup_request(server, invalid)[0], 403)

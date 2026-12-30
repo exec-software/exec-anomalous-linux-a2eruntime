@@ -223,7 +223,8 @@ class StateGrantTests(unittest.TestCase):
             stale_draft=getattr(self, "stale_draft", False),
             preserve_clear=getattr(self, "preserve_clear", False),
             message_bookmark=getattr(self, "message_bookmark", False),
-            remove_bookmark=getattr(self, "remove_bookmark", False)))
+            remove_bookmark=getattr(self, "remove_bookmark", False),
+            draft_revisions=getattr(self, "draft_revisions", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1739,6 +1740,17 @@ class StateGrantTests(unittest.TestCase):
     def test_removal_survives_both_pinned_replays_load_and_restored_webview(self):
         self.check_edited_history(checkpoint=True, draft=True, bookmark=True, remove=True)
 
+    def test_only_an_edit_based_on_the_recovered_newer_draft_advances_the_store(self):
+        self.check_edited_history(checkpoint=True, draft=True, revisions=True)
+
+    def test_draft_revisions_are_separate_from_clear_and_bookmark_profiles(self):
+        for flags in (dict(clear_draft=True), dict(stale_draft=True), dict(preserve_clear=True),
+                      dict(message_bookmark=True), dict(message_bookmark=True, remove_bookmark=True)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "draft revisions"):
+                StateGrant(self.parent, "live", draft_revisions=True, **flags)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "live", draft_revisions=1)
+
     def test_removal_needs_a_bookmark_and_a_boolean_flag(self):
         for flags in (dict(remove_bookmark=True), dict(message_bookmark=True, remove_bookmark=1)):
             with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "bookmark removal"):
@@ -1807,7 +1819,11 @@ class StateGrantTests(unittest.TestCase):
     stale_body = draft_body.replace(b'"revision":3', b'"revision":5', 1)
     stale_receipt = draft_receipt.replace(b'"revision":3', b'"revision":5', 1)
 
-    def publish_history_draft(self, editor, prior, *, stale=False, pin=False):
+    newer_body = draft_body.replace(b'"revision":3', b'"revision":4', 1).replace(
+        b"Keep this draft.", b"This is a newer unsent message.")
+    fresh_body = stale_body.replace(b"Keep this draft.", b"Fresh edit after restart.")
+
+    def publish_history_draft(self, editor, prior, *, stale=False, pin=False, fresh=False):
         path = self.state / "conversations.json"
         target = self.history_file
         body = self.stale_body if stale else self.draft_body
@@ -1816,12 +1832,14 @@ class StateGrantTests(unittest.TestCase):
         wrong_generation = self.draft_body if stale else self.stale_body
         if pin:
             previous, body, receipt = self.draft_body, self.bookmark_body, self.clear_receipt
+        if fresh:
+            previous, body, receipt = self.newer_body, self.fresh_body, self.stale_receipt
         self.assertEqual(self.history_body, previous)
         save, load = "conversations:save", "conversations:load"
         with editor.reopen() as writer:
-            self.assertEqual(writer.setup_phase, "history_bookmark" if pin else
+            self.assertEqual(writer.setup_phase, "history_fresh" if fresh else "history_bookmark" if pin else
                              "history_stale" if stale else "history_draft")
-            self.assertEqual(writer.history_revision, 4 if pin else 5 if stale else 3)
+            self.assertEqual(writer.history_revision, 4 if pin else 5 if stale or fresh else 3)
             self.assertFalse(writer.checkpoint)
             self.assertTrue(writer.recovery_pending)
             self.start_live_restart(writer)
@@ -1832,12 +1850,12 @@ class StateGrantTests(unittest.TestCase):
                 writer.history_response(save)
             with self.assertRaises(ValueError):
                 writer.history_evidence()
-            # Only the store revision advances. The original thread, its
-            # message and the exact unsent draft must remain intact.
+            # The original thread and its message must remain intact.
+            text = b"Fresh edit after restart." if fresh else b"Keep this draft."
             for name, data, replace in ((target, body, False), (target, body, 1), (target, bytearray(body), True),
                                         (target, previous, True), (target, wrong_generation, True),
                                         (target, body + b" ", True),
-                                        (target, body.replace(b"Keep this draft.", b"Send this draft."), True),
+                                        (target, body.replace(text, b"Send this draft."), True),
                                         (target, body.replace(b"Keep this note", b"Drop this note"), True),
                                         (target, body.replace(b'"revision":2', b'"revision":3'), True),
                                         (target, body.replace(b'"attachments":[]', b'"attachments":[1]'), True),
@@ -1875,7 +1893,7 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                self.assertEqual(self.history, dict(value=json.loads(body), bytes=476 if pin else 329, mode=0o600,
+                self.assertEqual(self.history, dict(value=json.loads(body), bytes=476 if pin else 338 if fresh else 329, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         self.history_body = body
         return writer, saved
@@ -1889,16 +1907,18 @@ class StateGrantTests(unittest.TestCase):
         b'"pinned":[{"createdAt":1700000000002,"id":"pin-note-1","messageId":"note-1",'
         b'"snippet":"Keep this note after restart.","sourceName":"Ada","threadId":"desk-1"}],"revision":4')
 
-    def publish_two_saves(self, editor, prior, *, bookmark=False, remove=False):
+    def publish_two_saves(self, editor, prior, *, bookmark=False, remove=False, newer=False):
         path = self.state / "conversations.json"
         target, body = self.history_file, self.bookmark_body if bookmark else self.clear_body
         old = self.bookmark_body if remove else self.draft_body
         receipt = self.stale_receipt if remove else self.clear_receipt
         if remove:
             body = self.stale_body
+        if newer:
+            body = self.newer_body
         save = "conversations:save"
         with editor.reopen() as writer:
-            self.assertEqual(writer.setup_phase, "history_unpin" if remove else
+            self.assertEqual(writer.setup_phase, "history_newer" if newer else "history_unpin" if remove else
                              "history_bookmark" if bookmark else "history_clear")
             self.assertEqual(writer.history_revision, 5 if remove else 4)
             self.assertFalse(writer.checkpoint)
@@ -1963,20 +1983,22 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                size = 329 if remove else 476 if bookmark else 276
+                size = 344 if newer else 329 if remove else 476 if bookmark else 276
                 self.assertEqual(self.history, dict(value=json.loads(body), bytes=size, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         return writer, saved
 
-    def replay_saved_history(self, editor, *, bookmark=False, remove=False):
+    def replay_saved_history(self, editor, *, bookmark=False, remove=False, newer=False):
         target = self.history_file
         save, load = "conversations:save", "conversations:load"
         expected = self.stale_body if remove else self.bookmark_body if bookmark else self.clear_body
+        if newer:
+            expected = self.newer_body
         receipt = self.stale_receipt if remove else self.clear_receipt
         self.assertEqual(self.history_body, expected)
         with editor.reopen() as replay, patch("os.write", side_effect=AssertionError("replay wrote history")):
             self.assertEqual(replay.setup_phase, "history_stale")
-            self.assertEqual(replay.stale_draft, not bookmark)
+            self.assertEqual(replay.stale_draft, not (bookmark or newer))
             self.assertEqual(replay.message_bookmark, bookmark)
             self.assertTrue(replay.replay_read_only)
             self.assertTrue(replay.recovery_pending)
@@ -1996,7 +2018,8 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(replay.read_history(target, 32505856), expected)
                 with self.assertRaises(ValueError):
                     replay.read_history(target, 32505856)
-                for body in (self.clear_body, self.draft_body, self.stale_body, self.bookmark_body):
+                for body in (self.clear_body, self.draft_body, self.stale_body, self.bookmark_body,
+                             self.newer_body, self.fresh_body):
                     for replace in (False, True):
                         with self.assertRaises(ValueError):
                             replay.write_history(target, body, replace)
@@ -2013,7 +2036,8 @@ class StateGrantTests(unittest.TestCase):
         return replay
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
-                             remove=False):
+                             remove=False, revisions=False):
+        self.draft_revisions = revisions
         self.remove_bookmark = remove
         self.message_bookmark = bookmark
         self.renderer_checkpoint = checkpoint
@@ -2025,7 +2049,14 @@ class StateGrantTests(unittest.TestCase):
         editor, saved = self.finish_history_edit()
         if draft:
             editor, saved = self.publish_history_draft(editor, saved)
-        if remove:
+        if revisions:
+            editor, saved = self.publish_two_saves(editor, saved, newer=True)
+            editor = self.replay_saved_history(editor, newer=True)
+            current = path.stat()
+            self.assertTrue(os.path.samestat(saved, current))
+            self.assertEqual((current.st_mtime_ns, current.st_ctime_ns), (saved.st_mtime_ns, saved.st_ctime_ns))
+            editor, saved = self.publish_history_draft(editor, saved, fresh=True)
+        elif remove:
             editor, saved = self.publish_history_draft(editor, saved, pin=True)
             editor, saved = self.publish_two_saves(editor, saved, remove=True)
         elif clear or bookmark:
@@ -2054,8 +2085,13 @@ class StateGrantTests(unittest.TestCase):
                 wrong_replies.extend((self.stale_receipt, b'{"ok":true,"result":' + self.clear_body + b'}'))
             if preserve:
                 wrong_replies.extend((self.stale_receipt, b'{"ok":true,"result":' + self.stale_body + b'}'))
-            wrong_replies.append(reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear and not stale
-                                 else reply.replace(b"Keep this draft.", b"Send this draft."))
+            if revisions:
+                wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
+                                     for data in (self.newer_body, self.stale_body))
+                wrong_replies.append(reply.replace(b"Fresh edit", b"Older edit"))
+            else:
+                wrong_replies.append(reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear and not stale
+                                     else reply.replace(b"Keep this draft.", b"Send this draft."))
             for wrong in wrong_replies:
                 reader.readback["conversations:load"] = wrong
                 with self.assertRaises(ValueError):

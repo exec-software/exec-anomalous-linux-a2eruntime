@@ -23,6 +23,7 @@ programs feed two launch paths.
 | Keep the draft cleared in the v28 test | The corrected build ignores the same old save | The guest reads the cleared store twice and reopens at revision 4 without another write |
 | Keep a message bookmark in the v29 test | Two delayed saves leave the bookmark and unsent draft intact | The guest publishes revision 4 once and the reopened WebView returns the same saved state |
 | Remove a message bookmark in the v30 test | Two delayed saves leave the bookmark removed and the draft intact | The guest verifies the pinned revision 4 file first, then reopens at revision 5 with only the thread pinned |
+| Replace an unsent draft in the v31 test | Two delayed saves preserve the newer text at revision 4 | A fresh edit advances the store once to revision 5 and the WebView reopens with that text |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -676,6 +677,28 @@ exactly once, at `history_unpin`. It must stay at revision 5 through
 both late saves, the independent read and the final checkpoint. Check
 that `pinned` is empty and the thread pin, note and draft remain intact.
 The 99-byte receipts alone omit the bookmark list.
+
+## Verify that a newer draft survives delayed saves
+
+Use a fresh pair with an Antimatter build that preserves newer drafts.
+Use the same Linux input for packaging and comparison.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --draft-revisions
+python3 -B tests/check_live.py --draft-revisions "$PAIR" > "$PAIR/draft-revisions.json"
+```
+
+The [v31 comparison](docs/adr/0042-draft-revisions.md) saves
+`This is a newer unsent message.` over the original draft. It submits
+the exact v25 WebView save twice, once immediately and once on a new
+server. Both must leave the 344-byte file at revision 4. A client using
+revision 4 can then save `Fresh edit after restart.` The reopened
+WebView must send that text back at revision 5 without another write.
+
+Require both `matches_linux` and `draft_revisions_preserved` to be
+`true`. Compare the 338-byte document and the final WebView request.
+The affected application can also reach revision 5 by restoring the
+old text. Its 99-byte receipt alone cannot distinguish the two results.
 
 ## Execute a function without the Linux VM
 
