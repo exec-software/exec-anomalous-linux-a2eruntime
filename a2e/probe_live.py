@@ -327,7 +327,6 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._layout_sent = False
-        self._checkpoint = None
         if checkpoint_revision is not None:
             if not history or not self._guest_channels or layout_version != 1:
                 raise ValueError("checkpoint requires a reopened conversation")

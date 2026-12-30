@@ -83,7 +83,8 @@ def build_loader(stage, scratch, records, *, vm=False):
         if b"__GNUC__" in macros and b"__clang__" not in macros:
             guest_flags.extend(["-fno-tree-dominator-opts", "-fno-tree-forwprop", "-fno-tree-fre",
                                 "-fno-tree-tail-merge", "-fno-tree-pta", "-fno-delete-null-pointer-checks",
-                                "-fno-if-conversion", "-fno-optimize-sibling-calls", "-fno-shrink-wrap"])
+                                "-fno-if-conversion", "-fno-optimize-sibling-calls", "-fno-shrink-wrap",
+                                "-fno-inline-small-functions"])
     for unit in units:
         run(cc, *flags, *guest_flags, "-c", NATIVE / f"{unit}.c", "-o", f"{unit}.o")
     run("as", "--64", "-o", "entry.o", NATIVE / "entry.S")

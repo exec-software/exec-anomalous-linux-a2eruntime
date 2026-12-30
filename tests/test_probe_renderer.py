@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from a2e.probe_renderer import Renderer
+from a2e.probe_renderer import Renderer, _read
 
 
 INDEX = b'<div id="root"></div><script type="module" src="/assets/app.js"></script>'
@@ -39,6 +39,40 @@ def setup_request(server, body=BRIDGE, **overrides):
 
 
 class RendererTests(unittest.TestCase):
+    def test_only_the_exact_checkpoint_can_use_the_larger_save_allowance(self):
+        host = "127.0.0.1:12345"
+        save = "conversations:save"
+
+        def post(body, expected, *, history=b"{}", channels=(save,)):
+            client = Mock()
+            header = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+            client.recv.side_effect = [header + body[:512], body[512:]]
+            return _read(client, host, SETUP, guest_channels=channels, history=history, checkpoint=expected)
+
+        def checkpoint(size):
+            template = b'{"channel":"conversations:save","args":[{"pinned":[{"title":""}]},"receipt"]}'
+            return template.replace(b'""', b'"' + b'a' * (size - len(template)) + b'"')
+
+        for length in (512, 513, 516, 1024):
+            body = checkpoint(length)
+            with self.subTest(length=length):
+                self.assertEqual(post(body, body), (save, body))
+                with self.assertRaises(ValueError):
+                    post(body.replace(b'aaa', b'bbb', 1), body)
+                with self.assertRaises(ValueError):
+                    post(body, None)
+                with self.assertRaises(ValueError):
+                    post(body, body, history=None)
+                with self.assertRaises(ValueError):
+                    post(body, body, channels=())
+        for body in (checkpoint(1025), BRIDGE.ljust(516)):
+            with self.assertRaises(ValueError):
+                post(body, body, channels=(save, "surface:commit-layout"))
+        with self.assertRaises(ValueError):
+            post(BRIDGE.ljust(513), checkpoint(516))
+        self.assertIsNone(post(BRIDGE.ljust(512), checkpoint(516)))
+
     def test_history_body_and_checkpoint_permission_change_together(self):
         # At the instant sendall hands its last byte to the browser, the
         # browser can already submit a save on a second connection.
