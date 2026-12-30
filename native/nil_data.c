@@ -1,7 +1,7 @@
 /* Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
  * SPDX-License-Identifier: MIT
  * Freestanding subset of nil::data::request for guest initialization.
- * Accept UTF-8 strings and member names with simple JSON escapes.
+ * Accept UTF-8 strings and member names with JSON escapes.
  * Refuse unsupported input, malformed documents and exhausted budgets. */
 #include "nil_data.h"
 
@@ -98,12 +98,44 @@ static int quote_text(Parser *p, Span text) {
         if (!quoted_byte(p, text.p[i])) return 0;
     return put(p, '"');
 }
-static int hex_digit(Parser *p) {
-    int c = peek(p);
-    if (!take(p, c)) return -1;
-    if (c >= '0' && c <= '9') return c - '0';
-    c |= 32;
-    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+/* Decode one UTF-16 code unit after the JSON escape prefix. */
+static int hex4(Parser *p) {
+    unsigned value = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        int c = peek(p);
+        if (!take(p, c)) return -1;
+        if (c >= '0' && c <= '9') c -= '0';
+        else {
+            c |= 32;
+            if (c < 'a' || c > 'f') return -1;
+            c -= 'a' - 10;
+        }
+        value = (value << 4) | c;
+    }
+    return (int)value;
+}
+
+/* Surrogates are legal only as a high/low pair in adjacent escapes.
+ * The result is either a nonzero scalar or a refusal. */
+static int scalar(Parser *p) {
+    int c = hex4(p);
+    if (c < 0xd800 || c > 0xdfff) return c;
+    if (c >= 0xdc00 || !take(p, '\\') || !take(p, 'u')) return -1;
+    int low = hex4(p);
+    if (low < 0xdc00 || low > 0xdfff) return -1;
+    return 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+}
+
+/* Multibyte UTF-8 needs no further JSON quoting in either output mode. */
+static int multibyte(Parser *p, unsigned c) {
+    unsigned shift = c < 0x800 ? 6 : c < 0x10000 ? 12 : 18;
+    unsigned lead = shift == 6 ? 0xc0 : shift == 12 ? 0xe0 : 0xf0;
+    if (!put(p, lead | (c >> shift))) return 0;
+    do {
+        shift -= 6;
+        if (!put(p, 0x80 | ((c >> shift) & 63))) return 0;
+    } while (shift);
+    return 1;
 }
 /* A negative mode extracts the decoded text instead of re-encoding JSON. */
 static int quoted(Parser *p, int key) {
@@ -115,11 +147,12 @@ static int quoted(Parser *p, int key) {
             c = peek(p);
             if (!take(p, c)) return 0;
             if (c == 'u') {
-                /* Only ASCII escapes are supported. A high byte here would
-                 * bypass validation of the original UTF-8 input. */
-                if (!take(p, '0') || !take(p, '0')) return 0;
-                int high = hex_digit(p), low = hex_digit(p);
-                if ((unsigned)high >= 8 || low < 0 || !(c = high * 16 + low)) return 0;
+                c = scalar(p);
+                if (c <= 0) return 0;
+                if (c >= 128) {
+                    if (!multibyte(p, c)) return 0;
+                    continue;
+                }
             } else {
                 static const uint8_t escape[256] = {
                     ['"']='"', ['/']='/', ['\\']='\\', ['b']='\b', ['f']='\f',

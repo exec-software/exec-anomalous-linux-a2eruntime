@@ -25,6 +25,7 @@ programs feed two launch paths.
 | Remove a message bookmark in the v30 test | Two delayed saves leave the bookmark removed and the draft intact | The guest verifies the pinned revision 4 file first, then reopens at revision 5 with only the thread pinned |
 | Replace an unsent draft in the v31 test | Two delayed saves preserve the newer text at revision 4 | A fresh edit advances the store once to revision 5 and the WebView reopens with that text |
 | Reopen a multiline UTF-8 draft in the v32 test | The saved text retains both accent forms, Japanese text, an emoji and a literal backslash | The guest reads the same 364 bytes on restart and verifies the WebView’s revision 5 checkpoint |
+| Decode JSON Unicode escapes in the v33 test | An ASCII-only client sends the v32 draft using Unicode escapes and a surrogate pair | A2E restores the same UTF-8 document and verifies the browser’s original 400-byte checkpoint |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -743,8 +744,24 @@ bytes. They carry different base revisions. Check the 364-byte store
 and 385-byte full load as well. The SDK writes the line feed as
 `\u000a`, while the browser sends `\n`. Both must preserve the
 literal backslash in `C:\notes` and both Unicode accent forms.
-The guest accepts raw UTF-8 here. Non-ASCII `\uXXXX` escapes remain
-outside the supported guest JSON subset.
+This profile requires the original raw UTF-8 edit on the wire.
+
+## Verify JSON Unicode escapes
+
+Use a fresh pair with the same Linux input as v32.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --unicode-escapes
+python3 -B tests/check_live.py --unicode-escapes "$PAIR" > "$PAIR/unicode-escapes.json"
+```
+
+The [v33 client](docs/adr/0044-unicode-escapes.md) sends the same draft
+using JSON Unicode escapes, including `\ud83d\udcdd` for 📝. Require
+`unicode_escapes_preserved` and the three v32 checks above to be
+`true`. The fresh request grows to 422 bytes. The saved file, full load
+and raw UTF-8 WebView checkpoint must still match v32 byte for byte.
+The guest refuses malformed pairs and U+0000. Neither signed profile
+accepts the other profile’s fresh request.
 
 ## Execute a function without the Linux VM
 

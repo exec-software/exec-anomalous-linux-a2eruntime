@@ -118,7 +118,11 @@ class SetupListener(HealthListener):
     live = True
     layout = bridge_call = None
 
-    def __init__(self, reservation, files, state, policy):
+    def __init__(self, reservation, files, state, policy, *, unicode_escapes=False):
+        if type(unicode_escapes) is not bool or (unicode_escapes and
+                (state.setup_phase != "history_fresh" or not state.multiline_draft)):
+            raise ValueError("Unicode escapes require the fresh multiline edit")
+        self._unicode_escapes = unicode_escapes
         self.state = state
         member = policy["member"]
         self._history = state.setup_phase in ("history_save", *HISTORY_EDITS, "history_read")
@@ -147,7 +151,9 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, unpin_request())
         elif self._phase in ("history_newer", "history_fresh") and self.slot == 2:
             base = 3 if self._phase == "history_newer" else 4
-            self._request = _post(self.port, revised_draft_request(base, multiline_draft=self.state.multiline_draft))
+            body = revised_draft_request(base, multiline_draft=self.state.multiline_draft,
+                                         unicode_escapes=self._unicode_escapes)
+            self._request = _post(self.port, body)
         elif (self._phase in ("history_bookmark", "history_unpin", "history_newer", "history_stale")
               and self.bridge_call == "conversations:save"):
             # Only the removal profile replays a pinned checkpoint.

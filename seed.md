@@ -179,8 +179,15 @@ preserves raw UTF-8, the literal path and the line feed through the
 364-byte store, independent load and 400-byte WebView checkpoint.
 The eight-page executable limit and host grants are unchanged.
 
-Next, compare non-ASCII JSON escapes and surrogate pairs with the
-SDK. Keep malformed input refusal and the original byte ceilings.
+[ADR 0044](docs/adr/0044-unicode-escapes.md) covers the same draft
+sent as ASCII JSON in v33. The guest decodes escaped keys and values,
+including valid surrogate pairs. The 422-byte request yields the
+same document, full load and browser checkpoint as v32. Keep the
+24-byte executable headroom in mind when changing the interpreter.
+
+Next, compare a thread rename containing non-ASCII text on both
+paths. Check the compact receipt, thread and store revisions, draft
+preservation and reopened title before broadening the signed profile.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

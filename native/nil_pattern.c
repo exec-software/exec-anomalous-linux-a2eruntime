@@ -79,14 +79,12 @@ static int escape(Pattern *p) {
     if (!ch) return invalid(p, "unfinished escape");
     ++p->pos;
     if (digit(ch)) return invalid(p, "backreferences and octal escapes are not supported");
-    switch (ch) {
-    case 'd': case 'D': case 'w': case 'W': case 's': case 'S': return -1;
-    case 'n': return '\n';
-    case 'r': return '\r';
-    case 't': return '\t';
-    case 'f': return '\f';
-    case 'v': return '\v';
-    case 'x': {
+    static const int8_t escapes[256] = {
+        ['d']=-1, ['D']=-1, ['w']=-1, ['W']=-1, ['s']=-1, ['S']=-1,
+        ['n']='\n', ['r']='\r', ['t']='\t', ['f']='\f', ['v']='\v',
+    };
+    if (escapes[ch]) return escapes[ch];
+    if (ch == 'x') {
         int high = hex(peek(p));
         int low = p->source.n - p->pos >= 2 ? hex(p->source.p[p->pos + 1]) : -1;
         if (high < 0 || low < 0)
@@ -95,10 +93,8 @@ static int escape(Pattern *p) {
         if (!high && !low) return invalid(p, "NUL escapes are not supported");
         return high * 16 + low;
     }
-    default:
-        if (letter(ch)) return invalid(p, "unsupported escape in byte-pattern profile");
-        return ch;
-    }
+    if (letter(ch)) return invalid(p, "unsupported escape in byte-pattern profile");
+    return ch;
 }
 
 static int class_item(Pattern *p) {

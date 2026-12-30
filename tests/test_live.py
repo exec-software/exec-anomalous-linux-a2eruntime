@@ -39,7 +39,9 @@ class LiveLinuxTests(unittest.TestCase):
                               (30, "draft_revisions"), (31, "stale_draft"), (31, "preserve_clear"),
                               (31, "clear_draft"), (31, "message_bookmark"), (31, "remove_bookmark"),
                               (31, "multiline_draft"), (32, "draft_revisions"), (32, "clear_draft"),
-                              (32, "message_bookmark"), (32, "remove_bookmark")):
+                              (32, "message_bookmark"), (32, "remove_bookmark"), (32, "unicode_escapes"),
+                              (33, "draft_revisions"), (33, "multiline_draft"), (33, "clear_draft"),
+                              (33, "message_bookmark"), (33, "remove_bookmark")):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             with self.subTest(version=version, flag=flag), patch.object(live.reliquary, "snapshot", return_value=b""), \
                     patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
@@ -52,10 +54,10 @@ class LiveLinuxTests(unittest.TestCase):
         (bundle / "libexec").mkdir(parents=True)
         (bundle / "antimatter-next.re").touch()
         (bundle / "libexec/reliquary.pub").touch()
-        for version in ("11", "12", "28", "29", "029", "30", "030", "31", "031", "32", "032", "33"):
+        for version in ("11", "12", "28", "29", "029", "30", "030", "31", "031", "32", "032", "33", "033", "34"):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             # A recognized schema must proceed to the independent session policy check.
-            message = "renderer-session" if version in ("12", "28", "29", "30", "31", "32") else "repeat-health"
+            message = "renderer-session" if version in ("12", "28", "29", "30", "31", "32", "33") else "repeat-health"
             with self.subTest(version=version), patch.object(repeat.reliquary, "admit", return_value=({}, report, {})), \
                     self.assertRaisesRegex(ValueError, "package with --" + message):
                 repeat.check(pair, renderer_session=True)
@@ -795,7 +797,7 @@ class LiveWebViewTests(unittest.TestCase):
             with self.subTest(load=value), self.assertRaises(ValueError):
                 verify()
 
-    def test_multiline_desktop_binds_utf8_requests_and_the_exact_saved_newline_encoding(self):
+    def multiline_desktop(self):
         again, verify = self.draft_revision_desktop()
         self.report["linux_probe"]["schema"] = "a2e.linux.probe.v32"
         with self.assertRaisesRegex(ValueError, "wrong signed history_fresh"):
@@ -814,6 +816,13 @@ class LiveWebViewTests(unittest.TestCase):
         bridge = renderer["bridge_sha256"]
         bridge["conversations:load"] = "0353c87b760a514e248a800eabce5b18064cd393ec0d0b34e09a49035d3528ca"
         self.assertEqual(verify()[linux.CHECKPOINT], linux.UNPIN_REPLY)
+        return again, verify
+
+    def test_multiline_desktop_binds_utf8_requests_and_the_exact_saved_newline_encoding(self):
+        again, verify = self.multiline_desktop()
+        fresh, checkpoint = self.policy["history_fresh"], self.policy["checkpoint"]
+        text = fresh["draft"]["text"]
+        history, renderer = again["live_server"]["history"], again["renderer"]
         # The renderer sends a short LF escape. NIL stores a lowercase
         # Unicode escape. Equivalent JSON spellings are not interchangeable.
         wire = linux.MULTILINE_CHECKPOINT_PAYLOAD
@@ -838,6 +847,40 @@ class LiveWebViewTests(unittest.TestCase):
         with patch.dict(renderer, bytes=renderer["bytes"] - 9), self.assertRaisesRegex(ValueError, "transfer counts"):
             verify()
         with patch.dict(self.report["linux_probe"], schema="a2e.linux.probe.v31"), self.assertRaises(ValueError):
+            verify()
+
+    def test_unicode_escape_profile_only_changes_the_scripted_fresh_save_encoding(self):
+        again, verify = self.multiline_desktop()
+        fresh, checkpoint = self.policy["history_fresh"], self.policy["checkpoint"]
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v33"
+        with self.assertRaisesRegex(ValueError, "wrong signed history_fresh"):
+            verify()
+        wire = linux.UNICODE_ESCAPES_PAYLOAD
+        self.assertTrue(wire.isascii())
+        self.assertEqual(len(wire), 422)
+        self.assertEqual(wire, json.dumps(json.loads(linux.MULTILINE_PAYLOAD), ensure_ascii=True,
+                                          separators=(",", ":")).encode())
+        self.assertIn(rb'Caf\u00e9 \u6771\u4eac \ud83d\udcdd\nSave \"cafe\u0301\" in C:\\notes', wire)
+        fresh["body_sha256"] = "0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192"
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.UNPIN_REPLY)
+        with patch.dict(self.report["linux_probe"], schema="a2e.linux.probe.v32"), \
+                self.assertRaisesRegex(ValueError, "wrong signed history_fresh"):
+            verify()
+        for wrong in (wire.replace(rb"\u00e9", rb"\u00E9"), wire.replace(rb"\ud83d\udcdd", "📝".encode()),
+                      wire.replace(rb"\udcdd", b""), wire.replace(rb"e\u0301", rb"\u00e9"),
+                      wire.replace(rb"\nSave", rb"\u000aSave"), linux.MULTILINE_CHECKPOINT_PAYLOAD):
+            with self.subTest(wrong=wrong), patch.dict(fresh, body_sha256=sha256(wrong).hexdigest()), \
+                    self.assertRaisesRegex(ValueError, "wrong signed history_fresh"):
+                verify()
+        encoded_checkpoint = wire.replace(b'"revision":4', b'"revision":5', 1)
+        self.assertEqual(json.loads(encoded_checkpoint), json.loads(linux.MULTILINE_CHECKPOINT_PAYLOAD))
+        with patch.dict(checkpoint, body_sha256=sha256(encoded_checkpoint).hexdigest()), \
+                self.assertRaisesRegex(ValueError, "wrong signed renderer checkpoint"):
+            verify()
+        history = again["live_server"]["history"]
+        encoded_store = json.dumps(history["value"], separators=(",", ":"), sort_keys=True).encode()
+        with patch.dict(history, bytes=len(encoded_store), sha256=sha256(encoded_store).hexdigest()), \
+                self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
             verify()
 
     def test_conversation_and_setup_servers_preserve_the_checkpoint_until_restart(self):
@@ -1110,6 +1153,7 @@ class LiveWebViewTests(unittest.TestCase):
         first, second = self.revision_five_restart(multiline_draft=True)
         plain, reopened = self.revision_five_restart(draft_revisions=True)
         live.check_restart(first, second, multiline_draft=True)
+        live.check_restart(first, second, unicode_escapes=True)
         self.assertEqual(second["renderer"]["bridge_sha256"][linux.CHECKPOINT],
                          reopened["renderer"]["bridge_sha256"][linux.CHECKPOINT])
         for phase in ("history_fresh", "history_read"):
