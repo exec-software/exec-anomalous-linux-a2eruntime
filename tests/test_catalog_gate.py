@@ -130,6 +130,10 @@ def bookmark_case():
 
 
 BOOKMARK = bookmark_case()
+# Revisions and resulting bytes match v27. The prior record and both requests differ.
+UNPIN = replace(STALE, name="unpin", prior=BOOKMARK.record,
+                save=DRAFT_CHECKPOINT.replace(b'"revision":3', b'"revision":4', 1),
+                second_save=BOOKMARK.checkpoint)
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -493,7 +497,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1281,6 +1285,14 @@ class CatalogGateTests(unittest.TestCase):
         self.check_draft_replacement(BOOKMARK)
         self.check_draft_sessions(BOOKMARK)
         replay = replace(BOOKMARK, prior=BOOKMARK.record, save=DRAFT_CHECKPOINT, second_save=None)
+        self.check_draft_sessions(replay, save_mode="history-replay")
+
+    def test_unpin_reads_back_the_bookmark_before_removing_it_and_delaying_the_pinned_save(self):
+        self.check_draft_sessions(replace(BOOKMARK, second_save=None))
+        self.assertEqual(sha256(UNPIN.save).hexdigest(), "0f6380f18550dfe150631d9fa81bbbef3503bc2b35b8a7b576b2c9a809cd5b57")
+        self.check_draft_replacement(UNPIN)
+        self.check_draft_sessions(UNPIN)
+        replay = replace(UNPIN, prior=UNPIN.record, save=BOOKMARK.checkpoint, second_save=None)
         self.check_draft_sessions(replay, save_mode="history-replay")
 
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):

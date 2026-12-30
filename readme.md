@@ -22,6 +22,7 @@ programs feed two launch paths.
 | Replay a stale draft in the v27 diagnostic | An old save restores the deleted draft at revision 5 | The guest reproduces the application bug and the reopened WebView shows the old text |
 | Keep the draft cleared in the v28 test | The corrected build ignores the same old save | The guest reads the cleared store twice and reopens at revision 4 without another write |
 | Keep a message bookmark in the v29 test | Two delayed saves leave the bookmark and unsent draft intact | The guest publishes revision 4 once and the reopened WebView returns the same saved state |
+| Remove a message bookmark in the v30 test | Two delayed saves leave the bookmark removed and the draft intact | The guest verifies the pinned revision 4 file first, then reopens at revision 5 with only the thread pinned |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -654,6 +655,27 @@ the reopened WebView. Check the message bookmark in `pinned`, the
 thread pin in `threads[0].pinnedAt`, the original note at thread
 revision 2 and the unsent text in `drafts`. The compact receipts
 alone cannot establish that the bookmark survived.
+
+## Verify that a removed message bookmark stays removed
+
+Use a fresh pair with the same Linux application as the v29 test.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --remove-bookmark
+python3 -B tests/check_live.py --remove-bookmark "$PAIR" > "$PAIR/unpin.json"
+```
+
+The [v30 comparison](docs/adr/0040-remove-message-bookmark.md) reads
+the pinned conversation at revision 4 before removing the bookmark.
+It then sends the previous WebView’s pinned save to the same server
+and to a new server. The reopened WebView supplies the last save.
+
+Require both `matches_linux` and `message_bookmark_removed` to be
+`true`. The 476-byte pinned conversation must become a 329-byte file
+exactly once, at `history_unpin`. It must stay at revision 5 through
+both late saves, the independent read and the final checkpoint. Check
+that `pinned` is empty and the thread pin, note and draft remain intact.
+The 99-byte receipts alone omit the bookmark list.
 
 ## Execute a function without the Linux VM
 

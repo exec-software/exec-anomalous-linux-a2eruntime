@@ -33,7 +33,8 @@ class LiveLinuxTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for version, flag in ((27, "preserve_clear"), (28, "stale_draft"), (27, "message_bookmark"),
                               (28, "message_bookmark"), (29, "clear_draft"), (29, "stale_draft"),
-                              (29, "preserve_clear")):
+                              (29, "preserve_clear"), (29, "remove_bookmark"), (30, "message_bookmark"),
+                              (30, "stale_draft"), (30, "preserve_clear"), (30, "clear_draft")):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             with self.subTest(version=version), patch.object(live.reliquary, "snapshot", return_value=b""), \
                     patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
@@ -46,10 +47,10 @@ class LiveLinuxTests(unittest.TestCase):
         (bundle / "libexec").mkdir(parents=True)
         (bundle / "antimatter-next.re").touch()
         (bundle / "libexec/reliquary.pub").touch()
-        for version in ("11", "12", "28", "29", "029", "30"):
+        for version in ("11", "12", "28", "29", "029", "30", "030", "31"):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             # A recognized schema must proceed to the independent session policy check.
-            message = "renderer-session" if version in ("12", "28", "29") else "repeat-health"
+            message = "renderer-session" if version in ("12", "28", "29", "30") else "repeat-health"
             with self.subTest(version=version), patch.object(repeat.reliquary, "admit", return_value=({}, report, {})), \
                     self.assertRaisesRegex(ValueError, "package with --" + message):
                 repeat.check(pair, renderer_session=True)
@@ -678,6 +679,51 @@ class LiveWebViewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify()
 
+    def test_removal_binds_pinned_readback_unpin_and_two_identical_delayed_saves(self):
+        again, verify = self.draft_desktop()
+        shared = dict(member=SCRIPT, clients=4, waits=8, request_limit=1024, response_limit=1024,
+                      thread_revision=2, mode="receipt", save=["conversations:save", "conversations:load"])
+        pin = dict(shared, base_revision=3, bookmark=dict(linux.BOOKMARK),
+                   body_sha256="9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        remove = dict(shared, base_revision=4, pinned=[], save=["conversations:save"] * 2,
+                      body_sha256="0f6380f18550dfe150631d9fa81bbbef3503bc2b35b8a7b576b2c9a809cd5b57",
+                      delayed_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+        replay = dict(shared, base_revision=4, current_revision=5, allow_replace=False,
+                      body_sha256=remove["delayed_sha256"])
+        checkpoint = self.policy["checkpoint"] | dict(
+            revision=5, body_sha256="5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e",
+            reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c")
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v30"
+        self.policy.update(history_bookmark=pin, history_unpin=remove, history_stale=replay, checkpoint=checkpoint)
+        data = linux.preference_bytes(linux.UNPIN_HISTORY)
+        again["live_server"]["history"] = dict(bytes=329, mode=0o600, modified_ms=208,
+                                                 value=linux.UNPIN_HISTORY, sha256=sha256(data).hexdigest())
+        bridge = again["renderer"]["bridge_sha256"]
+        bridge["conversations:load"] = sha256(linux.preference_body(linux.UNPIN_HISTORY)).hexdigest()
+        bridge[linux.CHECKPOINT] = checkpoint["reply_sha256"]
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.UNPIN_REPLY)
+        for key, changes in (
+            ("history_bookmark", (dict(save=remove["save"]), dict(delayed_sha256=remove["delayed_sha256"]),
+                                  dict(bookmark=dict(linux.BOOKMARK, messageId="other")))),
+            ("history_unpin", (dict(save=pin["save"]), dict(base_revision=3), dict(pinned=[linux.BOOKMARK]),
+                               dict(body_sha256=checkpoint["body_sha256"]), dict(delayed_sha256=pin["body_sha256"]))),
+            ("history_stale", (dict(base_revision=3), dict(current_revision=4), dict(allow_replace=True),
+                               dict(allow_replace=0), dict(body_sha256=remove["body_sha256"]))),
+            ("checkpoint", (dict(revision=4), dict(body_sha256=remove["body_sha256"]))),
+        ):
+            scope = self.policy.pop(key)
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                verify()
+            for change in changes:
+                self.policy[key] = scope | change
+                with self.subTest(key=key, change=change), self.assertRaises(ValueError):
+                    verify()
+            self.policy[key] = scope
+        for version in (27, 29):
+            self.report["linux_probe"]["schema"] = f"a2e.linux.probe.v{version}"
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                verify()
+
     def test_conversation_and_setup_servers_preserve_the_checkpoint_until_restart(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",
                          path="/state/dimension-settings", value="12:34", error="")
@@ -844,6 +890,63 @@ class LiveWebViewTests(unittest.TestCase):
             missing = {name: row for name, row in first.items() if name != phase}
             with self.subTest(phase=phase), self.assertRaises(ValueError):
                 live.check_restart(missing, second, message_bookmark=True)
+
+    def test_restart_requires_the_pinned_file_before_removal_and_no_later_rewrite(self):
+        directory = dict(operation="file.inspect_verified_rooted_directory",
+                         path="/state/dimension-settings", value="12:34", error="")
+        base = dict(settings={}, layout={}, preferences={})
+        first = dict(anpg=dict(monotonic_ms=[1, 2]), live_server=dict(
+            base, services=[directory], anpg=dict(monotonic_ms=[1, 2])))
+
+        def server(start, replies, value=None):
+            sends = [dict(operation="net.send_some", body_sha256=digest) for digest in replies]
+            run = dict(base, services=[directory, *sends], anpg=dict(monotonic_ms=[start, start + 1]))
+            if value is not None:
+                data = linux.preference_bytes(value)
+                run["history"] = dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
+                                      modified_ms=200 + value["revision"], value=value)
+            return run
+
+        def body(value):
+            return sha256(linux.preference_body(value)).hexdigest()
+
+        receipt = sha256(linux.UNPIN_REPLY).hexdigest()
+        final = body(linux.UNPIN_HISTORY)
+        phases = [
+            ("setup_save", ["user", "setup"], None),
+            ("setup_read", ["user", "setup"], None),
+            ("history_save", ["empty", body(linux.SAVED_HISTORY)], linux.SAVED_HISTORY),
+            ("history_edit", [body(linux.EDITED_HISTORY)] * 2, linux.EDITED_HISTORY),
+            ("history_draft", [sha256(linux.DRAFT_REPLY).hexdigest(), body(linux.DRAFT_HISTORY)], linux.DRAFT_HISTORY),
+            ("history_bookmark", [sha256(linux.CLEAR_REPLY).hexdigest(), body(linux.BOOKMARK_HISTORY)],
+             linux.BOOKMARK_HISTORY),
+            ("history_unpin", [receipt, receipt], linux.UNPIN_HISTORY),
+            ("history_stale", [receipt, final], linux.UNPIN_HISTORY),
+            ("history_read", [final], linux.UNPIN_HISTORY),
+        ]
+        for i, (phase, replies, history) in enumerate(phases):
+            first[phase] = server(4 + 2 * i, ["html", "js", *replies], history)
+        renderer = dict(checkpoint_requests=1, order=[linux.OPEN_LAYOUT, linux.CHECKPOINT],
+                        bridge_sha256={"user:get": "user", "setup:get": "setup", "conversations:load": final,
+                                       linux.CHECKPOINT: receipt})
+        second = dict(renderer=renderer, anpg=dict(monotonic_ms=[22, 24]),
+                      live_server=server(22, ["desk", receipt], linux.UNPIN_HISTORY))
+        live.check_restart(first, second, remove_bookmark=True)
+        for options in ({}, dict(message_bookmark=True), dict(remove_bookmark=True, preserve_clear=True)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                live.check_restart(first, second, **options)
+        for phase in ("history_bookmark", "history_unpin", "history_stale", "history_read"):
+            missing = {key: row for key, row in first.items() if key != phase}
+            with self.subTest(missing=phase), self.assertRaises(ValueError):
+                live.check_restart(missing, second, remove_bookmark=True)
+            run = first[phase]
+            other = "history_unpin" if phase == "history_bookmark" else "history_bookmark"
+            for change in (dict(history=dict(run["history"], modified_ms=206)),
+                           dict(history=first[other]["history"]),
+                           dict(services=run["services"][:-1] + [dict(run["services"][-1], body_sha256="wrong")]),
+                           dict(anpg=dict(monotonic_ms=[4, 5]))):
+                with self.subTest(phase=phase, change=change), self.assertRaises(ValueError):
+                    live.check_restart(first | {phase: run | change}, second, remove_bookmark=True)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

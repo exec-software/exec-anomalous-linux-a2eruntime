@@ -134,7 +134,7 @@ MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + fiel
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
-HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_stale")
+HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin", "history_stale")
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -206,6 +206,12 @@ def clear_request():
 def bookmark_request():
     stored = json.loads(_history_bytes(3))
     stored["pinned"] = [message_bookmark()]
+    return _receipt_request(stored, _drafts())
+
+
+def unpin_request():
+    stored = json.loads(_history_bytes(4, bookmark=True))
+    stored["pinned"] = []
     return _receipt_request(stored, _drafts())
 
 
@@ -438,7 +444,10 @@ def _acquire(directory, create, name=_LOCK):
 class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
-                 preserve_clear=False, message_bookmark=False):
+                 preserve_clear=False, message_bookmark=False, remove_bookmark=False):
+        if type(remove_bookmark) is not bool or (remove_bookmark and not message_bookmark):
+            raise ValueError("bookmark removal requires a bookmark")
+        self.remove_bookmark = remove_bookmark
         if type(message_bookmark) is not bool or (message_bookmark and (clear_draft or stale_draft or preserve_clear)):
             raise ValueError("invalid bookmark and draft scope")
         self.message_bookmark = message_bookmark
@@ -567,7 +576,8 @@ class StateGrant:
                            conversation_restart=self.conversation_restart, conversation_edit=self.conversation_edit,
                            renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft,
                            clear_draft=self.clear_draft, stale_draft=self.stale_draft,
-                           preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark)
+                           preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
+                           remove_bookmark=self.remove_bookmark)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -584,7 +594,8 @@ class StateGrant:
                                  "history_edit": "history_draft" if self.conversation_draft else "history_read",
                                  "history_draft": ("history_bookmark" if self.message_bookmark else
                                                    "history_clear" if self.clear_draft else "history_read"),
-                                 "history_bookmark": "history_stale",
+                                 "history_bookmark": "history_unpin" if self.remove_bookmark else "history_stale",
+                                 "history_unpin": "history_stale",
                                  "history_clear": "history_stale" if self.stale_draft else "history_read",
                                  "history_stale": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
@@ -611,6 +622,8 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not (self.clear_draft or self.message_bookmark):
             return 3
+        if self.remove_bookmark:
+            return 4 if self.setup_phase == "history_bookmark" else 5
         if self.setup_phase == "history_clear" or not self.stale_draft or self.preserve_clear:
             return 4
         return 5
@@ -664,7 +677,9 @@ class StateGrant:
                              "history_edit": ["conversations:save", "conversations:save"],
                              "history_draft": ["conversations:save", "conversations:load"],
                              "history_clear": ["conversations:save", "conversations:save"],
-                             "history_bookmark": ["conversations:save", "conversations:save"],
+                             "history_bookmark": ["conversations:save",
+                                                  "conversations:load" if self.remove_bookmark else "conversations:save"],
+                             "history_unpin": ["conversations:save", "conversations:save"],
                              "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
@@ -1323,8 +1338,9 @@ class StateGrant:
     def history_response(self, channel):
         self._require_relay()
         self._verify_setup()
-        if self.setup_phase in ("history_draft", "history_clear", "history_bookmark", "history_stale"):
-            save = self.setup_phase in ("history_clear", "history_bookmark") or bool(self._surface)
+        if self.setup_phase in ("history_draft", "history_clear", "history_bookmark", "history_unpin", "history_stale"):
+            save = (bool(self._surface) or self.setup_phase in ("history_clear", "history_unpin")
+                    or (self.setup_phase == "history_bookmark" and not self.remove_bookmark))
             expected = "conversations:save" if save else "conversations:load"
             if channel != expected or not self._history or self._history[1] != self._expected_history():
                 raise ValueError("wrong draft turn or generation")
