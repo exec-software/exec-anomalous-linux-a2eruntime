@@ -221,7 +221,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                  message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 unicode_escapes=False):
+                 unicode_escapes=False, thread_rename=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -264,7 +264,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "multiline draft requires signed draft revisions")
     require(type(unicode_escapes) is bool and (not unicode_escapes or multiline_draft),
             "Unicode escapes require a signed multiline draft")
-    version = (33 if unicode_escapes else 32 if multiline_draft else 31 if draft_revisions else
+    require(type(thread_rename) is bool and (not thread_rename or unicode_escapes),
+            "thread rename requires the escaped draft")
+    version = (34 if thread_rename else 33 if unicode_escapes else 32 if multiline_draft else 31 if draft_revisions else
                30 if remove_bookmark else 29 if message_bookmark else
                28 if preserve_clear else 27 if stale_draft else
                26 if clear_draft else 25 if conversation_draft else
@@ -490,6 +492,16 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                              "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e"),
                 reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
             )
+        if thread_rename:
+            rename = dict(policy["live"]["history_fresh"], base_revision=5, title="Café 東京 📝",
+                          body_sha256="5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212")
+            del rename["draft"]
+            policy["live"]["history_rename"] = rename
+            policy["live"]["checkpoint"].update(
+                revision=6,
+                body_sha256="e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f",
+                reply_sha256="782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1",
+            )
     return policy
 
 
@@ -576,14 +588,15 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
                  "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30", "a2e.linux.probe.v31",
-                 "a2e.linux.probe.v32", "a2e.linux.probe.v33"),
+                 "a2e.linux.probe.v32", "a2e.linux.probe.v33", "a2e.linux.probe.v34"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            unicode_escapes = probe["schema"] == "a2e.linux.probe.v33"
+            thread_rename = probe["schema"] == "a2e.linux.probe.v34"
+            unicode_escapes = thread_rename or probe["schema"] == "a2e.linux.probe.v33"
             multiline_draft = unicode_escapes or probe["schema"] == "a2e.linux.probe.v32"
             draft_revisions = multiline_draft or probe["schema"] == "a2e.linux.probe.v31"
             remove_bookmark = probe["schema"] == "a2e.linux.probe.v30"
@@ -648,7 +661,7 @@ def check_roles(report, spans):
                                   clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
                                   message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                   draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                                  unicode_escapes=unicode_escapes)
+                                  unicode_escapes=unicode_escapes, thread_rename=thread_rename)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

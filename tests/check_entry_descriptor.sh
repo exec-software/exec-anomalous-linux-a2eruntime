@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 34)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 35)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,14 +244,15 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
-                        change = "newer" if revision in (31, 32, 33) else "bookmark" if revision in (29, 30) else "clear"
+                        change = "newer" if revision >= 31 else "bookmark" if revision in (29, 30) else "clear"
                         replay_base = 4 if revision == 30 else 3
                         confirm = "conversations:load" if revision == 30 else "conversations:save"
                         for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
                                                              (26, change, 3, confirm),
                                                              (30, "unpin", 4, "conversations:save"),
                                                              (27, "stale", replay_base, "conversations:load"),
-                                                             (31, "fresh", 4, "conversations:load")):
+                                                             (31, "fresh", 4, "conversations:load"),
+                                                             (34, "rename", 5, "conversations:load")):
                             if revision < minimum or (name == "unpin" and revision != 30):
                                 continue
                             turn = policy["live"]["history_" + name]
@@ -270,15 +271,20 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong message bookmark target or sequence")
                             if name in ("newer", "fresh"):
                                 text = "This is a newer unsent message." if name == "newer" else "Fresh edit after restart."
-                                if name == "fresh" and revision in (32, 33):
+                                if name == "fresh" and revision >= 32:
                                     text = "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes"
                                     digest = ("0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192"
-                                              if revision == 33 else
+                                              if revision >= 33 else
                                               "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930")
                                     if turn["body_sha256"] != digest:
                                         raise ValueError("wrong fresh draft encoding")
                                 if turn["draft"] != {"text": text, "attachments": []}:
                                     raise ValueError("wrong draft contents")
+                            if name == "rename" and (
+                                    turn["title"] != "Café 東京 📝" or "draft" in turn or
+                                    turn["body_sha256"] !=
+                                    "5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212"):
+                                raise ValueError("wrong thread rename")
                             if name in ("unpin", "newer") or (name == "bookmark" and revision == 29):
                                 if turn["delayed_sha256"] != policy["live"]["history_stale"]["body_sha256"]:
                                     raise ValueError("wrong delayed save")
@@ -299,13 +305,19 @@ for role in ("server", "desktop"):
                             checkpoint = policy["live"]["checkpoint"]
                             reopen = policy["live"]["layout"]["reopen"]
                             clients = 1 + len(live) + 3
+                            if revision == 34 and (
+                                    checkpoint["body_sha256"] !=
+                                    "e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f" or
+                                    checkpoint["reply_sha256"] !=
+                                    "782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1"):
+                                raise ValueError("wrong renamed checkpoint")
                             if (revision in (32, 33) and checkpoint["body_sha256"] !=
                                     "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"):
                                 raise ValueError("wrong multiline checkpoint encoding")
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
                                     checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4,
-                                                               30: 5, 31: 5, 32: 5, 33: 5}[revision] or
+                                                               30: 5, 31: 5, 32: 5, 33: 5, 34: 6}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -330,7 +342,8 @@ fn main() {
                   "layout-edit-server", "setup-save-server", "setup-read-server",
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
                   "history-clear-server", "history-bookmark-server", "history-unpin-server",
-                  "history-newer-server", "history-stale-server", "history-fresh-server", "checkpoint-server"] {
+                  "history-newer-server", "history-stale-server", "history-fresh-server",
+                  "history-rename-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -355,7 +368,7 @@ fn main() {
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
                                   "history-clear-server" | "history-bookmark-server" | "history-unpin-server" |
                                   "history-newer-server" | "history-stale-server" | "history-fresh-server" |
-                                  "checkpoint-server") {
+                                  "history-rename-server" | "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

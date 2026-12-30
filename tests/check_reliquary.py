@@ -83,7 +83,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
                lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False,
                renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-               multiline_draft=False, unicode_escapes=False):
+               multiline_draft=False, unicode_escapes=False, thread_rename=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -111,6 +111,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     message_bookmark = message_bookmark or remove_bookmark
+    unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     require(sum((message_bookmark, clear_draft, draft_revisions)) <= 1, "mixed conversation profiles")
@@ -241,6 +242,17 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
                              "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930"),
             )
             expected["checkpoint"]["body_sha256"] = "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"
+    if thread_rename:
+        expected["history_rename"] = dict(
+            expected["history_fresh"], base_revision=5, title="Café 東京 📝",
+            body_sha256="5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212",
+        )
+        del expected["history_rename"]["draft"]
+        expected["checkpoint"].update(
+            revision=6,
+            body_sha256="e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f",
+            reply_sha256="782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1",
+        )
     if stale_draft or message_bookmark or draft_revisions:
         expected["history_stale"] = {
             "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
@@ -358,7 +370,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 34)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 35)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -580,7 +592,8 @@ def check(bundle, scratch):
                    renderer_checkpoint=revision >= 24, conversation_draft=revision >= 25,
                    clear_draft=26 <= revision <= 28, stale_draft=revision in (27, 28),
                    preserve_clear=revision == 28, message_bookmark=revision == 29, remove_bookmark=revision == 30,
-                   draft_revisions=revision == 31, multiline_draft=revision == 32, unicode_escapes=revision == 33)
+                   draft_revisions=revision == 31, multiline_draft=revision == 32, unicode_escapes=revision == 33,
+                   thread_rename=revision == 34)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

@@ -136,7 +136,7 @@ MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
 HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
-                 "history_newer", "history_stale", "history_fresh")
+                 "history_newer", "history_stale", "history_fresh", "history_rename")
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -158,6 +158,7 @@ def history_edit_patch(stale):
 
 _REVISED_DRAFTS = {4: "This is a newer unsent message.", 5: "Fresh edit after restart."}
 _MULTILINE_DRAFT = "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes"
+RENAMED_TITLE = "Café 東京 📝"
 
 
 def _revised_text(revision, multiline_draft):
@@ -195,6 +196,13 @@ def history_json(value):
 
 
 def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False):
+    if revision == 6:
+        if not (draft_revisions and multiline_draft) or bookmark:
+            raise ValueError("rename requires the multiline draft")
+        snapshot = json.loads(_history_bytes(5, draft_revisions=True, multiline_draft=True))
+        snapshot["revision"] = 6
+        snapshot["threads"][0].update(revision=3, title=RENAMED_TITLE)
+        return history_json(snapshot)
     if revision:
         snapshot = history_patch()
         snapshot.update(version=1, revision=revision)
@@ -215,7 +223,7 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline
 def _receipt_request(stored, drafts, *, unicode_escapes=False):
     patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned")}
     patch["drafts"] = drafts
-    # Only the v33 scripted edit uses ASCII JSON. The browser always
+    # Only the v33 and v34 scripted draft edit uses ASCII JSON. The browser always
     # checkpoints with UTF-8, even when that edit used a surrogate pair.
     return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
                       ensure_ascii=unicode_escapes, separators=(",", ":")).encode()
@@ -250,17 +258,26 @@ def revised_draft_request(base, *, multiline_draft=False, unicode_escapes=False)
                             unicode_escapes=unicode_escapes)
 
 
+def rename_request():
+    # Reuse the last complete snapshot, changing only the title at store 5 / thread 2.
+    stored = json.loads(_history_bytes(5, draft_revisions=True, multiline_draft=True))
+    stored["threads"][0]["title"] = RENAMED_TITLE
+    return _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]))
+
+
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
-                        multiline_draft=False):
+                        multiline_draft=False, thread_rename=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
-    if type(revision) is not int or revision not in (2, 3, 4, 5):
+    if type(revision) is not int or revision not in (2, 3, 4, 5, 6):
         raise ValueError("unsupported checkpoint revision")
     if type(message_bookmark) is not bool or (message_bookmark and revision != 4):
         raise ValueError("bookmark checkpoint requires revision 4")
-    if type(draft_revisions) is not bool or (draft_revisions and revision != 5):
-        raise ValueError("fresh draft checkpoint requires revision 5")
+    if type(draft_revisions) is not bool or (draft_revisions and revision not in (5, 6)):
+        raise ValueError("fresh draft checkpoint requires revision 5 or 6")
     if type(multiline_draft) is not bool or (multiline_draft and not draft_revisions):
         raise ValueError("multiline checkpoint requires draft revisions")
+    if type(thread_rename) is not bool or thread_rename != (revision == 6) or (thread_rename and not multiline_draft):
+        raise ValueError("renamed checkpoint requires revision 6 and the multiline draft")
     snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
                               multiline_draft=multiline_draft)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
@@ -275,7 +292,7 @@ def _receipt_reply(stored):
     thread, = stored["threads"]
     row = {key: thread[key] for key in ("id", "revision", "title")}
     reply = {"ok": True, "result": {"revision": stored["revision"], "threads": [row]}}
-    return json.dumps(reply, separators=(",", ":")).encode()
+    return json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 def _desk_edits(data):
@@ -486,9 +503,13 @@ class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                 multiline_draft=False):
+                 multiline_draft=False, thread_rename=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
+        if type(thread_rename) is not bool:
+            raise ValueError("invalid thread rename flag")
+        self.thread_rename = thread_rename
+        multiline_draft = multiline_draft or thread_rename
         if type(draft_revisions) is not bool or ((draft_revisions or multiline_draft) and
                 (message_bookmark or clear_draft or stale_draft or preserve_clear)):
             raise ValueError("invalid draft revisions scope")
@@ -627,7 +648,7 @@ class StateGrant:
                            clear_draft=self.clear_draft, stale_draft=self.stale_draft,
                            preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
-                           multiline_draft=self.multiline_draft)
+                           multiline_draft=self.multiline_draft, thread_rename=self.thread_rename)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -650,7 +671,8 @@ class StateGrant:
                                  "history_clear": "history_stale" if self.stale_draft else "history_read",
                                  "history_newer": "history_stale",
                                  "history_stale": "history_fresh" if self.draft_revisions else "history_read",
-                                 "history_fresh": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_fresh": "history_rename" if self.thread_rename else "history_read",
+                                 "history_rename": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -675,6 +697,8 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not (self.clear_draft or self.message_bookmark or self.draft_revisions):
             return 3
+        if self.thread_rename and self.setup_phase in ("history_rename", "history_read", "complete"):
+            return 6
         if self.draft_revisions:
             return 4 if self.setup_phase in ("history_newer", "history_stale") else 5
         if self.remove_bookmark:
@@ -737,6 +761,7 @@ class StateGrant:
                              "history_unpin": ["conversations:save", "conversations:save"],
                              "history_newer": ["conversations:save", "conversations:save"],
                              "history_fresh": ["conversations:save", "conversations:load"],
+                             "history_rename": ["conversations:save", "conversations:load"],
                              "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:

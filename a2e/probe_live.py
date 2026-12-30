@@ -15,12 +15,14 @@ if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
     from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                              history_edit_patch, history_json, history_patch, revised_draft_request, unpin_request)
+                              history_edit_patch, history_json, history_patch, rename_request,
+                              revised_draft_request, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
     from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                             history_edit_patch, history_json, history_patch, revised_draft_request, unpin_request)
+                             history_edit_patch, history_json, history_patch, rename_request,
+                              revised_draft_request, unpin_request)
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -149,6 +151,8 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, bookmark_request())
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
+        elif self._phase == "history_rename" and self.slot == 2:
+            self._request = _post(self.port, rename_request())
         elif self._phase in ("history_newer", "history_fresh") and self.slot == 2:
             base = 3 if self._phase == "history_newer" else 4
             body = revised_draft_request(base, multiline_draft=self.state.multiline_draft,
@@ -310,7 +314,8 @@ class LiveRenderer(Renderer):
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
-                 checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False):
+                 checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False,
+                 thread_rename=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -345,6 +350,8 @@ class LiveRenderer(Renderer):
         self._layout_sent = False
         if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
             raise ValueError("invalid draft revision flags")
+        if type(thread_rename) is not bool or (thread_rename and not multiline_draft):
+            raise ValueError("thread rename requires a multiline draft")
         if multiline_draft and not draft_revisions:
             raise ValueError("multiline draft requires draft revisions")
         if draft_revisions and checkpoint_revision is None:
@@ -356,7 +363,7 @@ class LiveRenderer(Renderer):
                 raise ValueError("checkpoint requires a reopened conversation")
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
                                                    message_bookmark=message_bookmark, draft_revisions=draft_revisions,
-                                                   multiline_draft=multiline_draft)
+                                                   multiline_draft=multiline_draft, thread_rename=thread_rename)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch

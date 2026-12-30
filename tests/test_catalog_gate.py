@@ -153,6 +153,23 @@ MULTILINE = replace(FRESH, name="multiline",
                     checkpoint=FRESH.checkpoint.replace(b'"Fresh edit after restart."', MULTILINE_BROWSER))
 ESCAPED = replace(MULTILINE, name="escaped",
                   save=json.dumps(json.loads(MULTILINE.save), ensure_ascii=True, separators=(",", ":")).encode())
+
+
+def rename_case():
+    # Retain the exact browser and NILData escape spellings of the draft.
+    title = "Café 東京 📝".encode()
+    save = ESCAPED.checkpoint.replace(b"A2E notebook", title)
+
+    def published(raw):
+        return (raw.replace(b"A2E notebook", title)
+                   .replace(b'"revision":5', b'"revision":6')
+                   .replace(b'"revision":2', b'"revision":3'))
+
+    return DraftCase("rename", 6, ESCAPED.record, save, published(ESCAPED.record),
+                     published(ESCAPED.receipt), published(ESCAPED.checkpoint))
+
+
+RENAME = rename_case()
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -516,7 +533,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED, RENAME):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1338,6 +1355,22 @@ class CatalogGateTests(unittest.TestCase):
         self.check_draft_replacement(ESCAPED)
         self.check_draft_sessions(ESCAPED)
 
+    def test_thread_rename_replaces_the_fresh_record_then_reopens_with_unchanged_draft(self):
+        for raw, size, digest in (
+                (RENAME.save, 405, "5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212"),
+                (RENAME.receipt, 104, "782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1"),
+                (RENAME.record, 369, "e9c3eb5e0f6916e754e75386728cfd66cd69c4c338d155a5eaaf7a2755451e6b"),
+                (RENAME.load, 390, "138e536d56b0d992878998561be26b4870e89799598cc91f6755b7ec90f30d01"),
+                (RENAME.checkpoint, 405, "e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f")):
+            self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+        body, replies = health_program(draft_turns("history-edit", ESCAPED))
+        fresh = self.invoke([*body, op("LOAD_LOCAL", "record")], *replies, mode="history-edit",
+                            kind="text", corrupt=choose_slots(0, 1, 2, 3))
+        self.assertEqual(fresh.encode(), RENAME.prior)
+        self.assertEqual(json.loads(fresh)["drafts"], json.loads(RENAME.record)["drafts"])
+        self.check_draft_replacement(RENAME, thread_revision=3)
+        self.check_draft_sessions(RENAME)
+
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
 
@@ -1351,7 +1384,7 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(json.loads(STALE.record)["drafts"], json.loads(DRAFT_FILE)["drafts"])
         self.check_draft_replacement(STALE)
 
-    def check_draft_replacement(self, case):
+    def check_draft_replacement(self, case, *, thread_revision=2):
         events = draft_turns("history-edit", case)
         write_slot = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
         before, replies = health_program(events[:write_slot])
@@ -1365,7 +1398,7 @@ class CatalogGateTests(unittest.TestCase):
                     corrupt=choose_slots(0, 1, 2), failure=15)
         self.assertEqual(events[write_slot + 1][1].payload, case.receipt)
         self.assertEqual(json.loads(case.receipt)["result"]["revision"], case.revision)
-        self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], 2)
+        self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], thread_revision)
         self.assertEqual(events[-3][1].payload, case.receipt if case.second_save else case.load)
         self.assertEqual([row.data for _, row in events if row.target == probe.READ],
                          [case.prior, case.prior, case.record])
@@ -1406,7 +1439,10 @@ class CatalogGateTests(unittest.TestCase):
                                ("history-edit", "multiline_save", MULTILINE.save),
                                ("history-edit", "escaped_save", ESCAPED.save),
                                ("history-read", "multiline_file", MULTILINE.record),
-                               ("checkpoint", "multiline_checkpoint", MULTILINE.checkpoint)):
+                               ("checkpoint", "multiline_checkpoint", MULTILINE.checkpoint),
+                               ("history-edit", "rename_save", RENAME.save),
+                               ("history-read", "rename_file", RENAME.record),
+                               ("checkpoint", "rename_checkpoint", RENAME.checkpoint)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX")]

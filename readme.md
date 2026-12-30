@@ -26,6 +26,7 @@ programs feed two launch paths.
 | Replace an unsent draft in the v31 test | Two delayed saves preserve the newer text at revision 4 | A fresh edit advances the store once to revision 5 and the WebView reopens with that text |
 | Reopen a multiline UTF-8 draft in the v32 test | The saved text retains both accent forms, Japanese text, an emoji and a literal backslash | The guest reads the same 364 bytes on restart and verifies the WebView’s revision 5 checkpoint |
 | Decode JSON Unicode escapes in the v33 test | An ASCII-only client sends the v32 draft using Unicode escapes and a surrogate pair | A2E restores the same UTF-8 document and verifies the browser’s original 400-byte checkpoint |
+| Rename the thread in the v34 test | A title change advances the store to 6 and the thread to 3 | The guest returns the UTF-8 title and the reopened WebView saves the same draft and note without rewriting the file |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -762,6 +763,24 @@ using JSON Unicode escapes, including `\ud83d\udcdd` for 📝. Require
 and raw UTF-8 WebView checkpoint must still match v32 byte for byte.
 The guest refuses malformed pairs and U+0000. Neither signed profile
 accepts the other profile’s fresh request.
+
+## Verify a thread rename
+
+Use a fresh pair with the same Linux input as v33.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --thread-rename
+python3 -B tests/check_live.py --thread-rename "$PAIR" > "$PAIR/thread-rename.json"
+```
+
+The [v34 client](docs/adr/0045-thread-rename.md) finishes the v33 draft
+edit and opens a new server to rename `A2E notebook` to `Café 東京 📝`.
+Require `thread_renamed`, `unicode_escapes_preserved`,
+`multiline_draft_preserved` and `draft_revisions_preserved` to be true.
+The rename and reopened WebView checkpoint each carry 405 bytes.
+The first uses store revision 5 and thread revision 2. The second
+must use revisions 6 and 3 and leave the 369-byte document untouched.
+The title change is scripted. The Linux WebView generates the checkpoint.
 
 ## Execute a function without the Linux VM
 
