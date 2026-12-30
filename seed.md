@@ -161,7 +161,7 @@ bookmark. The corrected server retains the bookmark and unsent draft
 through two delayed saves, a full load, an independent read and the
 reopened WebView. The v28 empty-draft control stays available.
 
-[ADR 0040](docs/adr/0040-remove-message-bookmark.md) covers the reverse
+[ADR 0041](docs/adr/0041-remove-message-bookmark.md) covers the reverse
 case in v30. After reading back a pinned message, remove its bookmark.
 Replay the older pinned checkpoint on two servers. The corrected server
 keeps the same 329-byte revision 5 document through the reopened

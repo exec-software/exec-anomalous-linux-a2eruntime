@@ -1,4 +1,4 @@
-# ADR 0040 — Keep a removed message bookmark out of later saves
+# ADR 0041 — Keep a removed message bookmark out of later saves
 
 ## Problem
 

@@ -665,7 +665,7 @@ python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --remove-bookmark
 python3 -B tests/check_live.py --remove-bookmark "$PAIR" > "$PAIR/unpin.json"
 ```
 
-The [v30 comparison](docs/adr/0040-remove-message-bookmark.md) reads
+The [v30 comparison](docs/adr/0041-remove-message-bookmark.md) reads
 the pinned conversation at revision 4 before removing the bookmark.
 It then sends the previous WebView’s pinned save to the same server
 and to a new server. The reopened WebView supplies the last save.
