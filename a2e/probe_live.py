@@ -14,15 +14,17 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
+    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, bookmark_request, checkpoint_exchange,
+                              clear_request, draft_request,
                               history_edit_patch, history_json, history_patch, rename_request,
-                              revised_draft_request, unpin_request)
+                              revised_draft_request, selection_request, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
+    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, bookmark_request, checkpoint_exchange,
+                             clear_request, draft_request,
                              history_edit_patch, history_json, history_patch, rename_request,
-                              revised_draft_request, unpin_request)
+                             revised_draft_request, selection_request, unpin_request)
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -151,6 +153,8 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, bookmark_request())
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
+        elif self._phase in SELECTION_PHASES and self.slot == 2:
+            self._request = _post(self.port, selection_request(self._phase))
         elif self._phase == "history_rename_replay" and self.slot == 2:
             delayed, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
             self._request = _post(self.port, delayed)
@@ -318,7 +322,7 @@ class LiveRenderer(Renderer):
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
                  checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 thread_rename=False):
+                 thread_rename=False, stale_selection=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -353,6 +357,8 @@ class LiveRenderer(Renderer):
         self._layout_sent = False
         if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
             raise ValueError("invalid draft revision flags")
+        if type(stale_selection) is not bool or (stale_selection and not thread_rename):
+            raise ValueError("selection requires a renamed thread")
         if type(thread_rename) is not bool or (thread_rename and not multiline_draft):
             raise ValueError("thread rename requires a multiline draft")
         if multiline_draft and not draft_revisions:
@@ -366,7 +372,8 @@ class LiveRenderer(Renderer):
                 raise ValueError("checkpoint requires a reopened conversation")
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
                                                    message_bookmark=message_bookmark, draft_revisions=draft_revisions,
-                                                   multiline_draft=multiline_draft, thread_rename=thread_rename)
+                                                   multiline_draft=multiline_draft, thread_rename=thread_rename,
+                                                   stale_selection=stale_selection)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch

@@ -28,6 +28,7 @@ programs feed two launch paths.
 | Decode JSON Unicode escapes in the v33 test | An ASCII-only client sends the v32 draft using Unicode escapes and a surrogate pair | A2E restores the same UTF-8 document and verifies the browser’s original 400-byte checkpoint |
 | Rename the thread in the v34 test | A title change advances the store to 6 and the thread to 3 | The guest returns the UTF-8 title and the reopened WebView saves the same draft and note without rewriting the file |
 | Replay a delayed save in the v35 test | After the rename, a client sends the exact old title and revisions | A read-only guest returns the current title and revisions, then the next server and the WebView reopen the same file |
+| Reopen two chats in the v36 test | After selecting a second chat, four delayed saves try older selections or thread lists | Linux and A2E keep the second chat active, the same order and both notes through restart |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -800,6 +801,29 @@ The guest must return the existing 104-byte receipt for `Café 東京 📝`
 at revisions 6 and 3. It may read the private file but cannot replace
 it. The load, independent restart and reopened WebView must all agree
 on the same 369-byte document.
+
+## Verify selection and order after delayed saves
+
+Use a fresh pair built from an Antimatter edition that preserves the
+current selection and row order when merging older store revisions.
+The two editions and the renderer must come from the same Linux build.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --stale-selection
+python3 -B tests/check_live.py --stale-selection "$PAIR" > "$PAIR/stale-selection.json"
+```
+
+The [v36 comparison](docs/adr/0047-stale-selection.md) keeps the v35
+rename and delayed save. It then creates and selects `Second notebook`
+with one saved note. Look for `matches_linux`, `stale_rename_preserved`
+and `stale_selection_preserved` in the report. All must be true.
+
+Each delayed save runs on its own read-only server. The 159-byte receipt
+lists `desk-2` before `desk-1` at store revision 7. The full load must also
+show `desk-2` active and the original draft on `desk-1`. An independent
+reader and the reopened WebView verify the same 520-byte file. An older
+application can try to replace it on the first replay. The guest then
+stops at `file.write_bytes_durable`. Keep the replay read-only.
 
 ## Execute a function without the Linux VM
 

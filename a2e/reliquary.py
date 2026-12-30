@@ -221,7 +221,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                  message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 unicode_escapes=False, thread_rename=False, stale_rename=False):
+                 unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -268,7 +268,10 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "thread rename requires the escaped draft")
     require(type(stale_rename) is bool and (not stale_rename or thread_rename),
             "stale rename requires the thread rename")
-    version = (35 if stale_rename else 34 if thread_rename else 33 if unicode_escapes else
+    require(type(stale_selection) is bool and (not stale_selection or stale_rename),
+            "stale selection requires the delayed rename")
+    version = (36 if stale_selection else 35 if stale_rename else
+               34 if thread_rename else 33 if unicode_escapes else
                32 if multiline_draft else 31 if draft_revisions else
                30 if remove_bookmark else 29 if message_bookmark else
                28 if preserve_clear else 27 if stale_draft else
@@ -511,6 +514,26 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 body_sha256="e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f",
                 reply_sha256="782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1",
             )
+        if stale_selection:
+            bodies = {
+                "history_select": "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a",
+                "history_selection_replay": "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354",
+                "history_selection_omitted": "c866731d5674006d27b658db573083fd4dabe54476b68e2c29c81d4e816ec00e",
+                "history_selection_only": "b3b6b24dc7fadefb3d8564b641e5de6bae2ef0893eee79faee665077c794e925",
+                "history_selection_ordered": "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb",
+            }
+            for phase, digest in bodies.items():
+                select = phase == "history_select"
+                turn = dict(policy["live"]["history_rename_replay"], base_revision=6 if select else 5,
+                            current_revision=6 if select else 7, allow_replace=select,
+                            active_thread_id="desk-2", body_sha256=digest)
+                del turn["thread_revision"], turn["current_thread_revision"]
+                policy["live"][phase] = turn
+            policy["live"]["checkpoint"].update(
+                revision=7,
+                body_sha256="b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d",
+                reply_sha256="514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4",
+            )
     return policy
 
 
@@ -597,14 +620,16 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
                  "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30", "a2e.linux.probe.v31",
-                 "a2e.linux.probe.v32", "a2e.linux.probe.v33", "a2e.linux.probe.v34", "a2e.linux.probe.v35"),
+                 "a2e.linux.probe.v32", "a2e.linux.probe.v33", "a2e.linux.probe.v34", "a2e.linux.probe.v35",
+                 "a2e.linux.probe.v36"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            stale_rename = probe["schema"] == "a2e.linux.probe.v35"
+            stale_selection = probe["schema"] == "a2e.linux.probe.v36"
+            stale_rename = stale_selection or probe["schema"] == "a2e.linux.probe.v35"
             thread_rename = stale_rename or probe["schema"] == "a2e.linux.probe.v34"
             unicode_escapes = thread_rename or probe["schema"] == "a2e.linux.probe.v33"
             multiline_draft = unicode_escapes or probe["schema"] == "a2e.linux.probe.v32"
@@ -672,7 +697,7 @@ def check_roles(report, spans):
                                   message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                   draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                   unicode_escapes=unicode_escapes, thread_rename=thread_rename,
-                                  stale_rename=stale_rename)
+                                  stale_rename=stale_rename, stale_selection=stale_selection)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

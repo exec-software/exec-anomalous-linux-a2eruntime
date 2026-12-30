@@ -196,9 +196,16 @@ server. It returns the current title and revisions without replacing
 the saved file. An independent reader and the reopened WebView must
 still see the renamed thread and its draft.
 
-Next, compare two threads. Select a second conversation and replay
-a checkpoint saved when only the first thread existed. Track selection
-and ordering separately from thread contents and store revision.
+[ADR 0047](docs/adr/0047-stale-selection.md) adds v36. One save selects
+a second chat with a note, then four delayed clients exercise selection
+and ordering independently. Both paths keep the same 520-byte document
+at revision 7, including the inactive draft. Keep the original v35
+application as a negative control for this comparison.
+
+Next, repeat with an active, saved empty chat. Check the first real
+WebView save as well as the final file. An affected renderer drops the
+active row at revision 8 and restores it in second place at revision 9.
+Keep that renderer case separate from the server's stale-save handling.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

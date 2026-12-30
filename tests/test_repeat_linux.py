@@ -619,7 +619,8 @@ class LinuxRendererTests(unittest.TestCase):
             "history_fresh", "history_read",
         ])
         for mode in ("clear_draft", "stale_draft", "preserve_clear", "message_bookmark", "remove_bookmark"):
-            for flag in ("draft_revisions", "multiline_draft", "unicode_escapes", "thread_rename", "stale_rename"):
+            for flag in ("draft_revisions", "multiline_draft", "unicode_escapes", "thread_rename",
+                         "stale_rename", "stale_selection"):
                 with self.subTest(mode=mode, flag=flag):
                     with self.assertRaisesRegex(ValueError, "different conversation histories"):
                         linux.check_linux(self.root, **{flag: True, mode: True})
@@ -631,6 +632,8 @@ class LinuxRendererTests(unittest.TestCase):
             linux.check_linux(self.root, thread_rename=1)
         with self.assertRaisesRegex(ValueError, "boolean stale rename"):
             linux.check_linux(self.root, stale_rename=1)
+        with self.assertRaisesRegex(ValueError, "boolean stale selection"):
+            linux.check_linux(self.root, stale_selection=1)
 
     def test_multiline_draft_keeps_utf8_and_distinguishes_browser_and_stored_lf(self):
         data = linux.preference_bytes(linux.MULTILINE_HISTORY)
@@ -710,12 +713,38 @@ class LinuxRendererTests(unittest.TestCase):
         self.assertEqual(linux.checkpoint_payload(stale_rename=True), linux.RENAME_CHECKPOINT_PAYLOAD)
         self.check_revision_saves(stale_rename=True)
 
-    def check_revision_saves(self, *, multiline=False, unicode_escapes=False, thread_rename=False, stale_rename=False):
+    def test_delayed_selection_keeps_both_threads_in_order_and_preserves_the_active_one(self):
+        phases = ["history_select", "history_selection_replay", "history_selection_omitted",
+                  "history_selection_only", "history_selection_ordered"]
+        self.assertEqual(list(linux.SELECTION_PAYLOADS), phases)
+        self.assertEqual(list(linux.STALE_SELECTION_PHASES),
+                         [*list(linux.STALE_RENAME_PHASES)[:-1], *phases, "history_read"])
+        for phase in phases:
+            self.assertEqual(linux.STALE_SELECTION_PHASES[phase], ["conversations:save", "conversations:load"])
+        current = linux.history_value(stale_selection=True)
+        self.assertEqual((current["revision"], current["activeThreadId"]), (7, "desk-2"))
+        self.assertEqual([(t["id"], t["revision"]) for t in current["threads"]], [("desk-2", 1), ("desk-1", 3)])
+        self.assertEqual(current["threads"][1:], linux.RENAMED_HISTORY["threads"])
+        self.assertEqual(current["drafts"], linux.RENAMED_HISTORY["drafts"])
+        for value, size, digest in (
+                (linux.preference_bytes(current), 520, "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c"),
+                (linux.preference_body(current), 541, "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab"),
+                (linux.compact_reply(stale_selection=True), 159,
+                 "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4"),
+                (linux.checkpoint_payload(stale_selection=True), 556,
+                 "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d")):
+            self.assertEqual((len(value), sha256(value).hexdigest()), (size, digest))
+        self.check_revision_saves(stale_selection=True)
+
+    def check_revision_saves(self, *, multiline=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
+                             stale_selection=False):
+        stale_rename = stale_rename or stale_selection
         thread_rename = thread_rename or stale_rename
         unicode_escapes = unicode_escapes or thread_rename
         multiline = multiline or unicode_escapes
         mode = dict(multiline_draft=True) if multiline else dict(draft_revisions=True)
-        worker_mode = (dict(stale_rename=True) if stale_rename else dict(thread_rename=True) if thread_rename else
+        worker_mode = (dict(stale_selection=True) if stale_selection else
+                       dict(stale_rename=True) if stale_rename else dict(thread_rename=True) if thread_rename else
                        dict(unicode_escapes=True) if unicode_escapes else mode)
         current = linux.MULTILINE_HISTORY if multiline else linux.FRESH_HISTORY
         edit = (linux.UNICODE_ESCAPES_PAYLOAD if unicode_escapes else
@@ -808,10 +837,34 @@ class LinuxRendererTests(unittest.TestCase):
             checkpoint = (body, linux.RENAME_REPLY, None)
             with self.assertRaises(ValueError):
                 run("restart", (body, linux.UNPIN_REPLY, None))
+        if stale_selection:
+            mode = dict(stale_selection=True)
+            fresh = linux.preference_bytes(linux.SELECTED_HISTORY)
+            final = (load, linux.preference_body(linux.SELECTED_HISTORY), None)
+            for phase, payload in linux.SELECTION_PAYLOADS.items():
+                if phase == "history_select":
+                    with self.assertRaises(ValueError):
+                        run(phase, (payload, linux.SELECTION_REPLY, None))
+                    run(phase, (payload, linux.SELECTION_REPLY, fresh), final)
+                    continue
+                before = linux._snapshot(path), path.stat().st_ctime_ns
+                run(phase, (payload, linux.SELECTION_REPLY, None), final)
+                self.assertEqual((linux._snapshot(path), path.stat().st_ctime_ns), before)
+                with self.assertRaisesRegex(ValueError, "required receipt"):
+                    run(phase, (payload, linux.RENAME_REPLY, None))
+                with self.assertRaisesRegex(ValueError, "changed the conversation"):
+                    run(phase, (payload, linux.SELECTION_REPLY, fresh))
+            body = linux.SELECTION_CHECKPOINT_PAYLOAD
+            checkpoint = (body, linux.SELECTION_REPLY, None)
+            with self.assertRaisesRegex(ValueError, "required receipt"):
+                run("restart", (body, linux.RENAME_REPLY, None))
+            with self.assertRaises(ValueError):
+                linux._history(self.root, stale_rename=True)
         run("history_read", final)
         run("restart", checkpoint)
         record = linux._history(self.root, **mode)
-        check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline, thread_rename=thread_rename)
+        check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline, thread_rename=thread_rename,
+                                   stale_selection=stale_selection)
         with self.assertRaises(ValueError):
             if thread_rename:
                 linux._history(self.root, multiline_draft=True)
@@ -1376,9 +1429,10 @@ class RendererSessionTests(unittest.TestCase):
         checkpoint = (linux.BOOKMARK_CHECKPOINT_PAYLOAD, linux.CLEAR_REPLY)
 
         def compare(phase, *messages, removing=False, revising=False, multiline=False, escaped=False, rename=False,
-                    stale_rename=False):
+                    stale_rename=False, stale_selection=False):
             reopened = phase == "restart"
-            expected_reply = (linux.RENAME_REPLY if rename or stale_rename else
+            expected_reply = (linux.SELECTION_REPLY if stale_selection else
+                              linux.RENAME_REPLY if rename or stale_rename else
                               linux.UNPIN_REPLY if removing or revising else checkpoint[1])
             assets = ({linux.OPEN_LAYOUT: restore[1], linux.CHECKPOINT: expected_reply} if reopened
                       else {member: self.assets[member]})
@@ -1418,7 +1472,7 @@ class RendererSessionTests(unittest.TestCase):
                                          reopen=True, completion=phase, edited_history=True, draft=True,
                                          message_bookmark=not revising, remove_bookmark=removing,
                                          draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
-                                         thread_rename=rename, stale_rename=stale_rename,
+                                         thread_rename=rename, stale_rename=stale_rename, stale_selection=stale_selection,
                                          renderer_checkpoint=reopened, layout=layout)
 
         compare("history_bookmark", post, replay)
@@ -1532,6 +1586,24 @@ class RendererSessionTests(unittest.TestCase):
                          (multiline_checkpoint, renamed_read), (delayed, multiline_read), (renamed_read, delayed)):
             with self.subTest(messages=messages), self.assertRaises(ValueError):
                 compare("history_rename_replay", *messages, revising=True, stale_rename=True)
+
+        selected_read = (load, linux.preference_body(linux.SELECTED_HISTORY))
+        selected_checkpoint = (linux.SELECTION_CHECKPOINT_PAYLOAD, linux.SELECTION_REPLY)
+        for phase, payload in linux.SELECTION_PAYLOADS.items():
+            post = (payload, linux.SELECTION_REPLY)
+            compare(phase, post, selected_read, revising=True, stale_selection=True)
+            wrong = next(other for other in linux.SELECTION_PAYLOADS.values() if other != payload)
+            for messages in (((wrong, linux.SELECTION_REPLY), selected_read),
+                             ((payload, linux.RENAME_REPLY), selected_read), (post, renamed_read),
+                             (selected_read, post), (selected_checkpoint, selected_read)):
+                with self.subTest(phase=phase, messages=messages), self.assertRaises(ValueError):
+                    compare(phase, *messages, revising=True, stale_selection=True)
+        compare("history_read", selected_read, revising=True, stale_selection=True)
+        compare("restart", restore, selected_checkpoint, revising=True, stale_selection=True)
+        with self.assertRaises(ValueError):
+            compare("restart", restore, renamed_checkpoint, revising=True, stale_selection=True)
+        with self.assertRaises(ValueError):
+            compare("restart", restore, selected_checkpoint, revising=True, stale_rename=True)
 
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
@@ -1739,10 +1811,17 @@ class RendererSessionTests(unittest.TestCase):
         revisions = dict(draft=True, draft_revisions=True)
         newer_read = check_repeat.history_events("history_read", "conversations:load", newer_draft=True)
 
-        def check_edit_phase(phase, *, removing=False, revising=False, multiline=False, renaming=False, replaying=False):
+        def check_edit_phase(phase, *, removing=False, revising=False, multiline=False, renaming=False, replaying=False,
+                             selecting=False):
             publishing = phase in ("history_bookmark", "history_unpin", "history_newer",
-                                   "history_fresh", "history_rename")
-            if renaming or replaying:
+                                   "history_fresh", "history_rename", "history_select")
+            if selecting:
+                mode = dict(draft=True, stale_selection=True)
+                phases = linux.STALE_SELECTION_PHASES
+                recovery = check_repeat.history_events("history_read", "conversations:load", thread_rename=True,
+                                                       stale_selection=phase != "history_select")
+                initial, size, previous_edit = 369, 520, "history_select"
+            elif renaming or replaying:
                 mode = dict(draft=True, stale_rename=True) if replaying else dict(draft=True, thread_rename=True)
                 phases = linux.STALE_RENAME_PHASES if replaying else linux.RENAME_PHASES
                 recovery = check_repeat.history_events("history_read", "conversations:load", multiline_draft=True,
@@ -1811,6 +1890,8 @@ class RendererSessionTests(unittest.TestCase):
             check_edit_phase(phase, renaming=True)
         for phase in ("history_rename_replay", "history_read", "restart"):
             check_edit_phase(phase, replaying=True)
+        for phase in (*linux.SELECTION_PAYLOADS, "history_read", "restart"):
+            check_edit_phase(phase, selecting=True)
 
         original = sample_layout()
         edited = linux.edited_layout(original)

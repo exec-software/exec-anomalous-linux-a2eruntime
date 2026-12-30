@@ -135,8 +135,12 @@ MIGRATION_BODY = b"ADKS1\x01" + b"".join(len(field).to_bytes(2, "little") + fiel
 MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
+SELECTION_REPLAYS = ("history_selection_replay", "history_selection_omitted",
+                     "history_selection_only", "history_selection_ordered")
+SELECTION_PHASES = ("history_select", *SELECTION_REPLAYS)
 HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
-                 "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay")
+                 "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay",
+                 *SELECTION_PHASES)
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -195,13 +199,21 @@ def history_json(value):
     return re.sub(rb"\\.", lambda m: controls.get(m[0], m[0]), data)
 
 
+def _second_thread(revision):
+    note = {"content": "A second note.", "id": "note-2", "role": "user"}
+    return dict(id="desk-2", title="Second notebook", messages=[note], createdAt=1700000000002, revision=revision)
+
+
 def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False):
-    if revision == 6:
+    if revision in (6, 7):
         if not (draft_revisions and multiline_draft) or bookmark:
             raise ValueError("rename requires the multiline draft")
         snapshot = json.loads(_history_bytes(5, draft_revisions=True, multiline_draft=True))
-        snapshot["revision"] = 6
+        snapshot["revision"] = revision
         snapshot["threads"][0].update(revision=3, title=RENAMED_TITLE)
+        if revision == 7:
+            snapshot["threads"].insert(0, _second_thread(1))
+            snapshot["activeThreadId"] = "desk-2"
         return history_json(snapshot)
     if revision:
         snapshot = history_patch()
@@ -265,33 +277,61 @@ def rename_request():
     return _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]))
 
 
+def selection_request(phase):
+    """Wire order matters. Only the first request may publish a new generation."""
+    if phase == "history_select":
+        patch = json.loads(_history_bytes(6, draft_revisions=True, multiline_draft=True))
+        patch["threads"].insert(0, _second_thread(0))
+        patch["activeThreadId"] = "desk-2"
+        return _receipt_request(patch, _drafts(patch["drafts"]["desk-1"]["text"]))
+    if phase in ("history_selection_replay", "history_selection_omitted"):
+        old, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+        if phase == "history_selection_replay":
+            return old
+        patch = json.loads(old)["args"][0]
+        del patch["activeThreadId"]
+    elif phase in ("history_selection_only", "history_selection_ordered"):
+        patch = {"revision": 5}
+        if phase == "history_selection_ordered":
+            patch["threads"] = json.loads(_history_bytes(7, draft_revisions=True, multiline_draft=True))["threads"]
+        patch["activeThreadId"] = "desk-1"
+    else:
+        raise ValueError("unknown selection request")
+    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
+                      ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
-                        multiline_draft=False, thread_rename=False):
+                        multiline_draft=False, thread_rename=False, stale_selection=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
-    if type(revision) is not int or revision not in (2, 3, 4, 5, 6):
+    if type(revision) is not int or revision not in (2, 3, 4, 5, 6, 7):
         raise ValueError("unsupported checkpoint revision")
     if type(message_bookmark) is not bool or (message_bookmark and revision != 4):
         raise ValueError("bookmark checkpoint requires revision 4")
-    if type(draft_revisions) is not bool or (draft_revisions and revision not in (5, 6)):
-        raise ValueError("fresh draft checkpoint requires revision 5 or 6")
+    if type(draft_revisions) is not bool or (draft_revisions and revision not in (5, 6, 7)):
+        raise ValueError("fresh draft checkpoint requires revision 5, 6 or 7")
     if type(multiline_draft) is not bool or (multiline_draft and not draft_revisions):
         raise ValueError("multiline checkpoint requires draft revisions")
-    if type(thread_rename) is not bool or thread_rename != (revision == 6) or (thread_rename and not multiline_draft):
-        raise ValueError("renamed checkpoint requires revision 6 and the multiline draft")
+    if type(thread_rename) is not bool or thread_rename != (revision >= 6) or (thread_rename and not multiline_draft):
+        raise ValueError("renamed checkpoint requires revision 6 or 7 and the multiline draft")
+    if type(stale_selection) is not bool or stale_selection != (revision == 7):
+        raise ValueError("selection checkpoint requires revision 7")
     snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
                               multiline_draft=multiline_draft)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
-    # The composer overlays draft fields in text/attachments order.
-    request = _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]) if stored["drafts"] else {})
+    # The composer overlays only the active draft in text/attachments order.
+    drafts = stored["drafts"]
+    if drafts and stored["activeThreadId"] == "desk-1":
+        drafts = _drafts(drafts["desk-1"]["text"])
+    request = _receipt_request(stored, drafts)
     return request, _receipt_reply(stored)
 
 
 def _receipt_reply(stored):
-    thread, = stored["threads"]
-    row = {key: thread[key] for key in ("id", "revision", "title")}
-    reply = {"ok": True, "result": {"revision": stored["revision"], "threads": [row]}}
+    rows = [{key: thread[key] for key in ("id", "revision", "title")} for thread in stored["threads"]]
+    reply = {"ok": True, "result": {"revision": stored["revision"], "threads": rows}}
     return json.dumps(reply, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -503,15 +543,18 @@ class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                 multiline_draft=False, thread_rename=False, stale_rename=False):
+                 multiline_draft=False, thread_rename=False, stale_rename=False, stale_selection=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
         if type(thread_rename) is not bool:
             raise ValueError("invalid thread rename flag")
         if type(stale_rename) is not bool:
             raise ValueError("invalid stale rename flag")
-        self.stale_rename = stale_rename
-        self.thread_rename = thread_rename or stale_rename
+        if type(stale_selection) is not bool:
+            raise ValueError("invalid stale selection flag")
+        self.stale_selection = stale_selection
+        self.stale_rename = stale_rename or stale_selection
+        self.thread_rename = thread_rename or self.stale_rename
         multiline_draft = multiline_draft or self.thread_rename
         if type(draft_revisions) is not bool or ((draft_revisions or multiline_draft) and
                 (message_bookmark or clear_draft or stale_draft or preserve_clear)):
@@ -652,7 +695,7 @@ class StateGrant:
                            preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
                            multiline_draft=self.multiline_draft, thread_rename=self.thread_rename,
-                           stale_rename=self.stale_rename)
+                           stale_rename=self.stale_rename, stale_selection=self.stale_selection)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -677,7 +720,9 @@ class StateGrant:
                                  "history_stale": "history_fresh" if self.draft_revisions else "history_read",
                                  "history_fresh": "history_rename" if self.thread_rename else "history_read",
                                  "history_rename": "history_rename_replay" if self.stale_rename else "history_read",
-                                 "history_rename_replay": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_rename_replay": "history_select" if self.stale_selection else "history_read",
+                                 **dict(zip(SELECTION_PHASES, (*SELECTION_REPLAYS, "history_read"), strict=True)),
+                                 "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -702,6 +747,8 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not (self.clear_draft or self.message_bookmark or self.draft_revisions):
             return 3
+        if self.stale_selection and self.setup_phase in (*SELECTION_PHASES, "history_read", "complete"):
+            return 7
         if self.thread_rename and self.setup_phase in ("history_rename", "history_rename_replay", "history_read", "complete"):
             return 6
         if self.draft_revisions:
@@ -714,7 +761,7 @@ class StateGrant:
 
     @property
     def replay_read_only(self):
-        if self.setup_phase == "history_rename_replay":
+        if self.setup_phase in ("history_rename_replay", *SELECTION_REPLAYS):
             return True
         return self.setup_phase == "history_stale" and (self.preserve_clear or self.message_bookmark or self.draft_revisions)
 
@@ -770,6 +817,7 @@ class StateGrant:
                              "history_fresh": ["conversations:save", "conversations:load"],
                              "history_rename": ["conversations:save", "conversations:load"],
                              "history_rename_replay": ["conversations:save", "conversations:load"],
+                             **{phase: ["conversations:save", "conversations:load"] for phase in SELECTION_PHASES},
                              "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
