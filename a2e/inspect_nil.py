@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Bounded, non-executing inventory of binary NIL v3/v4 executables.
 
-Wire reference: exec-antimatter-next deps/nil at bbf824db5be9ffd44019b76d8ca764a6747ae79a,
+Wire reference: NIL Framework at bbf824db5be9ffd44019b76d8ca764a6747ae79a,
 nilcompiler/src/{nil_contract.hpp,nil_loader.cpp} (parse_structured_binary_nil).
 This checks framing, record shapes and encoded calls. It cannot determine reachability,
 type safety or authority. No program, compiler, provider or dynamic library is loaded.

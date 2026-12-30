@@ -1,4 +1,4 @@
-# ADR 0003 — Execute selected Antimatter functions in ANPG
+# ADR 0004 — Execute selected Antimatter functions in ANPG
 
 2026-12-25 · Local Linux experiment, signed A2E1 profile
 
@@ -18,7 +18,7 @@ startup. Server-only mode has no WebView URL to check.
 ## Execution path
 
 1. The installed verifier checks a retained signed Reliquary as in
-   [ADR 0002](0002-reliquary.md). For a direct call it projects just the
+   [ADR 0003](0003-reliquary.md). For a direct call it projects just the
    pinned ELF, the requested compressed edition and its descriptor into a
    private temporary directory. It never starts a Linux NIL interpreter.
 2. The A2E host checks the loader identity and the selected role's compressed
@@ -71,7 +71,7 @@ of text, numbers and booleans. It bounds ASCII input to 64 KiB, nesting
 to six levels, values to 4,096 and members per object to 16. It sorts keys,
 requires unescaped keys and rejects duplicate keys or unsupported escapes.
 The plain `exec` and `call` paths expose no process, file, network or WebView
-services. [ADR 0004](0004-linux-service-probes.md) describes the explicit
+services. [ADR 0005](0005-linux-service-probes.md) describes the explicit
 Linux supervisor used for isolated startup comparisons.
 
 The 64 MiB arena holds the compressed edition, expanded bytes and interpreter

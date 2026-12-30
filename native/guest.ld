@@ -1,3 +1,5 @@
+/* Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+ * SPDX-License-Identifier: MIT */
 ENTRY(_start)
 SECTIONS {
     . = 0x400000;

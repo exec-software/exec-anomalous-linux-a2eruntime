@@ -16,12 +16,14 @@ trap 'exit 1' HUP INT TERM
 cd "$tmp"
 "$runtime/a2e" unpack "$runtime/antimatter-next.re" verified >/dev/null
 python3 - "$runtime" <<'PY'
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import struct
 
 runtime = Path(sys.argv[1])
 data = Path("verified/share/antimatter")
@@ -30,40 +32,96 @@ env = {"PATH": os.environ["PATH"], "HOME": str(Path.cwd()), "ANTIMATTER_INSTANCE
        "ANTIMATTER_STATE_DIR": "/test/state"}
 
 
-def capture(role, descriptor, fd=None, mode=""):
-    label = f"{mode}-{role}" if mode else role
+def capture(role, descriptor, fd=None, mode="", *, default=None, phase=None):
+    label = f"{phase or mode}-{role}" if mode else role
+    function = "main"
+    if default:
+        label = f"{default}-{role}"
+        function = policy["live"]["profile_function"] if default == "profile" else policy["smoke"]["setup_function"]
     command = [runtime / "bin/a2e-nil"]
     if fd is not None:
         command.extend([f"--{mode}-probe-fd", str(fd)])
-    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, "main"])
+    command.extend(["verified/antimatter-next.an", role, data / (role + ".nil.lz4"), descriptor, function])
     if role == "desktop":
         command.extend(["/test/provider", "http://127.0.0.1:47156/", "--smoke"])
     subprocess.run(["gdb", "--quiet", "-nx", "--batch", "-ex", "set disable-randomization off",
                     "-ex", "set startup-with-shell off", "-ex", "break enter_guest", "-ex", "run",
                     "-ex", f"dump binary memory {label}.wire 0x801000 0x801100",
-                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000a4",
+                    "-ex", f"dump binary memory {label}.active 0x8000a0 0x8000ac",
+                    "-ex", f"dump binary memory {label}.network 0x8000ac 0x8000bc",
+                    "-ex", f"dump binary memory {label}.limits 0x8000c0 0x8000e0",
                     "--args", *command], env=env, pass_fds=() if fd is None else (fd,),
                    check=True, timeout=30, stdout=subprocess.DEVNULL)
     modes = {"": 0, "timed": 2, "loopback": 3, "startup": 4, "catalog": 5, "settings": 6,
-             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11}
-    if int.from_bytes(Path(label + ".active").read_bytes(), "little") != modes[mode]:
-        raise ValueError("wrong probe activation mode")
+             "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
+             "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15,
+             "layout": 15, "layout-reopen": 15, "layout-edit": 15, "setup-save": 15, "setup-read": 15,
+             "history-save": 15, "history-read": 15, "history-edit": 15, "checkpoint": 15, "history-replay": 15}
+    active = modes[mode.removeprefix("wide-")]
+    wide = mode.startswith("wide-") or active >= 12
+    live = {"live": 1, "lambda": 2, "layout": 3, "layout-reopen": 4, "layout-edit": 5,
+            "setup-save": 6, "setup-read": 7, "history-save": 8, "history-read": 9, "history-edit": 10,
+            "checkpoint": 11, "history-replay": 12}.get(mode, 0)
+    expected = active | (int(wide) << 32) | (live << 64)
+    if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
+        raise ValueError(f"wrong probe activation mode for {label}")
+    # Clients, POST mask, maximum receive, mask of POSTs above 256 bytes.
+    network = {"history-save": (4, 0b1100, 1024, 0b1000), "history-read": (3, 0b100, 256, 0),
+               "history-edit": (4, 0b1100, 1024, 0b1100), "history-replay": (4, 0b1100, 1024, 0b0100)}
+    if mode == "checkpoint":
+        gets = len(policy["live"]["members"]) + 1
+        network[mode] = (gets + 3, 0b111 << gets, 1024, 0b100 << gets)
+    if mode in network and struct.unpack("<4I", Path(label + ".network").read_bytes()) != network[mode]:
+        raise ValueError(f"wrong conversation history network limits for {label}")
+    if revision >= 19:
+        limits = (51200 if active == 15 else 10240 if active >= 12 else 8192 if active >= 10 else 4096,
+                  3276800 if active == 15 else 327680 if active >= 12 else 250000,
+                  288 if wide else 256 if active >= 10 else 192,
+                  10240 if live >= 2 else 8192,
+                  32768 if active == 15 else 10240 if active >= 13 else 8192,
+                  (9 if active == 15 else 6 if active == 14 else 1) << 20,
+                  1920 if active == 15 else 192 if active >= 12 else {0: 0, 10: 96, 11: 128}.get(active, 16),
+                  1024 if active == 15 else 256 if active >= 3 else 32)
+        if struct.unpack("<8I", Path(label + ".limits").read_bytes()) != limits:
+            raise ValueError(f"wrong private execution limits for {label}")
+
+
+@contextmanager
+def channel(asset=None, *, session=None):
+    fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+    try:
+        os.ftruncate(fd, 4096 + (2097152 + 4096 if asset or session else 0))
+        if session:
+            table = b"".join(name.encode("ascii").ljust(69, b"\0") for name in ("index.html", *session))
+            table = table.ljust(20 * 69, b"\0") + bytes([1 + len(session)])
+            if os.pwrite(fd, table, 1208) != len(table):
+                raise ValueError("incomplete renderer session names")
+        elif asset:
+            name = asset.encode("ascii") + b"\0"
+            if os.pwrite(fd, name, 1208) != len(name):
+                raise ValueError("incomplete renderer asset name")
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(2, 11)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 30)}.get(policy.get("schema"), 0)
+if policy and not revision:
+    raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
     base = data / (role + ".anpg")
     capture(role, base)
-    if not revision or not policy["operations"][role]:
+    if revision >= 17 and role == "server":
+        for default in ("setup", "profile"):
+            capture(role, base, default=default)
+    if revision < 2 or not policy["operations"][role]:
         continue
     if role == "desktop":
         base = Path("timed-desktop.anpg")
         base.write_bytes(bytes.fromhex(policy["desktop_anpg"]))
-    fd = os.memfd_create("a2e-descriptor", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
-    try:
-        os.ftruncate(fd, 4096)
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+    with channel() as fd:
         capture(role, base, fd, "timed")
         if revision >= 3:
             if role == "server":
@@ -88,18 +146,148 @@ for role in ("server", "desktop"):
                     capture(role, base, fd, "engine")
                 if revision >= 9:
                     suffix = ["regex.search", "net.wait", "net.next_ready"]
-                    if revision == 10:
+                    if revision >= 10:
                         suffix += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                    "net.received", "net.send_some", "net.unwatch", "net.close"]
+                    if revision >= 13:
+                        suffix.append("file.read_rooted_snapshot")
+                    if revision >= 19:
+                        suffix += ["file.create_verified_rooted_file",
+                                   "file.read_verified_rooted_snapshot_with_permissions"]
+                    if revision == 20:
+                        suffix += ["file.rooted_stage_removal_open", "file.rooted_stage_unlink_file"]
+                    if revision >= 21:
+                        suffix += ["file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"]
                     if "movie" not in policy or policy["operations"][role][-len(suffix):] != suffix:
                         raise ValueError("missing movie policy or unexpected server operations")
                     capture(role, base, fd, "movie")
-                    if revision == 10:
+                    if revision >= 10:
                         if "health" not in policy:
                             raise ValueError("missing health policy")
                         capture(role, base, fd, "health")
-    finally:
-        os.close(fd)
+                    if revision >= 11:
+                        capture(role, base, fd, "wide-movie")
+                        capture(role, base, fd, "wide-health")
+                    if revision >= 12:
+                        if "repeat" not in policy:
+                            raise ValueError("missing repeat policy")
+                        capture(role, base, fd, "repeat")
+                    if revision >= 13:
+                        if "index" not in policy:
+                            raise ValueError("missing renderer index policy")
+                        capture(role, base, fd, "index")
+                    if revision >= 14:
+                        members = policy.get("asset", {}).get("members")
+                        if not members:
+                            raise ValueError("missing renderer asset policy")
+                        with channel(members[0]) as asset_fd:
+                            capture(role, base, asset_fd, "asset")
+                    if revision >= 15:
+                        if policy.get("session", {}).get("members") != members:
+                            raise ValueError("wrong renderer session members")
+                        with channel(session=members) as session_fd:
+                            capture(role, base, session_fd, "session")
+                    if revision >= 16:
+                        live = policy.get("live", {}).get("members")
+                        posts = policy["live"].get("guest_bridge", {}).get("channels", [])
+                        expected = ["surface:get", "surface:open-layout"] if revision >= 18 else []
+                        if revision >= 19:
+                            expected.append("surface:commit-layout")
+                        if posts != expected:
+                            raise ValueError("wrong live guest bridge operations")
+                        if (not live or live != sorted(set(live)) or not set(members).issubset(live)
+                                or policy["live"].get("clients") != len(live) + 1 + len(posts)):
+                            raise ValueError("wrong live renderer members")
+                        with channel(session=live) as live_fd:
+                            capture(role, base, live_fd, "live")
+                        if posts:
+                            with channel(session=live) as lambda_fd:
+                                capture(role, base, lambda_fd, "lambda")
+                        if revision >= 19:
+                            with channel(session=live) as layout_fd:
+                                capture(role, base, layout_fd, "layout")
+                            with channel(session=live) as reopen_fd:
+                                capture(role, base, reopen_fd, "layout-reopen")
+                        if revision == 20:
+                            edit = policy["live"]["edit"]
+                            if edit["member"] != live[0] or edit["clients"] != 6 or edit["waits"] != 12:
+                                raise ValueError("wrong layout edit session")
+                            with channel(session=[edit["member"]]) as edit_fd:
+                                capture(role, base, edit_fd, "layout-edit")
+                        if revision >= 21:
+                            completion = policy["live"]["completion"]
+                            if (completion["member"] != live[0] or completion["clients"] != 4 or
+                                    completion["waits"] != 8 or completion["save"] != ["user:set", "setup:complete"] or
+                                    completion["read"] != ["user:get", "setup:get"]):
+                                raise ValueError("wrong setup completion session")
+                            for mode in ("setup-save", "setup-read"):
+                                with channel(session=[completion["member"]]) as setup_fd:
+                                    capture(role, base, setup_fd, mode)
+                        if revision >= 22:
+                            history = policy["live"]["history"]
+                            if (history["member"] != live[0] or history["save_clients"] != 4 or
+                                    history["save_waits"] != 8 or history["read_clients"] != 3 or
+                                    history["read_waits"] != 6 or history["max_bytes"] != 768 or
+                                    history["request_limit"] != 1024 or history["response_limit"] != 1024 or
+                                    history["read_limit"] != 32505856 or
+                                    history["save"] != ["conversations:load", "conversations:save"] or
+                                    history["read"] != ["conversations:load"]):
+                                raise ValueError("wrong conversation history session")
+                            for mode in ("history-save", "history-read"):
+                                with channel(session=[history["member"]]) as history_fd:
+                                    capture(role, base, history_fd, mode)
+                        if revision >= 23:
+                            edit = policy["live"]["history_edit"]
+                            if (edit["member"] != live[0] or edit["clients"] != 4 or edit["waits"] != 8 or
+                                    edit["request_limit"] != 1024 or edit["response_limit"] != 1024 or
+                                    edit["base_revision"] != 1 or edit["save"] != ["conversations:save"] * 2):
+                                raise ValueError("wrong conversation edit session")
+                            with channel(session=[edit["member"]]) as edit_fd:
+                                capture(role, base, edit_fd, "history-edit")
+                        change = "bookmark" if revision == 29 else "clear"
+                        for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
+                                                             (26, change, 3, "conversations:save"),
+                                                             (27, "stale", 3, "conversations:load")):
+                            if revision < minimum:
+                                continue
+                            turn = policy["live"]["history_" + name]
+                            if (turn["member"] != live[0] or turn["clients"] != 4 or turn["waits"] != 8 or
+                                    turn["request_limit"] != 1024 or turn["response_limit"] != 1024 or
+                                    turn["base_revision"] != prior or turn["thread_revision"] != 2 or
+                                    turn["mode"] != "receipt" or turn["save"] != ["conversations:save", second] or
+                                    (name == "clear" and turn["drafts"] != {}) or
+                                    (name == "stale" and turn["current_revision"] != 4)):
+                                raise ValueError(f"wrong conversation {name} session")
+                            if name == "bookmark" and (
+                                    turn["bookmark"]["messageId"] != edit["message"]["id"] or
+                                    turn["bookmark"]["threadId"] != history["thread"]["id"] or
+                                    turn["delayed_sha256"] != policy["live"]["history_stale"]["body_sha256"]):
+                                raise ValueError("wrong message bookmark target or delayed save")
+                            read_only = revision in (28, 29) and name == "stale"
+                            if (read_only and turn.get("allow_replace") is not False or
+                                    not read_only and "allow_replace" in turn):
+                                raise ValueError("wrong delayed save write permission")
+                            mode = "history-replay" if read_only else "history-edit"
+                            with channel(session=[turn["member"]]) as turn_fd:
+                                capture(role, base, turn_fd, mode, phase="history-" + name)
+                            # Replay has its own checked mode and long POST mask.
+                            fields = ("wire", "limits") if read_only else ("wire", "active", "network", "limits")
+                            for field in fields:
+                                if (Path(f"history-{name}-server.{field}").read_bytes() !=
+                                        Path(f"history-edit-server.{field}").read_bytes()):
+                                    raise ValueError(f"changed launch contract for conversation {name}: {field}")
+                        if revision >= 24:
+                            checkpoint = policy["live"]["checkpoint"]
+                            reopen = policy["live"]["layout"]["reopen"]
+                            clients = 1 + len(live) + 3
+                            if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
+                                    checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4}[revision] or
+                                    checkpoint["requests"] != 1 or
+                                    checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
+                                raise ValueError("wrong conversation checkpoint session")
+                            with channel(session=live) as checkpoint_fd:
+                                capture(role, base, checkpoint_fd, "checkpoint")
 PY
 rustc --edition 2024 --crate-name anomalous_native_runtime --crate-type rlib \
     "$kernel/crates/anomalous-native-runtime/src/lib.rs" -o libanomalous_native_runtime.rlib
@@ -109,20 +297,36 @@ use anomalous_native_runtime::{program_descriptor, service};
 fn main() {
     for label in ["server", "desktop", "timed-server", "timed-desktop", "loopback-server", "loopback-desktop",
                   "startup-server", "catalog-server", "settings-server", "relay-server", "relay-pattern-server",
-                  "engine-server", "movie-server", "health-server"] {
+                  "engine-server", "movie-server", "health-server", "wide-movie-server", "wide-health-server",
+                  "repeat-server", "index-server", "asset-server", "session-server", "live-server",
+                  "setup-server", "profile-server", "lambda-server", "layout-server", "layout-reopen-server",
+                  "layout-edit-server", "setup-save-server", "setup-read-server",
+                  "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
+                  "history-clear-server", "history-bookmark-server", "history-stale-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
         let bytes = std::fs::read(&path).unwrap();
         let desc = program_descriptor::decode(&bytes).unwrap();
         let packed = std::fs::metadata(format!("verified/share/antimatter/{role}.nil.lz4")).unwrap().len();
-        let mut args = format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes();
+        let mut args = match label {
+            "setup-server" => b"server\0trace\0antimatter__setup__default_setup\0".to_vec(),
+            "profile-server" => b"server\0trace\0antimatter__preferences__default_profile\0".to_vec(),
+            _ => format!("{role}\0trace\0main\0{}\0/test/renderer\0/test/state\0\0", 47156).into_bytes(),
+        };
         if role == "desktop" {
             args.extend_from_slice(b"/test/provider\0http://127.0.0.1:47156/\0--smoke\0");
         }
         let grants = if matches!(label, "timed-desktop" | "loopback-desktop" | "loopback-server" |
                                   "startup-server" | "catalog-server" | "settings-server" | "relay-server" |
-                                  "relay-pattern-server" | "engine-server" | "movie-server" | "health-server") {
+                                  "relay-pattern-server" | "engine-server" | "movie-server" | "health-server" |
+                                  "wide-movie-server" | "wide-health-server" | "repeat-server" | "index-server" |
+                                  "asset-server" | "session-server" | "live-server" | "lambda-server" |
+                                  "layout-server" | "layout-reopen-server" | "layout-edit-server" |
+                                  "setup-save-server" | "setup-read-server" | "history-save-server" |
+                                  "history-read-server" | "history-edit-server" | "history-draft-server" |
+                                  "history-clear-server" | "history-bookmark-server" | "history-stale-server" |
+                                  "checkpoint-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

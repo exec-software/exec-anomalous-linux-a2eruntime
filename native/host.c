@@ -75,13 +75,14 @@ static void publish(const char *path, const byte *buf, size_t n, int append) {
 #ifdef A2E_VM
 #include "nil_host.h"
 #include "nil_probe.h"
+#include "nil_index.h"
 #include <stdatomic.h>
 #include <time.h>
 
 /* Retain authority and receipts outside all guest mappings. A rewritten
  * descriptor or probe page cannot grant a read or advance its sequence. */
 static volatile sig_atomic_t timed_probe, clock_granted, clock_count, clock_limit;
-static _Atomic int64_t clock_samples[HEALTH_SAMPLES];
+static _Atomic int64_t clock_samples[SESSION_SAMPLES];
 _Static_assert(__atomic_always_lock_free(sizeof(int64_t), 0), "signal-safe clock samples");
 
 static void clock_reply(greg_t *r) {
@@ -193,6 +194,8 @@ static void deliver(void) {
         for (int i = 0; i < clock_count; ++i) {
             int64_t ms = atomic_load_explicit(&clock_samples[i], memory_order_relaxed);
             if (i < CLOCK_SAMPLES) PROBE_PAGE->clocks[i] = ms;
+            else if (clock_limit == SESSION_SAMPLES)
+                ((int64_t *)ASSET_DATA)[i - CLOCK_SAMPLES] = ms;
             else PROBE_PAGE->more_clocks[i - CLOCK_SAMPLES] = ms;
         }
         __atomic_store_n(&PROBE_PAGE->clock_count, (uint32_t)clock_count, __ATOMIC_RELEASE);
@@ -222,8 +225,26 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int health = argc > 2 && !strcmp(argv[1], "--health-probe-fd");
-    int movie = health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
+    int live = argc > 2 && !strcmp(argv[1], "--checkpoint-probe-fd") ? PROBE_CHECKPOINT :
+               argc > 2 && !strcmp(argv[1], "--history-replay-probe-fd") ? PROBE_HISTORY_REPLAY :
+               argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
+               argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
+               argc > 2 && !strcmp(argv[1], "--history-read-probe-fd") ? PROBE_HISTORY_READ :
+               argc > 2 && !strcmp(argv[1], "--setup-save-probe-fd") ? PROBE_SETUP_SAVE :
+               argc > 2 && !strcmp(argv[1], "--setup-read-probe-fd") ? PROBE_SETUP_READ :
+               argc > 2 && !strcmp(argv[1], "--layout-edit-probe-fd") ? PROBE_EDIT :
+               argc > 2 && !strcmp(argv[1], "--layout-reopen-probe-fd") ? PROBE_REOPEN :
+               argc > 2 && !strcmp(argv[1], "--layout-probe-fd") ? PROBE_LAYOUT :
+               argc > 2 && !strcmp(argv[1], "--lambda-probe-fd") ? PROBE_LAMBDA :
+               argc > 2 && !strcmp(argv[1], "--live-probe-fd");
+    int session = live || (argc > 2 && !strcmp(argv[1], "--session-probe-fd"));
+    int asset = session || (argc > 2 && !strcmp(argv[1], "--asset-probe-fd"));
+    int index_probe = argc > 2 && !strcmp(argv[1], "--index-probe-fd");
+    int repeat = argc > 2 && !strcmp(argv[1], "--repeat-probe-fd");
+    int wide_health = asset || index_probe || repeat || (argc > 2 && !strcmp(argv[1], "--wide-health-probe-fd"));
+    int wide_movie = argc > 2 && !strcmp(argv[1], "--wide-movie-probe-fd");
+    int health = wide_health || (argc > 2 && !strcmp(argv[1], "--health-probe-fd"));
+    int movie = wide_movie || health || (argc > 2 && !strcmp(argv[1], "--movie-probe-fd"));
     int engine = movie || (argc > 2 && !strcmp(argv[1], "--engine-probe-fd"));
     int pattern = engine || (argc > 2 && !strcmp(argv[1], "--relay-pattern-probe-fd"));
     int relay = pattern || (argc > 2 && !strcmp(argv[1], "--relay-probe-fd"));
@@ -263,6 +284,7 @@ int main(int argc, char **argv) {
                    VM_RO_BYTES % page == 0 && sizeof program_ro <= VM_RO_BYTES,
                    "interpreter constants outside the arena");
     if (retained + length > VM_RO_BASE - arena) refuse("edition overlaps interpreter constants");
+    if (asset && retained + length > ASSET_BASE - arena) refuse("edition overlaps asset transfer");
 #endif
     read_exact(argv[3], source, retained);
     if (!matches(source, retained, record + 16)) refuse("packed edition identity mismatch");
@@ -303,20 +325,89 @@ int main(int argc, char **argv) {
         int seals = fcntl(probe_fd, F_GET_SEALS);
         int fixed = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
         if (require_true || strcmp(argv[5], "main") || seals < 0 || (seals & fixed) != fixed ||
-            fstat(probe_fd, &info) || info.st_size != page ||
+            fstat(probe_fd, &info) || info.st_size != (off_t)(page + (asset ? ASSET_MAPPING : 0)) ||
             mmap(PROBE_PAGE, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                  probe_fd, 0) != PROBE_PAGE || PROBE_PAGE->state ||
             (timed_probe && PROBE_PAGE->clock_count)) refuse("bad Linux probe channel");
+        if (asset) {
+            /* Validate the private copy used by the guest. Only the live
+             * selector is read from the control page on each request. */
+            memcpy(PROBE_BINDINGS, &PROBE_PAGE->session.bindings, sizeof *PROBE_BINDINGS);
+            unsigned clients = session ? PROBE_BINDINGS->clients : 1;
+            if (session && (clients < 2 || clients > SESSION_CLIENTS ||
+                            (live >= PROBE_EDIT && live != PROBE_CHECKPOINT && clients != 2) ||
+                            memcmp(PROBE_BINDINGS->names[0], "index.html", 11))) refuse("bad renderer session");
+            const char *previous = NULL;
+            for (unsigned i = session ? 1 : 0; i < clients; ++i) {
+                const char *name = (const char *)PROBE_BINDINGS->names[i];
+                size_t n = strnlen(name, ASSET_NAME + 1);
+                if (n <= 7 || n > ASSET_NAME || memcmp(name, "assets/", 7) ||
+                    memchr(name + 7, '/', n - 7) || memchr(name, '\\', n) || strstr(name, "..") ||
+                    (previous && strcmp(previous, name) >= 0)) refuse("bad asset transfer");
+                previous = name;
+            }
+            if (mmap(ASSET_DATA, ASSET_MAPPING, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                     probe_fd, page) != ASSET_DATA) refuse("bad asset transfer");
+        }
         close(probe_fd);
         clock_granted = (launch[6] & 4) != 0;
-        PROBE_ACTIVE = health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
+        PROBE_ACTIVE = session ? PROBE_SESSION : asset ? PROBE_ASSET :
+                       index_probe ? PROBE_INDEX : repeat ? PROBE_REPEAT : health ? PROBE_HEALTH : movie ? PROBE_MOVIE :
                        engine ? PROBE_ENGINE : pattern ? PROBE_RELAY_PATTERN :
                        relay ? PROBE_RELAY : settings ? PROBE_SETTINGS :
                        catalog ? PROBE_CATALOG : startup ? PROBE_STARTUP :
                        loopback ? PROBE_LOOPBACK : timed_probe ? PROBE_TIMED : PROBE_BASIC;
+        PROBE_WIDE_LOCALS = wide_health || wide_movie;
+        PROBE_LIVE = live;
+        unsigned gets = session ? PROBE_BINDINGS->clients : repeat ? 2 : 1;
+        unsigned posts = live == PROBE_EDIT ? EDIT_POSTS :
+                         live == PROBE_LAYOUT || live == PROBE_CHECKPOINT ? SURFACE_POSTS :
+                         live == PROBE_HISTORY_READ ? 1 : live >= PROBE_LAMBDA ? 2 : 0;
+        unsigned post_mask = ((1u << posts) - 1u) << gets;
+        *PROBE_NETWORK = (ProbeNetwork){
+            .clients = gets + posts, .post_mask = post_mask,
+            .receive_limit = posts > 2 ? LAYOUT_REQUEST : posts ? 256 : 128,
+            .long_posts = post_mask & (3u << (gets + 2)),
+            .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
+        };
+        if (live == PROBE_CHECKPOINT) {
+            /* Reopen the full renderer. Only the final POST may carry
+             * the checkpoint body and it must reread the saved history. */
+            PROBE_NETWORK->initial[2] = HISTORY_PENDING;
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_EDIT || live == PROBE_HISTORY_REPLAY) {
+            /* Both calls read the current record. Only an edit may replace
+             * it. Replay pairs a delayed save with a short read-only load. */
+            PROBE_NETWORK->initial[0] = PROBE_NETWORK->initial[1] = HISTORY_PENDING;
+            PROBE_NETWORK->long_posts = live == PROBE_HISTORY_REPLAY ? 1u << gets : post_mask;
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_SAVE) {
+            /* Fresh load needs no snapshot. Its following save alone can
+             * submit a larger bridge request and create conversations.json. */
+            PROBE_NETWORK->initial[1] = STORE_PENDING;
+            PROBE_NETWORK->long_posts = 1u << (gets + 1);
+            PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
+        } else if (live == PROBE_HISTORY_READ) {
+            PROBE_NETWORK->initial[0] = HISTORY_PENDING;
+        } else if (live == PROBE_SETUP_SAVE || live == PROBE_SETUP_READ) {
+            PROBE_NETWORK->initial[0] = live == PROBE_SETUP_SAVE ? STORE_PENDING : STATE_PENDING;
+            PROBE_NETWORK->initial[1] = STATE_PENDING;
+            memcpy(PROBE_BINDINGS->names[2], "user.json", sizeof "user.json");
+            memcpy(PROBE_BINDINGS->names[3], "setup.json", sizeof "setup.json");
+        }
         clock_limit = probe_clock_limit(PROBE_ACTIVE);
         alarm(35); /* A disconnected controller cannot strand the guest. */
     }
+    *PROBE_LIMITS = (ProbeLimits){
+        .calls = session ? 51200 : repeat || asset || index_probe ? 10240 : movie ? 8192 : 4096,
+        .fuel = session ? 3276800 : repeat || asset || index_probe ? 327680 : 250000,
+        .locals = PROBE_WIDE_LOCALS ? WIDE_LOCALS : movie ? 256 : 192,
+        .frame_ops = live >= PROBE_LAMBDA ? NIL_LAMBDA_FRAME_OPS : NIL_MAX_FRAME_OPS,
+        .cells = session ? SESSION_CELLS : asset || index_probe ? 10240 : 8192,
+        .text_bytes = session ? 9u << 20 : asset ? 6u << 20 : 1u << 20,
+        .clocks = clock_limit,
+        .requests = session ? 1024 : loopback ? 256 : 32,
+    };
 #endif
     deliver();
     byte *edition = (byte *)arena + retained;

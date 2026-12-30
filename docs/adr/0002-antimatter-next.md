@@ -1,4 +1,4 @@
-# ADR 0001 — Run the Antimatter Next editions through ANPG on Linux
+# ADR 0002 — Run the Antimatter Next editions through ANPG on Linux
 
 2026-12-25 • Experimental A2E profile for local cross-debugging
 

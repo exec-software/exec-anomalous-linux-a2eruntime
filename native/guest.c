@@ -60,7 +60,8 @@ static int nil_sections(const byte *p, word size) {
     if (size < 16 || number(p, 4) != 0x004c494e) return 0;
     word version = number(p + 4, 4), flags = number(p + 8, 4);
     word count = number(p + 12, 4);
-    if (!((version == 3 && !flags && count == 5) ||
+    /* Declaration annotations change record contents, not the v3 section map. */
+    if (!((version == 3 && (flags == 0 || flags == 2) && count == 5) ||
           (version == 4 && flags == 2 && count == 6))) return 0;
     word end = 16 + 20 * count;
     if (end > size) return 0;
@@ -69,7 +70,7 @@ static int nil_sections(const byte *p, word size) {
         const byte *s = p + 16 + 20 * j;
         word tag = number(s, 4), n = number(s + 12, 8);
         if (!tag || tag > 7 || tag == 6 || (seen & (1u << tag)) ||
-            number(s + 4, 8) != end || n > size - end) return 0;
+            number(s + 4, 8) != end || !n || n > size - end) return 0;
         seen |= 1u << tag;
         end += n;
     }

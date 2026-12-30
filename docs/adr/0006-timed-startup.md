@@ -1,4 +1,4 @@
-# ADR 0005 — Continue signed startup through both clocks
+# ADR 0006 — Continue signed startup through both clocks
 
 ## Decision
 

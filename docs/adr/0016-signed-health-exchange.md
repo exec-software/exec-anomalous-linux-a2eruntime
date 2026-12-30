@@ -1,8 +1,8 @@
-# ADR 0015 — Admit one HTTP exchange in the signed server probe
+# ADR 0016 — Admit one HTTP exchange in the signed server probe
 
 ## Problem
 
-[The private experiment](0014-private-healthz-experiment.md) proved
+[The private experiment](0015-private-healthz-experiment.md) proved
 that Antimatter could answer a client. It used a separate test signer
 and controller. The normal launcher needs an explicit contract for the
 new socket operations, the two ready events and the limits on guest work.

@@ -1,4 +1,4 @@
-# ADR 0002 — An experimental signed Antimatter Reliquary
+# ADR 0003 — An experimental signed Antimatter Reliquary
 
 2026-12-25 · Local A2E experiment
 

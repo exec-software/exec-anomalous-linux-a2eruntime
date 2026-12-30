@@ -1,0 +1,816 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Use real concurrent browser sockets and a scripted guest without a GUI."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from http.client import RemoteDisconnected
+import json
+from queue import Queue
+import socket
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+
+from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
+from a2e.probe_state import bookmark_request, checkpoint_exchange, clear_request, draft_request
+from test_probe_renderer import request, setup_request
+
+
+SCRIPT = "assets/main-12345678.js"
+FONT = "assets/text-abcdefgh.ttf"
+FILES = {"index.html": b"page", SCRIPT: b"alert(1)", FONT: b"\0\xff\x80\0"}
+SETUP = {"showOnStartup": True}
+PROFILE = '{"name":"","pronouns":"","about":"","updatedAt":0}'
+USER_GET = b'{"channel":"user:get","args":[]}'
+
+
+SURFACE = {
+    "surface:get": b'{"ok":true,"result":"lambda"}',
+    "surface:open-layout": b'{"ok":true,"result":{"version":0,"values":{}}}',
+}
+
+
+def query(name):
+    return json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+
+
+def start(listener):
+    handle, _ = listener.listen("127.0.0.1", listener.port, 512)
+    listener.set_blocking(handle, False)
+    listener.watch(handle, 1)
+    return handle
+
+
+def exchange(listener, name, *, bad=None, commit=None, restored=None, result=b'1'):
+    def net(op, first=0, second=0, payload=b""):
+        value, error = listener.exchange("net." + op, first, second, payload)
+        if error:
+            raise AssertionError(error)
+        return value
+
+    net("wait", 100)
+    net("next_ready")
+    peer = net("accept", listener.handle)
+    net("set_blocking", peer)
+    net("set_no_delay", peer, 1)
+    net("peer_address", peer)
+    net("watch", peer, 1)
+    net("accept", listener.handle)
+    net("next_ready")
+    net("wait", 100)
+    net("next_ready")
+    length = net("receive", peer, 65536)
+    wire = net("received")
+    path = "/" if name == "index.html" else "/" + name
+    host = f"127.0.0.1:{listener.port}"
+    if name in SURFACE or commit:
+        data = commit or query(name)
+        expected = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+                    f"Connection: close\r\n\r\n{data.decode()}")
+        body, mime = (b'{"ok":true,"result":' + result + b'}' if commit else SURFACE[name]), "application/json"
+        if restored:
+            body = b'{"ok":true,"result":{"version":1,"values":' + restored + b'}}'
+    else:
+        expected = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        body = FILES[name]
+        mime = {SCRIPT: "text/javascript; charset=utf-8", FONT: "font/ttf"}.get(name, "text/html; charset=utf-8")
+    if wire != expected or len(wire) != length or listener.names[listener.slot] != name:
+        raise AssertionError("wrong browser request")
+    net("next_ready")
+    payload = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nContent-Type: {mime}\r\n"
+               "X-From-Guest: yes\r\nConnection: close\r\n\r\n").encode() + body
+    net("send_some", peer, payload=bad or payload)
+    net("unwatch", peer)
+    net("close", peer)
+    return peer
+
+
+class LiveTests(unittest.TestCase):
+    def test_scripted_client_requires_version_two_then_null_on_the_same_server(self):
+        layout = b'{"views":"' + b"x" * 1800 + b'Desk"}'
+        edits = tuple(layout.replace(b"Desk", name) for name in (b"Plan", b"Old!"))
+        for first, second in ((b"2", b"null"), (b"1", b"null"), (b"2", b"3")):
+            with self.subTest(first=first, second=second), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = EditListener(reservation, FILES, SCRIPT, layout, edits)
+                try:
+                    start(client)
+                    for name in ("index.html", SCRIPT, "surface:get"):
+                        exchange(client, name)
+                    exchange(client, "surface:open-layout", restored=layout)
+                    for blob, result, expected in zip(edits, (first, second), (b"2", b"null")):
+                        data = b'{"channel":"surface:commit-layout","args":[' + blob + b',1]}'
+                        if result != expected:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, "surface:commit-layout", commit=data, result=result)
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, "surface:commit-layout", commit=data, result=result)
+                    else:
+                        self.assertTrue(client.complete)
+                finally:
+                    client.close()
+
+    def test_setup_client_binds_the_name_only_patch_and_replays_only_verified_reads(self):
+        plan = dict(member=SCRIPT, save=["user:set", "setup:complete"], read=["user:get", "setup:get"])
+        results = {"user": b'{"name":"Ada"}', "setup": b'{"showOnStartup":false}'}
+
+        def expected(name):
+            return b'{"ok":true,"result":' + results[name.split(":")[0]] + b'}'
+
+        for phase in ("save", "read"):
+            for changed in (None, *plan[phase]):
+                state = Mock(setup_phase=phase, readback={}, preference_response=expected)
+                with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    client = SetupListener(reservation, FILES, state, plan)
+                    self.addCleanup(client.close)
+                    start(client)
+                    for name in ("index.html", SCRIPT):
+                        exchange(client, name)
+                    for channel in plan[phase]:
+                        body = b'{"channel":"user:set","args":[{"name":"Ada"}]}' if channel == "user:set" else query(channel)
+                        if channel == changed:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, channel, commit=body, result=b"null")
+                            self.assertNotIn(channel, state.readback)
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, channel, commit=body, result=results[channel.split(":")[0]])
+                    else:
+                        self.assertTrue(client.complete)
+                        names = plan[phase] if phase == "read" else []
+                        self.assertEqual(state.readback, {name: expected(name) for name in names})
+                    client.close()
+
+    def test_history_client_submits_exact_patch_and_keeps_only_the_reopened_reply(self):
+        load, save = "conversations:load", "conversations:save"
+        plan = dict(member=SCRIPT, save=[load, save], read=[load])
+        patch = (b'{"channel":"conversations:save","args":[{"revision":0,"threads":['
+                 b'{"id":"desk-1","title":"A2E notebook","messages":[],"createdAt":1700000000000,'
+                 b'"pinnedAt":1700000000001}],"activeThreadId":"desk-1","pinned":[],"drafts":{}}]}')
+        for phase in ("save", "read"):
+            def expected(channel):
+                return b'{"ok":true,"result":' + results[channel] + b'}'
+            results = {load: b'{"revision":0}' if phase == "save" else b'{"revision":1}', save: b'{"revision":1}'}
+            for changed in (None, *plan[phase]):
+                state = Mock(setup_phase="history_" + phase, readback={}, history_response=expected)
+                with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    client = SetupListener(reservation, FILES, state, plan)
+                    self.addCleanup(client.close)
+                    start(client)
+                    for name in ("index.html", SCRIPT):
+                        exchange(client, name)
+                    for channel in plan[phase]:
+                        body = patch if channel == save else query(load)
+                        if channel == changed:
+                            with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                                exchange(client, channel, commit=body, result=b"null")
+                            self.assertEqual(state.readback, {})
+                            self.assertFalse(client.complete)
+                            break
+                        exchange(client, channel, commit=body, result=results[channel])
+                    else:
+                        self.assertTrue(client.complete)
+                        self.assertEqual(state.readback, {load: expected(load)} if phase == "read" else {})
+                    client.close()
+
+    def test_history_edit_client_submits_two_changes_based_on_revision_one(self):
+        channel = "conversations:save"
+        plan = dict(member=SCRIPT, save=[channel, channel])
+        saved = b'{"revision":2}'
+        for wrong in (None, 0, 1):
+            state = Mock(setup_phase="history_edit", readback={})
+            state.history_response.return_value = b'{"ok":true,"result":' + saved + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for i, content in enumerate(("Keep this note after restart.", "Replace this with a stale note.")):
+                    message = dict(id="note-1", role="user", content=content)
+                    thread = dict(id="desk-1", title="A2E notebook", messages=[message], createdAt=1700000000000,
+                                  pinnedAt=1700000000001, revision=1)
+                    request = dict(channel=channel, args=[dict(revision=1, threads=[thread])])
+                    body = json.dumps(request, separators=(",", ":")).encode()
+                    if i == wrong:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=body, result=b'{"revision":3}')
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=body, result=saved)
+                else:
+                    self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_scripted_draft_save_returns_only_a_receipt_then_loads_the_whole_store(self):
+        save, load = "conversations:save", "conversations:load"
+        plan = dict(member=SCRIPT, save=[save, load])
+        body = draft_request()
+        self.assertEqual(len(body), 369)
+        self.assertEqual(sha256(body).hexdigest(), "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], mode), (2, 2, "receipt"))
+        record = dict(patch, revision=3, version=1)
+        data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(len(data), 329)
+        self.assertEqual(sha256(data).hexdigest(), "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293")
+        receipt = b'{"revision":3,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        results = {save: receipt, load: data}
+        for wrong in (None, save, load):
+            state = Mock(setup_phase="history_draft", readback={})
+            state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for channel, request_body in ((save, body), (load, query(load))):
+                    if channel == wrong:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=request_body, result=data if wrong == save else receipt)
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=request_body, result=results[channel])
+                else:
+                    self.assertTrue(client.complete)
+                # Only the later, independent read server can seed the WebView.
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_scripted_clear_retries_the_identical_base_and_requires_both_receipts(self):
+        body = clear_request()
+        self.assertEqual(len(body), 316)
+        self.assertEqual(sha256(body).hexdigest(), "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], patch["drafts"], mode),
+                         (3, 2, {}, "receipt"))
+        self.check_two_saves("history_clear", body, body)
+
+    def test_bookmark_then_exact_delayed_save_require_both_revision_four_receipts(self):
+        body = bookmark_request()
+        old = checkpoint_exchange(revision=3)[0]
+        self.assertEqual((len(body), len(old)), (516, 369))
+        self.assertEqual(sha256(body).hexdigest(), "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        self.assertEqual(sha256(old).hexdigest(), "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], mode), (3, 2, "receipt"))
+        self.assertEqual(json.loads(old)["args"][0], dict(patch, pinned=[]))
+        self.check_two_saves("history_bookmark", body, old)
+
+    def check_two_saves(self, phase, first, second):
+        save = "conversations:save"
+        plan = dict(member=SCRIPT, save=[save, save])
+        receipt = b'{"revision":4,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        for wrong in (None, 0, 1):
+            state = Mock(setup_phase=phase, readback={})
+            state.history_response.return_value = b'{"ok":true,"result":' + receipt + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for attempt, body in enumerate((first, second)):
+                    if wrong == attempt:
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, save, commit=body, result=receipt.replace(b"4", b"3"))
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, save, commit=body, result=receipt)
+                else:
+                    self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_delayed_save_replays_revision_three_then_loads_the_restored_revision_five(self):
+        save, load = "conversations:save", "conversations:load"
+        plan = dict(member=SCRIPT, save=[save, load])
+        body = checkpoint_exchange(revision=3)[0]
+        receipt = b'{"revision":5,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        snapshot = dict(json.loads(body)["args"][0], version=1, revision=5)
+        data = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(sha256(data).hexdigest(), "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed")
+        results = {save: receipt, load: data}
+        for wrong in (None, save, load):
+            state = Mock(setup_phase="history_stale", readback={})
+            state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
+            with self.subTest(wrong=wrong), socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = SetupListener(reservation, FILES, state, plan)
+                self.addCleanup(client.close)
+                start(client)
+                for name in ("index.html", SCRIPT):
+                    exchange(client, name)
+                for channel, request_body in ((save, body), (load, query(load))):
+                    if channel == wrong:
+                        prior = results[channel].replace(b'"revision":5', b'"revision":3')
+                        with self.assertRaisesRegex(ValueError, "unexpected health response"):
+                            exchange(client, channel, commit=request_body, result=prior)
+                        self.assertFalse(client.complete)
+                        break
+                    exchange(client, channel, commit=request_body, result=results[channel])
+                else:
+                    self.assertTrue(client.complete)
+                self.assertFalse(state.readback)
+                client.close()
+
+    def test_browser_order_setup_and_exact_guest_headers(self):
+        first = Event()
+        resume = Event()
+
+        def launch(listener):
+            start(listener)
+            peers = [exchange(listener, "index.html")]
+            first.set()
+            self.assertTrue(resume.wait(3))
+            peers.extend(exchange(listener, name) for name in (FONT, SCRIPT))
+            self.assertEqual(len(set(peers)), 3)
+            self.assertTrue(listener.complete)
+            return {"status": "blocked"}
+
+        with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch) as server:
+            self.assertEqual(request(server, "/" + SCRIPT)[0], 403)
+            status, headers, body = request(server, Cookie="ignored", Authorization="ignored")
+            self.assertEqual((status, headers["X-From-Guest"], body), (200, "yes", FILES["index.html"]))
+            self.assertTrue(first.wait(2))
+            self.assertEqual(request(server)[0], 403)
+            self.assertEqual(request(server, "/assets/nope-abcdefgh.ttf")[0], 403)
+            self.assertEqual(request(server, "/api/events")[0], 403)
+            self.assertEqual(setup_request(server, b'{"channel":"user:get","args":[]}')[0], 403)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                # Hold one connection in the queue before dispatching another.
+                queued = Event()
+                enqueue = server.pending.put_nowait
+
+                def queue(item):
+                    enqueue(item)
+                    queued.set()
+
+                with patch.object(server.pending, "put_nowait", queue):
+                    font = pool.submit(request, server, "/" + FONT)
+                    self.assertTrue(queued.wait(2))
+                    self.assertEqual(request(server, "/" + FONT)[0], 403)
+                    script = pool.submit(request, server, "/" + SCRIPT)
+                    reply = setup_request(server)
+                    self.assertEqual(json.loads(reply[2]), {"ok": True, "result": SETUP})
+                    resume.set()
+                    for future, name in ((font, FONT), (script, SCRIPT)):
+                        status, headers, body = future.result(timeout=3)
+                        self.assertEqual((status, headers["X-From-Guest"], body), (200, "yes", FILES[name]))
+        row = server.receipt()
+        self.assertEqual(row["order"], ["index.html", FONT, SCRIPT])
+        self.assertEqual((row["requests"], row["setup_requests"], row["rejected"]), (10, 1, 6))
+        self.assertEqual(row["files"], {k: sha256(v).hexdigest() for k, v in FILES.items()})
+        self.assertEqual(row["bytes"], len(reply[2]) + sum(map(len, FILES.values())))
+        self.assertEqual(server._listener.fileno(), -1)
+        with self.assertRaises(ValueError):
+            server.__enter__()
+
+    def test_profile_requires_exact_fresh_default_and_a_real_read(self):
+        for value in (PROFILE.replace('0}', 'false}'), PROFILE.replace('0}', '0.0}'),
+                      PROFILE.replace('"name":""', '"name":"Max"'),
+                      PROFILE.replace('0}', '0,"extra":null}'), PROFILE.replace('0}', '0,"updatedAt":0}'),
+                      'null', '{}', '[]'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, profile=value)
+        with self.assertRaises(ValueError):
+            LiveRenderer(FILES, {"showOnStartup": False}, [SCRIPT, FONT], None, profile=PROFILE)
+
+        def launch(listener):
+            start(listener)
+            for name in ("index.html", SCRIPT, FONT):
+                exchange(listener, name)
+            return {"status": "blocked", "user_json_absent": True}
+
+        for enabled in (True, False):
+            with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE) as server:
+                for path in ("/", "/" + SCRIPT, "/" + FONT):
+                    self.assertEqual(request(server, path)[0], 200)
+                reply = setup_request(server)
+                self.assertEqual(reply[0], 200)
+                for name in SURFACE:
+                    self.assertEqual(setup_request(server, query(name))[0], 403)
+                for rejected in (b'{"channel":"user:set","args":[]}', b'{"channel":"user:get","args":[1]}',
+                                 b'{"channel":"user:get","args":[],"extra":true}',
+                                 b'{"channel":"user:get","args":[],"channel":"setup:get"}'):
+                    self.assertEqual(setup_request(server, rejected)[0], 403)
+                self.assertEqual(setup_request(server, USER_GET, Origin="http://elsewhere")[0], 403)
+                if enabled:
+                    for _ in range(2):
+                        status, headers, body = setup_request(server, USER_GET)
+                        self.assertEqual((status, headers.get_content_type()), (200, "application/json"))
+                        self.assertEqual(body, b'{"ok":true,"result":' + PROFILE.encode() + b'}')
+            if enabled:
+                record = server.receipt()
+                self.assertEqual((record["profile_requests"], record["setup_requests"], record["rejected"]),
+                                 (2, 1, 7))
+                self.assertEqual(record["bytes"], sum(map(len, FILES.values())) + len(reply[2]) + 2 * len(body))
+                self.assertEqual(record["bridge_sha256"], {"setup:get": sha256(reply[2]).hexdigest(),
+                                                           "user:get": sha256(body).hexdigest()})
+                server.server["user_json_absent"] = False
+            with self.assertRaisesRegex(ValueError, "missing fresh profile evidence"):
+                server.receipt()
+
+    def test_guest_handles_both_reads_in_browser_order(self):
+        order = ["index.html", "surface:get", SCRIPT, "surface:open-layout", FONT]
+
+        def launch(listener):
+            start(listener)
+            for name in order:
+                exchange(listener, name)
+            self.assertTrue(listener.complete)
+            return {"user_json_absent": True, "surface_files_absent":
+                    ["/state/desktop-surface.json", "/state/lambda-layout.json"]}
+
+        with self.assertRaises(ValueError):
+            LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, lambda_desktop=True)
+        with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_desktop=True) as server:
+            self.assertEqual(setup_request(server, query("surface:get"))[0], 403)
+            self.assertEqual(request(server)[0], 200)
+            for data in (query("surface:open-layout"), query("surface:set"), query("surface:save-layout"),
+                         b'{"channel":"surface:get","args":[1]}', b'{"channel":"surface:get","args":[],"k":0}'):
+                self.assertEqual(setup_request(server, data)[0], 403)
+            self.assertEqual(setup_request(server, query("surface:get"), Origin="http://other")[0], 403)
+            for name, asset in zip(SURFACE, (SCRIPT, FONT)):
+                status, headers, body = setup_request(server, query(name), Cookie="not-forwarded")
+                self.assertEqual((status, headers["X-From-Guest"], body), (200, "yes", SURFACE[name]))
+                self.assertEqual(setup_request(server, query(name))[0], 403)
+                self.assertEqual(request(server, "/" + asset)[0], 200)
+            bridge = [setup_request(server)[2], setup_request(server, USER_GET)[2]]
+        record = server.receipt()
+        self.assertEqual(record["order"], order)
+        self.assertEqual(record["rejected"], 9)
+        self.assertEqual(set(record["files"]), set(FILES))
+        self.assertEqual(record["bytes"], sum(map(len, (*FILES.values(), *SURFACE.values(), *bridge))))
+        server.server.pop("surface_files_absent")
+        with self.assertRaisesRegex(ValueError, "missing surface evidence"):
+            server.receipt()
+
+    def test_layout_commit_and_reopen_use_original_browser_connections(self):
+        name = "surface:commit-layout"
+        layout = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        body = b'{"channel":"surface:commit-layout","args":[' + layout + b',0]}'
+        evidence = {"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()}
+
+        def launch(listener):
+            start(listener)
+            exchange(listener, "index.html")
+            exchange(listener, "surface:get")
+            exchange(listener, "surface:open-layout", restored=restored)
+            if not restored:
+                exchange(listener, name, commit=body)
+            exchange(listener, SCRIPT)
+            exchange(listener, FONT)
+            return {"layout": evidence, "user_json_absent": True,
+                    "surface_files_absent": ["/state/desktop-surface.json", "/state/lambda-layout.json"]}
+
+        for restored in (None, layout):
+            with LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE,
+                              lambda_layout=True, restored_layout=restored) as server:
+                self.assertEqual(request(server)[0], 200)
+                self.assertEqual(setup_request(server, body)[0], 403)
+                self.assertEqual(setup_request(server, query("surface:get"))[0], 200)
+                status, headers, raw = setup_request(server, query("surface:open-layout"))
+                self.assertEqual((status, headers["X-From-Guest"]), (200, "yes"))
+                self.assertEqual(json.loads(raw)["result"], {"version": int(bool(restored)),
+                                                             "values": json.loads(restored or b"{}")})
+                for invalid in (query(name), body.replace(b",0]", b",false]"), body.replace(b",0]", b",1]"),
+                                body.replace(b"views", b"config"), body.replace(b",0]", b",0,0]"),
+                                body.replace(b"xx", b"xxxx"), body.replace(b"args", b"data"),
+                                body.replace(layout, b'{"antimatter.lambda.views":{}}')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+                self.assertEqual(setup_request(server, body, Origin="http://elsewhere")[0], 403)
+                if not restored:
+                    status, headers, raw = setup_request(server, body)
+                    self.assertEqual((status, headers["X-From-Guest"], raw), (200, "yes", b'{"ok":true,"result":1}'))
+                self.assertEqual(setup_request(server, body)[0], 403)
+                for asset in (SCRIPT, FONT):
+                    self.assertEqual(request(server, "/" + asset)[0], 200)
+                for data in (query("setup:get"), USER_GET):
+                    self.assertEqual(setup_request(server, data)[0], 200)
+            self.assertEqual(server.receipt()["order"].count(name), int(not restored))
+            server.server["layout"] = dict(evidence, sha256="0"*64)
+            with self.assertRaisesRegex(ValueError, "missing live layout evidence"):
+                server.receipt()
+
+    def test_reopened_browser_gets_verified_responses_and_cannot_submit_wizard_edits(self):
+        layout = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        evidence = {"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()}
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        readback = {k + ":get": b'{"ok":true,"result":' + v + b'}' for k, v in (("user", user), ("setup", setup))}
+        preferences = {"user": {"sha256": sha256(user).hexdigest()},
+                       "setup": {"sha256": sha256(setup + b"\n").hexdigest()}}
+
+        def launch(listener):
+            start(listener)
+            for name in ("index.html", SCRIPT, FONT, *SURFACE):
+                exchange(listener, name, restored=layout if name == "surface:open-layout" else None)
+            return dict(layout=evidence, user_json_absent=False, preferences=preferences,
+                        surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"])
+
+        def renderer(data, history=False):
+            return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE,
+                                lambda_layout=True, restored_layout=layout, readback=data, history=history)
+
+        with self.assertRaisesRegex(ValueError, "missing completed profile"):
+            renderer({"user:get": readback["user:get"]})
+        with renderer(readback) as server:
+            for asset in ("", SCRIPT, FONT):
+                self.assertEqual(request(server, "/" + asset)[0], 200)
+            for channel in SURFACE:
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+            for channel, body in readback.items():
+                self.assertEqual(setup_request(server, query(channel))[2], body)
+            for channel in ("user:set", "setup:complete", "conversations:load", "conversations:save"):
+                self.assertEqual(setup_request(server, query(channel))[0], 403)
+        self.assertEqual(server.receipt()["bridge_sha256"], {k: sha256(v).hexdigest() for k, v in readback.items()})
+        channel = "conversations:load"
+        data = {**readback, channel: b'{"ok":true,"result":{"revision":1}}'}
+        with self.assertRaises(ValueError):
+            renderer(data)
+        with self.assertRaises(ValueError):
+            renderer(readback, history=True)
+        for deliver in (False, True):
+            with renderer(data, history=True) as restored:
+                for asset in ("", SCRIPT, FONT):
+                    self.assertEqual(request(restored, "/" + asset)[0], 200)
+                for name in (*SURFACE, *readback):
+                    self.assertEqual(setup_request(restored, query(name))[0], 200)
+                for body in (query("conversations:save"), query(channel).replace(b"[]", b"[0]"),
+                             query(channel).replace(b'"args"', b'"args":[],"args"')):
+                    self.assertEqual(setup_request(restored, body)[0], 403)
+                if deliver:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        replies = list(pool.map(lambda _: setup_request(restored, query(channel)), range(2)))
+                    self.assertEqual(sorted(row[0] for row in replies), [200, 403])
+                    self.assertEqual([row[2] for row in replies if row[0] == 200], [data[channel]])
+            restored.server["history"] = dict(value={"revision": 1}, sha256=sha256(b'{"revision":1}').hexdigest())
+            if deliver:
+                receipt = restored.receipt()
+                self.assertEqual(receipt["history_requests"], 1)
+                self.assertEqual(receipt["bridge_sha256"][channel], sha256(data[channel]).hexdigest())
+                restored.server["history"]["value"]["revision"] = 2
+            with self.assertRaisesRegex(ValueError, "WebView history read"):
+                restored.receipt()
+        preferences["user"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "differs from WebView bridge"):
+            server.receipt()
+
+    def test_only_one_unchanged_checkpoint_reaches_the_guest_after_load(self):
+        self.check_renderer_checkpoint(2)
+
+    def test_renderer_must_preserve_the_draft_and_both_revisions(self):
+        self.check_renderer_checkpoint(3)
+
+    def test_renderer_must_keep_the_draft_cleared_at_store_revision_four(self):
+        self.check_renderer_checkpoint(4)
+
+    def test_renderer_must_preserve_the_message_bookmark_and_draft_at_revision_four(self):
+        self.check_renderer_checkpoint(4, bookmark=True)
+
+    def test_renderer_rejects_a_bookmark_without_a_revision_four_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "requires a renderer checkpoint"):
+            LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, message_bookmark=True)
+        for rev, flag in ((2, True), (3, True), (5, True), (4, 1)):
+            with self.subTest(rev=rev, flag=flag), self.assertRaisesRegex(ValueError, "bookmark checkpoint"):
+                checkpoint_exchange(revision=rev, message_bookmark=flag)
+
+    def test_renderer_requires_revision_five_even_when_the_draft_equals_revision_three(self):
+        self.check_renderer_checkpoint(5)
+
+    def test_checkpoint_can_queue_after_the_last_layout_byte_before_guest_close(self):
+        close = LiveListener._close_peer
+
+        class ObservedQueue(Queue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.queued = Event()
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                if item[0] == "conversations:save":
+                    self.queued.set()
+
+        def delay_close(listener):
+            if listener.restoring:
+                # The client can read the complete response while the
+                # guest is still finishing its previous socket turn.
+                self.assertTrue(listener.browser.pending.queued.wait(3), "checkpoint did not reach the guest queue")
+                self.assertNotIn("surface:open-layout", listener.browser._order)
+            return close(listener)
+
+        with patch.object(LiveListener, "_close_peer", delay_close), patch("a2e.probe_live.Queue", ObservedQueue):
+            self.check_renderer_checkpoint(4)
+
+    def test_partial_layout_response_cannot_enable_a_checkpoint(self):
+        server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None)
+        server._checkpoint = checkpoint_exchange(revision=4)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            listener = LiveListener(reservation, server, [SCRIPT, FONT])
+            listener.restoring = True
+            listener.bridge_call = "surface:open-layout"
+            listener.index = SURFACE[listener.bridge_call]
+            reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                     + str(len(listener.index)).encode() + b"\r\n\r\n" + listener.index)
+            listener._peer = Mock(spec=socket.socket)
+
+            def short_send(data):
+                self.assertTrue(server._lock.locked())
+                self.assertFalse(server._layout_sent)
+                return len(data) - 1
+
+            listener._peer.send.side_effect = short_send
+            with self.assertRaisesRegex(ValueError, "closed during response"):
+                listener._send_response(reply)
+            self.assertFalse(server._lock.locked())
+            self.assertFalse(server._layout_sent)
+            listener.close()
+
+    def test_checkpoint_requires_a_known_integer_revision(self):
+        for rev in (1, 6, 3.0, 5.0, True, "4", None):
+            with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
+                checkpoint_exchange(revision=rev)
+
+    def check_renderer_checkpoint(self, revision, *, bookmark=False):
+        name = "conversations:save"
+        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark)
+        self.assertEqual((len(body), len(reply)), (516 if bookmark else 369 if revision in (3, 5) else 316, 99))
+        if bookmark:
+            self.assertEqual(sha256(body).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+            self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+            self.assertEqual(json.loads(body)["args"][0], dict(json.loads(bookmark_request())["args"][0], revision=4))
+        elif revision == 5:
+            self.assertEqual(sha256(body).hexdigest(), "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")
+            self.assertEqual(sha256(reply).hexdigest(), "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c")
+            self.assertEqual(body, checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":5'))
+        elif revision == 4:
+            self.assertEqual(sha256(body).hexdigest(), "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665")
+            self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+            self.assertEqual(body, clear_request().replace(b'"revision":3', b'"revision":4'))
+        elif revision == 3:
+            self.assertEqual(sha256(body).hexdigest(), "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+            self.assertEqual(sha256(reply).hexdigest(), "d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858")
+        else:
+            self.assertEqual(sha256(body).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+            self.assertEqual(sha256(reply).hexdigest(), "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
+        stored = dict(json.loads(body)["args"][0], version=1)
+        data = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+        layout = b'{"antimatter.lambda.views":"desk"}'
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        readback = {k: b'{"ok":true,"result":' + v + b'}' for k, v in
+                    (("setup:get", setup), ("user:get", user), ("conversations:load", data))}
+        receipt = json.dumps(json.loads(reply)["result"], separators=(",", ":")).encode()
+
+        def launch(listener):
+            start(listener)
+            for item in ("index.html", SCRIPT, *SURFACE):
+                exchange(listener, item, restored=layout if item == "surface:open-layout" else None)
+            exchange(listener, name, commit=body, result=result)
+            # The font may arrive after all three ordered POSTs.
+            exchange(listener, FONT)
+            return dict(user_json_absent=False,
+                        preferences={"user": {"sha256": sha256(user).hexdigest()},
+                                     "setup": {"sha256": sha256(setup + b"\n").hexdigest()}},
+                        surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"],
+                        layout={"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()},
+                        history={"value": stored, "sha256": sha256(data).hexdigest()})
+
+        def renderer(loaded):
+            return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
+                                restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded,
+                                message_bookmark=bookmark)
+
+        with self.assertRaisesRegex(ValueError, "requires the verified revision"):
+            renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
+
+        def navigate(server):
+            for path in ("/", "/" + SCRIPT):
+                self.assertEqual(request(server, path)[0], 200)
+            self.assertEqual(setup_request(server, body)[0], 403)
+            for channel in (*SURFACE, "setup:get", "user:get"):
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+            self.assertEqual(setup_request(server, body)[0], 403)
+            self.assertEqual(setup_request(server, query("conversations:load"))[2], readback["conversations:load"])
+
+        result = receipt
+        with renderer(readback) as server:
+            navigate(server)
+            if revision == 4:
+                other, _ = checkpoint_exchange(revision=4, message_bookmark=not bookmark)
+                self.assertEqual(setup_request(server, other)[0], 403)
+                resurrected = checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":4')
+                self.assertEqual(setup_request(server, resurrected)[0], 403)
+            if bookmark:
+                # The first save orders bookmark fields differently from the
+                # WebView after loading the canonical stored document.
+                reordered = bookmark_request().replace(b'"revision":3', b'"revision":4')
+                self.assertEqual(json.loads(reordered), json.loads(body))
+                for invalid in (bookmark_request(), reordered, body.replace(b"pin-note-1", b"pin-note-2"),
+                                body.replace(b"Ada", b"Eve"), body.replace(b"this draft.", b"that draft.")):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+            if revision in (3, 5):
+                for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
+                                body.replace(f'"revision":{revision}'.encode(), b'"revision":2')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+            for prior in {2, 3, 4, 5} - {revision}:
+                self.assertEqual(setup_request(server, checkpoint_exchange(revision=prior)[0])[0], 403)
+            for invalid in (draft_request(), clear_request(),
+                            body + b" ", body.replace(b"note-1", b"note-2"), query(name),
+                            body.replace(b"Keep this", b"Edit this"), body.replace(b'"revision":2', b'"revision":1'),
+                            body.replace(b',"receipt"', b''), body.replace(b'"args":', b'"args":[],"args":')):
+                self.assertEqual(setup_request(server, invalid)[0], 403)
+            self.assertEqual(setup_request(server, body, Origin="http://elsewhere")[0], 403)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(lambda _: setup_request(server, body), range(2)))
+            self.assertEqual(sorted(row[0] for row in responses), [200, 403])
+            accepted, = [row for row in responses if row[0] == 200]
+            self.assertEqual((accepted[1]["X-From-Guest"], accepted[2]), ("yes", reply))
+            self.assertEqual(setup_request(server, body)[0], 403)
+            self.assertEqual(request(server, "/" + FONT)[0], 200)
+        record = server.receipt()
+        self.assertEqual(record["order"][-2:], [name, FONT])
+        self.assertEqual(record["checkpoint_requests"], 1)
+        self.assertEqual(record["bridge_sha256"][name], sha256(reply).hexdigest())
+        server._bridge_sha256[name] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "incorrect WebView checkpoint"):
+            server.receipt()
+
+        result = receipt.replace(b"desk-1", b"desk-2")
+        with self.assertRaisesRegex(ValueError, "unexpected health response"), renderer(readback) as server:
+            navigate(server)
+            with self.assertRaises(RemoteDisconnected):
+                setup_request(server, body)
+        self.assertNotIn(name, server._order)
+
+    def test_wrong_surface_reply_never_reaches_browser(self):
+        name = "surface:get"
+        good = (b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nContent-Type: application/json\r\n\r\n" + SURFACE[name])
+
+        def launch(listener):
+            start(listener)
+            exchange(listener, "index.html")
+            exchange(listener, name, bad=bad)
+
+        for bad in (good.replace(b"lambda", b"legacy"), good.replace(b"200", b"401"),
+                    good.replace(b"application/json", b"text/plain"), good.replace(b"29", b"30"),
+                    good.replace(b"200 OK", b"200 OK\r\nContent-Type: application/json"),
+                    good.replace(b"200 OK", b"200 OK\r\nX-Data: " + b"x" * 1024)):
+            server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_desktop=True)
+            with self.subTest(header=bad[:72]), self.assertRaises(ValueError), server:
+                self.assertEqual(request(server)[0], 200)
+                with self.assertRaises(RemoteDisconnected):
+                    setup_request(server, query(name))
+            self.assertEqual(server._order, ["index.html"])
+
+    def test_bad_guest_response_is_never_replaced_or_forwarded(self):
+        def launch(listener):
+            start(listener)
+            exchange(listener, "index.html", bad=b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\noops")
+
+        server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch)
+        with self.assertRaisesRegex(ValueError, "unexpected health response"), server:
+            with self.assertRaises(RemoteDisconnected):
+                request(server)
+        self.assertFalse(server._served)
+        with self.assertRaises(ValueError):
+            server.receipt()
+
+    def test_server_startup_error_and_desktop_abort_release_the_socket(self):
+        def wait(listener):
+            start(listener)
+            listener.exchange("net.wait", 100, 0, b"")
+
+        for launch, message in ((Mock(side_effect=ValueError("startup failure")), "startup failure"),
+                                (wait, "desktop failure"), (wait, "next signed request")):
+            server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch)
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message), server:
+                if message == "desktop failure":
+                    raise ValueError("desktop failure")
+            self.assertEqual(server._listener.fileno(), -1)
+            self.assertTrue(server._task.done())
+
+    def test_timeout_and_abandoned_refusal_count_once(self):
+        server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None)
+        server._host = "127.0.0.1:1"
+        for i, problem in enumerate((TimeoutError(), ValueError(), None), 1):
+            client = Mock(spec=socket.socket)
+            client.sendall.side_effect = BrokenPipeError()
+            server._clients.add(client)
+            with patch("a2e.probe_renderer._read", side_effect=problem, return_value=None):
+                server._serve(client)
+            self.assertEqual(server._rejected, i)
+            self.assertFalse(server._setup_requests)
+            client.close.assert_called_once()

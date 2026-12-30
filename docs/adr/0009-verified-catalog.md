@@ -1,4 +1,4 @@
-# ADR 0008 — Compare the server's download catalog and first settings lock
+# ADR 0009 — Compare the server's download catalog and first settings lock
 
 ## Decision
 
@@ -55,5 +55,5 @@ The 32 KiB executable window remains fixed. Building the interpreter uses
 link-time optimization. Its compact values, byte arrays, typed array
 results and checked integer operations are covered by native VM tests.
 
-[ADR 0009](0009-durable-settings.md) compares the first durable write,
+[ADR 0010](0010-durable-settings.md) compares the first durable write,
 migration and restart in two additional fixtures.

@@ -9,23 +9,29 @@ enum { MAX_INPUT = 65536, MAX_NODES = 4096, MAX_DEPTH = 6, MAX_FIELDS = 16 };
 typedef struct {
     Span input;
     uint8_t *out;
-    uint32_t pos, capacity, nodes;
+    uint32_t pos, capacity, nodes, max_depth;
     Span *items;
     const Span *member;
     const Span *assignment;
     const char *error;
-    uint32_t item_cap, total, count;
+    uint32_t item_cap, total, count, action;
     int64_t limit;
 } Parser;
 
-static int equal(Span s, const char *literal) {
-    uint32_t i = 0;
-    while (literal[i]) {
-        if (i == s.n || s.p[i] != (uint8_t)literal[i]) return 0;
-        ++i;
-    }
-    return i == s.n;
-}
+/* Decode once. The bounded_json subset is deliberately smaller than the
+ * ordinary NILData surface. The SDK only exposes key without a budget prefix. */
+enum Action {
+    ARRAY_ITEMS, OPTIONAL_AT, FROM_JSON, OPTIONAL_GET, KIND, SET, SIZE, SET_FIELDS, ERASE, HAS, APPEND, TEXT,
+    KEY, TO_JSON, GET, BOOLEAN, NUMBER, FLAG, INTEGER, STRING, NULL_VALUE, OBJECT, ARRAY
+};
+static const char *const actions[] = {
+    [ARRAY_ITEMS]="array_items", [OPTIONAL_AT]="optional_at", [FROM_JSON]="from_json",
+    [OPTIONAL_GET]="optional_get", [KIND]="kind", [SET]="set", [SIZE]="size",
+    [SET_FIELDS]="set_fields", [ERASE]="erase_key", [KEY]="key", [TO_JSON]="to_json",
+    [APPEND]="append", [HAS]="has", [GET]="get", [TEXT]="text",
+    [BOOLEAN]="boolean", [NUMBER]="number", [FLAG]="flag", [INTEGER]="integer",
+    [STRING]="string", [NULL_VALUE]="null", [OBJECT]="object", [ARRAY]="array"
+};
 
 static int peek(Parser *p) {
     return p->input.n ? p->input.p[0] : -1;
@@ -55,8 +61,7 @@ static int quoted_byte(Parser *p, uint8_t c) {
     static const char hex[] = "0123456789abcdef";
     if (c >= 128 || !c) return 0;
     if (c < 32)
-        return put(p, '\\') && put(p, 'u') && put(p, '0') && put(p, '0') &&
-               put(p, hex[c >> 4]) && put(p, hex[c & 15]);
+        return literal(p, "\\u00") && put(p, hex[c >> 4]) && put(p, hex[c & 15]);
     if ((c == '"' || c == '\\') && !put(p, '\\')) return 0;
     return put(p, c);
 }
@@ -127,7 +132,11 @@ static int array(Parser *p, uint32_t depth) {
             uint32_t start = p->pos;
             if (!value(p, depth + 1)) return 0;
             if (split) {
-                if (p->total++ < p->limit) {
+                /* Retain just the selected encoded value, still validating
+                 * all following entries and the closing delimiter. */
+                if (p->action == OPTIONAL_AT) {
+                    if (p->total++ != p->limit) p->pos = start;
+                } else if (p->total++ < p->limit) {
                     if (p->count >= p->item_cap) return 0;
                     p->items[p->count++] = (Span){p->out + start, p->pos - start};
                 } else p->pos = start;
@@ -170,102 +179,135 @@ static void reverse(uint8_t *out, uint32_t start, uint32_t end) {
         out[end] = tmp;
     }
 }
+static void rotate(uint8_t *out, uint32_t at, uint32_t start, uint32_t end) {
+    reverse(out, at, start);
+    reverse(out, start, end);
+    reverse(out, at, end);
+}
 static int object(Parser *p, uint32_t depth) {
-    Key keys[MAX_FIELDS];
+    struct Field { Key key; int edited; } keys[MAX_FIELDS];
     uint32_t count = 0;
     if (!copy(p, '{')) return 0;
-    space(p);
-    if (peek(p) != '}') do {
+    int edited = 0;
+    for (;;) {
         space(p);
-        uint32_t start = p->pos;
-        if (count >= MAX_FIELDS || !quoted(p, 1)) return 0;
-        Key key = {start, p->pos - start - 2};
+        int pair = edited && p->action == SET;
+        if (pair || peek(p) != '}') do {
+            space(p);
+            uint32_t start = p->pos;
+            Key key = {start, 0};
+            if (pair) {
+                /* array_items validates the entire pair while retaining the
+                 * two canonical values back-to-back in the same arena. */
+                Span values[2];
+                p->items = values;
+                p->item_cap = 2;
+                p->count = 0;
+                p->limit = 2;
+                p->assignment = 0;
+                if (!value(p, 0)) return 0;
+                p->items = 0;
+                p->count = 2;
+                if (p->total != 2 || values[0].p[0] != '"') {
+                    p->error = p->total != 2 ? "set requires [key, value]" : "expected text member name";
+                    return 1;
+                }
+                key.length = values[0].n - 2;
+                uint32_t colon = start + values[0].n;
+                if (p->capacity - p->pos < 2) return 0;
+                for (uint32_t j = p->pos; j > colon; --j) p->out[j] = p->out[j-1];
+                p->out[colon] = ':';
+                ++p->pos;
+            } else {
+                if (!quoted(p, 1)) return 0;
+                key.length = p->pos - start - 2;
+                space(p);
+                if (!copy(p, ':') || !value(p, depth + 1)) return 0;
+            }
+            if (!put(p, ',')) return 0;
+            /* Keep complete members sorted in the output arena. A later
+             * assignment may replace an original member once. Reject
+             * duplicate decoded names within either input. */
+            uint32_t i = 0;
+            int order = -1;
+            while (i < count && (order = compare(p->out, keys[i].key, key)) < 0) ++i;
+            uint32_t at = i == count ? start : keys[i].key.start;
+            int32_t delta = p->pos - start; /* Net shift of following members. */
+            if (!order) {
+                if (edited == keys[i].edited) return 0;
+                uint32_t next = i+1 == count ? start : keys[i+1].key.start;
+                for (uint32_t j = next; j < p->pos; ++j) p->out[at+j-next] = p->out[j];
+                start -= next - at;
+                p->pos -= next - at;
+                delta -= (int32_t)(next - at);
+            } else {
+                if (count == MAX_FIELDS) return 0;
+                for (uint32_t j = count++; j > i; --j) keys[j] = keys[j-1];
+            }
+            for (uint32_t j = i+1; j < count; ++j) keys[j].key.start += delta;
+            key.start = at;
+            rotate(p->out, at, start, p->pos);
+            keys[i] = (struct Field){key, edited};
+            space(p);
+        } while (!pair && take(p, ','));
+        if (!pair && !take(p, '}')) return 0;
+        /* Parse the update into the same ordered fields, with a shared
+         * node budget, only after validating the whole source document. */
+        if (depth || edited || !p->assignment) break;
         space(p);
-        if (!copy(p, ':') || !value(p, depth + 1) || !put(p, ',')) return 0;
-        /* Sort like the SDK's ordered map. Each complete member includes a
-         * comma, so insertion is one in-place rotation without a second copy. */
-        uint32_t i = count;
-        while (i) {
-            int order = compare(p->out, keys[i - 1], key);
-            if (!order) return 0;
-            if (order < 0) break;
-            keys[i] = keys[i - 1];
-            keys[i].start += p->pos - start;
-            --i;
+        if (p->input.n) return 0;
+        p->input = *p->assignment;
+        edited = 1;
+        space(p);
+        if (p->action == SET ? peek(p) != '[' : !take(p, '{')) {
+            p->assignment = 0;
+            if (!value(p, 0)) return 0;
+            p->error = p->action == SET ? "expected [key, value] pair" : "expected object of replacement fields";
+            return 1;
         }
-        if (i != count) {
-            key.start = keys[i].start;
-            reverse(p->out, key.start, start);
-            reverse(p->out, start, p->pos);
-            reverse(p->out, key.start, p->pos);
-        }
-        keys[i] = key;
-        ++count;
-        space(p);
-    } while (take(p, ','));
-    if (!take(p, '}')) return 0;
-    if (!depth) p->total = count;
-    if (!depth && p->assignment) {
-        /* Validate the entire pair in the same arena, after the source.
-         * Keep both input and output within the guest's combined node cap. */
-        Span pair[2];
-        uint32_t start = p->pos;
-        Parser q = {.input=*p->assignment, .out=p->out, .pos=start, .capacity=p->capacity,
-                    .nodes=p->nodes, .items=pair, .item_cap=2, .limit=2};
-        space(&q);
-        int first = peek(&q);
-        if (!value(&q, 0)) return 0;
-        space(&q);
-        if (q.input.n) return 0;
-        p->error = first != '[' ? "expected [key, value] pair" :
-                   q.total != 2 ? "set requires [key, value]" :
-                   pair[0].p[0] != '"' ? "expected text member name" : 0;
-        if (p->error) return 1;
-        Key key = {start, pair[0].n - 2};
-        uint32_t i = 0;
-        while (i < count && compare(p->out, keys[i], key) < 0) ++i;
-        uint32_t at = i == count ? start : keys[i].start;
-        if (i < count && !compare(p->out, keys[i], key)) {
-            uint32_t next = i+1 == count ? start : keys[i+1].start;
-            for (uint32_t j = next; j < q.pos; ++j) p->out[at+j-next] = p->out[j];
-            q.pos -= next - at;
-            start -= next - at;
-        } else if (count == MAX_FIELDS) return 0;
-        /* array_items kept the two canonical encodings adjacent. Insert
-         * the colon, then rotate the new member to its map position. */
-        if (p->capacity - q.pos < 2) return 0;
-        uint32_t colon = start + pair[0].n;
-        for (uint32_t j = q.pos; j > colon; --j) p->out[j] = p->out[j-1];
-        p->out[colon] = ':';
-        p->out[q.pos+1] = ',';
-        p->pos = q.pos + 2;
-        reverse(p->out, at, start);
-        reverse(p->out, start, p->pos);
-        reverse(p->out, at, p->pos);
-        ++count;
+        if (p->action == SET_FIELDS && ++p->nodes > MAX_NODES) return 0;
     }
-    if (!depth && p->member) {
-        /* Select only after validating and sorting the entire object. A missing
-         * member returns zero bytes, distinct from the JSON literal null. */
-        uint32_t end = p->pos;
-        p->pos = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t at = keys[i].start + 1, n = keys[i].length, j = 0;
-            Key key = keys[i];
-            while (j < p->member->n && key_byte(p->out, &key) == p->member->p[j]) ++j;
-            if (j != p->member->n || key.length) continue;
-            if (i+1 < count) end = keys[i+1].start;
-            for (at += n+2; at < end-1; ++at) p->out[p->pos++] = p->out[at];
-            break;
+    if (!depth) p->total = count;
+    if (!depth && p->action == KEY) {
+        /* Wait for all members, including nested values, to validate. Decode
+         * into the already consumed prefix, always behind the read cursor. */
+        if ((uint64_t)p->limit >= count) p->error = "object key index out of range";
+        else {
+            Key key = keys[p->limit].key;
+            p->pos = 0;
+            while (key.length) p->out[p->pos++] = key_byte(p->out, &key);
         }
         return 1;
+    }
+    if (!depth && p->member) {
+        /* Select or remove only after validating the entire object. */
+        for (uint32_t i = 0; i < count; ++i) {
+            Key key = keys[i].key;
+            uint32_t j = 0;
+            while (j < p->member->n && key_byte(p->out, &key) == p->member->p[j]) ++j;
+            if (j != p->member->n || key.length) continue;
+            uint32_t end = i+1 < count ? keys[i+1].key.start : p->pos;
+            if (p->action == ERASE) {
+                uint32_t at = keys[i].key.start;
+                for (uint32_t k = end; k < p->pos; ++k) p->out[at++] = p->out[k];
+                p->pos = at;
+                --count;
+                break;
+            }
+            /* key_byte advanced past every encoded name byte. Skip
+             * the closing quote and colon, then drop the final comma. */
+            p->pos = 0;
+            for (uint32_t k = key.start + 3; k < end-1; ++k) p->out[p->pos++] = p->out[k];
+            return 1;
+        }
+        if (p->action != ERASE) { p->pos = 0; return 1; }
     }
     if (count) --p->pos; /* replace the last comma */
     return put(p, '}');
 }
 
 static int value(Parser *p, uint32_t depth) {
-    if (depth > MAX_DEPTH || ++p->nodes > MAX_NODES) return 0;
+    if (depth > p->max_depth || ++p->nodes > MAX_NODES) return 0;
     space(p);
     const char *word;
     switch (peek(p)) {
@@ -300,18 +342,22 @@ static const char *kind(const Parser *p) {
 
 int nil_data_request(Span op, Span source, Span argument, int64_t index,
                      uint8_t *output, uint32_t capacity, uint32_t *used,
-                     Span *items, uint32_t item_cap, uint32_t *count) {
+                     Span *items, uint32_t item_cap, uint32_t *count, _Bool message_envelope) {
     if (!used || !count || !output || !items || item_cap < 2 || !op.p ||
         (source.n && !source.p) || (argument.n && !argument.p) ||
         op.n > MAX_INPUT || source.n > MAX_INPUT || argument.n > MAX_INPUT || capacity > (1u << 20)) return 0;
     Parser p = {.input=source, .out=output, .capacity=capacity, .count=2, .item_cap=item_cap};
+    /* Only the edit and checkpoint servers parse message fields inside
+     * the bridge envelope, args, patch, threads and messages. */
+    p.max_depth = MAX_DEPTH + message_envelope;
     items[0] = (Span){output, 0};
     /* The SDK's caller budget is an additional ceiling. It never changes
      * storage, node, nesting or input limits in this interpreter. */
     uint32_t budget = 1u << 20;
     const uint32_t prefix = sizeof("bounded_json:") - 1;
     const char *failure = 0;
-    if (op.n >= prefix && equal((Span){op.p, prefix}, "bounded_json:")) {
+    int bounded = op.n >= prefix && nil_span_is((Span){op.p, prefix}, "bounded_json:");
+    if (bounded) {
         budget = 0;
         uint32_t i = prefix;
         while (i < op.n && op.p[i] >= '0' && op.p[i] <= '9') {
@@ -321,66 +367,79 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (!budget || i >= op.n || op.p[i++] != ':') return 0;
         op.p += i;
         op.n -= i;
-        if (!equal(op, "array_items") && (index || !(equal(op, "from_json") ||
-            equal(op, "optional_get") || equal(op, "kind") || equal(op, "set") || equal(op, "size")))) return 0;
         if (source.n > budget) failure = "source exceeds the caller's JSON byte limit";
         else if (argument.n > budget) failure = "argument exceeds the caller's JSON byte limit";
     }
-    const char *constant = equal(op, "null") ? "null" : equal(op, "object") ? "{}" :
-                           equal(op, "array") ? "[]" : 0;
+    unsigned action = 0;
+    while (action < sizeof actions / sizeof *actions && !nil_span_is(op, actions[action])) ++action;
+    if (action == sizeof actions / sizeof *actions || (bounded && action > TEXT) ||
+        (index && action != ARRAY_ITEMS && action != OPTIONAL_AT && action != KEY)) return 0;
+    p.action = action;
+    p.limit = index;
+    const char *constant = action == NULL_VALUE ? "null" : action == OBJECT ? "{}" : action == ARRAY ? "[]" : 0;
     if (failure) {
         if (!literal(&p, failure)) return 0;
         items[0].n = p.pos;
     } else if (constant) {
-        if (index || source.n || argument.n || !literal(&p, constant)) return 0;
-    } else if (equal(op, "flag")) {
-        if (index || source.n) return 0;
+        if (source.n || argument.n || !literal(&p, constant)) return 0;
+    } else if (action == FLAG) {
+        if (source.n) return 0;
         p.input = argument;
         if (!value(&p, 0)) return 0;
         space(&p);
         if (p.input.n) return 0;
-        if (!equal(argument, "true") && !equal(argument, "false")) {
+        if (!nil_span_is(argument, "true") && !nil_span_is(argument, "false")) {
             const char *why = p.out[0] == 't' || p.out[0] == 'f'
                 ? "boolean constructor requires exactly true or false" : "expected true or false";
             p.pos = 0;
             if (!literal(&p, why)) return 0;
             items[0].n = p.pos;
         }
-    } else if (equal(op, "integer")) {
+    } else if (action == INTEGER) {
         p.input = argument;
-        if (index || source.n || !number(&p) || p.input.n || decimal(&p)) return 0;
-    } else if (equal(op, "string")) {
-        if (index || source.n || !put(&p, '"')) return 0;
+        if (source.n || !number(&p) || p.input.n || decimal(&p)) return 0;
+    } else if (action == STRING) {
+        if (source.n || !put(&p, '"')) return 0;
         for (uint32_t i = 0; i < argument.n; ++i)
             if (!quoted_byte(&p, argument.p[i])) return 0;
         if (!put(&p, '"')) return 0;
     } else {
-        int has = equal(op, "has"), get = equal(op, "get");
-        int lookup = has || get || equal(op, "optional_get");
-        int text = equal(op, "text"), boolean = equal(op, "boolean"), numeric = equal(op, "number");
-        int shape = equal(op, "kind");
+        int has = action == HAS, get = action == GET;
+        int lookup = has || get || action == OPTIONAL_GET || action == ERASE;
+        int text = action == TEXT, boolean = action == BOOLEAN, numeric = action == NUMBER;
+        int shape = action == KIND;
         if (lookup) {
             /* Bound escaped missing-key diagnostics below the SDK's 4096-byte cutoff. */
             if (argument.n > 512) return 0;
             for (uint32_t i = 0; i < argument.n; ++i)
                 if (!argument.p[i] || argument.p[i] >= 127) return 0;
             p.member = &argument;
-        } else if (equal(op, "set")) p.assignment = &argument;
-        else if (argument.n) return 0;
+        } else if (action == SET || action == SET_FIELDS) p.assignment = &argument;
+        else if (action != APPEND && argument.n) return 0;
         space(&p);
         int first = peek(&p);
-        int size = equal(op, "size");
-        if (equal(op, "array_items")) {
-            if (index < 0 || peek(&p) != '[') return 0;
+        int size = action == SIZE;
+        if (action == OPTIONAL_AT || action == ARRAY_ITEMS) {
+            if (action == ARRAY_ITEMS && (index < 0 || first != '[')) return 0;
             p.items = items;
-            p.limit = index;
-        } else if (index || !(lookup || p.assignment || text || boolean || numeric || shape || size ||
-                             equal(op, "from_json") || equal(op, "to_json"))) return 0;
+        }
         if (!(text && first == '"' ? quoted(&p, -1) : value(&p, 0))) return 0;
         space(&p);
         if (p.input.n) return 0;
-        const char *error = size && first != '[' && first != '{' ? "expected array or object" :
-                            (lookup || p.assignment) && first != '{' ? "expected object" :
+        if (action == APPEND && first == '[') {
+            /* Replace the canonical closing bracket. Count the argument as a
+             * child of this array under the same node and depth budgets. */
+            --p.pos;
+            p.input = argument;
+            if ((p.total && !put(&p, ',')) || !value(&p, 1) || !put(&p, ']')) return 0;
+            space(&p);
+            if (p.input.n) return 0;
+        }
+        if (action == OPTIONAL_AT) p.items = 0;
+        const char *error = (action == OPTIONAL_AT || action == APPEND) && first != '[' ? "expected array" :
+                            action == OPTIONAL_AT && index < 0 ? "array index out of range" :
+                            size && first != '[' && first != '{' ? "expected array or object" :
+                            (lookup || p.assignment || action == KEY) && first != '{' ? "expected object" :
                             text && first != '"' ? "expected text" :
                             numeric && first != '-' && (first < '0' || first > '9') ? "expected number" :
                             boolean && first != 't' && first != 'f' ? "expected boolean" : p.error;
@@ -405,7 +464,7 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
     }
     if (!items[0].n && p.pos > budget) {
         const char *error = p.items ? "NILData array items exceed the caller's JSON byte limit" :
-                            equal(op, "kind") ? "NILData result exceeds the caller's JSON byte limit" :
+                            (action == KIND || action == HAS) ? "NILData result exceeds the caller's JSON byte limit" :
                             "JSON output exceeds the caller's JSON byte limit";
         p.items = 0;
         p.count = 2;

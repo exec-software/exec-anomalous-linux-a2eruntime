@@ -5,9 +5,11 @@
 
 import argparse
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
@@ -27,6 +29,223 @@ def require(condition, message):
 
 def file_digest(path):
     return sha256(path.read_bytes()).hexdigest()
+
+
+def check_assets(renderer, policy, index):
+    """Derive the allowlist from the projected HTML independently of the launcher."""
+    names = set()
+
+    class References(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if tag == "script" and (fields.get("type") or "").lower() == "module" and "src" in fields:
+                path, ext = fields["src"], ".js"
+            elif tag == "link" and (fields.get("rel") or "").lower() in ("modulepreload", "stylesheet"):
+                path = fields.get("href")
+                ext = ".js" if fields["rel"].lower() == "modulepreload" else ".css"
+            else:
+                return
+            require(len(fields) == len(attrs) and path and len(path) <= 69 and path.endswith(ext)
+                    and re.fullmatch(r"/assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(js|css)", path),
+                    "unexpected renderer URL")
+            names.add(path[1:])
+
+    parser = References()
+    parser.feed((renderer / "index.html").read_text(encoding="utf-8"))
+    parser.close()
+    require(1 <= len(names) <= 32, "invalid renderer asset count")
+    for name in names:
+        path = renderer / name
+        require(path.is_file() and 0 < path.stat().st_size <= 2097152, f"invalid renderer asset: {name}")
+    expected = dict(index, fixtures=["asset", "asset-reopen"], members=sorted(names),
+                    text_limit=6291456, request={"method": "GET", "max_bytes": 128},
+                    snapshot={"max_bytes": 2097152, "read_limit": 2097152, "modified_ms": 1700000000000},
+                    response={"status": 200, "max_bytes": 2098176})
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer asset policy")
+
+
+def check_session(renderer, policy, asset):
+    """Apply the session bounds to the independently checked asset inventory."""
+    paths = ["index.html", *asset["members"]]
+    require(2 <= len(paths) <= 20, "invalid renderer session client count")
+    require(sum((renderer / name).stat().st_size for name in paths) <= 4194304,
+            "renderer session exceeds total byte limit")
+    expected = dict(asset, fixtures=["session", "session-reopen"], clients=len(paths),
+                    wait={"timeout_ms": 100, "count": 2 * len(paths), "ready": 1},
+                    step_limit=3276800, call_limit=51200, clock_limit=1920, service_limit=1024,
+                    total_bytes=4194304, text_limit=9437184, cell_limit=32768)
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong renderer session policy")
+
+
+def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False,
+               lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False,
+               renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
+               preserve_clear=False, message_bookmark=False):
+    """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
+    members = set(session["members"])
+    for name in session["members"]:
+        if not name.endswith(".css"):
+            continue
+        css = (renderer / name).read_text(encoding="utf-8")
+        # Skip quoted content and comments, keeping the url(...) tokens intact.
+        tokens = re.finditer(r'''(?<![\w-])url\([^)]*(?:\)|\Z)|/\*.*?(?:\*/|\Z)|\\.|'''
+                             r'''"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*' ''', css,
+                             re.IGNORECASE | re.DOTALL | re.VERBOSE)
+        for token in tokens:
+            text = token[0]
+            if text[:4].lower() != "url(" or ".ttf" not in text.lower():
+                continue
+            match = re.fullmatch(r'''(?i:url)\(\s*(["']?)/(assets/[a-zA-Z0-9_-]+-[a-zA-Z0-9_-]{8}\.ttf)\1\s*\)''',
+                                 text)
+            require(match and len(match[2]) <= 68, "invalid renderer font URL")
+            path = renderer / match[2]
+            require(path.is_file() and 0 < path.stat().st_size <= 2097152, "invalid renderer font")
+            members.add(match[2])
+    clients = len(members) + 1
+    require(2 <= clients <= 20, "invalid live renderer client count")
+    require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
+            "live renderer exceeds total byte limit")
+    stale_draft = stale_draft or preserve_clear
+    clear_draft = clear_draft or stale_draft
+    require(not (message_bookmark and clear_draft), "bookmark and clear are separate profiles")
+    conversation_draft = conversation_draft or clear_draft or message_bookmark
+    renderer_checkpoint = renderer_checkpoint or conversation_draft
+    conversation_edit = conversation_edit or renderer_checkpoint
+    conversation_restart = conversation_restart or conversation_edit
+    setup_completion = setup_completion or conversation_restart
+    lambda_layout = lambda_layout or lambda_edit or setup_completion
+    lambda_desktop = lambda_desktop or lambda_layout
+    if lambda_desktop:
+        clients += 3 if lambda_layout else 2
+    expected = dict(session, fixtures=["live"], members=sorted(members), clients=clients,
+                    wait={"timeout_ms": 100, "count": 2 * clients, "ready": 1},
+                    order="index-then-browser", bridge=["setup:get"], ready="ready")
+    if first_run_profile or lambda_desktop:
+        expected.update(bridge=["setup:get", "user:get"],
+                        profile_function="antimatter__preferences__default_profile")
+    if lambda_desktop:
+        expected["guest_bridge"] = {
+            "method": "POST", "path": "/api/bridge", "max_bytes": 256, "response_limit": 1024,
+            "channels": ["surface:get", "surface:open-layout"],
+            "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+        }
+    if lambda_layout:
+        expected["guest_bridge"]["channels"].append("surface:commit-layout")
+        expected["guest_bridge"]["max_bytes"] = 4096
+        reopened = clients if renderer_checkpoint else clients - 1
+        expected["layout"] = {
+            "expected_version": 0, "max_bytes": 3072, "commits": 1,
+            "reopen": {"clients": reopened, "waits": 2 * reopened,
+                       "response_limit": 4096, "read_limit": 921600},
+        }
+    if lambda_edit:
+        expected["edit"] = {"clients": 6, "waits": 12, "member": min(members), "expected_version": 1,
+                            "commits": 2, "name": "Plan", "stale_name": "Old!"}
+    if setup_completion:
+        expected["completion"] = {
+            "clients": 4, "waits": 8, "member": min(members),
+            "save": ["user:set", "setup:complete"], "read": ["user:get", "setup:get"],
+            "name": "Ada", "read_limit": 32768, "max_bytes": 768,
+            "request_limit": 256, "response_limit": 1024,
+        }
+    if conversation_restart:
+        expected["history"] = {
+            "member": min(members), "save": ["conversations:load", "conversations:save"],
+            "read": ["conversations:load"], "save_clients": 4, "read_clients": 3,
+            "save_waits": 8, "read_waits": 6, "request_limit": 1024, "response_limit": 1024,
+            "max_bytes": 768, "read_limit": 32505856, "drain_ms": 10000,
+            "thread": {"id": "desk-1", "title": "A2E notebook", "messages": [],
+                       "createdAt": 1700000000000, "pinnedAt": 1700000000001},
+        }
+    if conversation_edit:
+        expected["history_edit"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 1, "request_limit": 1024, "response_limit": 1024,
+            "message": {"id": "note-1", "role": "user", "content": "Keep this note after restart."},
+            "stale_content": "Replace this with a stale note.",
+        }
+    if renderer_checkpoint:
+        expected["checkpoint"] = {
+            "channel": "conversations:save", "mode": "receipt", "revision": 2, "requests": 1,
+            "request_limit": 1024, "response_limit": 1024,
+            "body_sha256": "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231",
+            "reply_sha256": "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda",
+        }
+    if conversation_draft:
+        expected["history_draft"] = {
+            "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 2, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024,
+            "draft": {"text": "Keep this draft.", "attachments": []},
+            "body_sha256": "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c",
+        }
+        expected["checkpoint"].update(
+            revision=3,
+            body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+            reply_sha256="d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858",
+        )
+    if clear_draft:
+        expected["history_clear"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024, "drafts": {},
+            "body_sha256": "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f",
+        }
+        expected["checkpoint"].update(
+            revision=4,
+            body_sha256="b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665",
+            reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+        )
+    if message_bookmark:
+        expected["history_bookmark"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024,
+            "bookmark": {"id": "pin-note-1", "threadId": "desk-1", "messageId": "note-1",
+                         "createdAt": 1700000000002, "snippet": "Keep this note after restart.", "sourceName": "Ada"},
+            "body_sha256": "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6",
+            "delayed_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+        }
+        expected["checkpoint"].update(
+            revision=4,
+            body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
+            reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+        )
+    if stale_draft or message_bookmark:
+        expected["history_stale"] = {
+            "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+            "member": min(members), "base_revision": 3, "current_revision": 4, "thread_revision": 2,
+            "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
+            "body_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
+        }
+        if preserve_clear or message_bookmark:
+            expected["history_stale"]["allow_replace"] = False
+    if stale_draft and not preserve_clear:
+        expected["checkpoint"].update(
+            revision=5,
+            body_sha256="5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e",
+            reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
+        )
+    require(json.dumps(policy, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "wrong live renderer policy")
+
+
+def check_profile(reply, receipt):
+    """Check the direct guest result without the live bridge or a host provider."""
+    require(reply["event"] == "nil.executed" and reply["execution"] == "anpg-native-nil"
+            and reply["role"] == "server" and reply["function"] == "antimatter__preferences__default_profile"
+            and reply["reliquary_sha256"] == receipt["sha256"] and reply["sha256"] == receipt["roles"]["server"]
+            and isinstance(reply["value"], str), "wrong first-run profile call")
+
+    def fields(pairs):
+        require(len(pairs) == 4 and len(dict(pairs)) == 4, "wrong first-run profile fields")
+        return dict(pairs)
+
+    profile = json.loads(reply["value"], object_pairs_hook=fields)
+    require(json.dumps(profile, sort_keys=True) == '{"about": "", "name": "", "pronouns": "", "updatedAt": 0}',
+            "wrong first-run profile defaults")
 
 
 def check_resources(root):
@@ -97,13 +316,21 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 11)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 30)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
         require(("engine" in policy) == (revision >= 8), "wrong engine scope")
         require(("movie" in policy) == (revision >= 9), "wrong movie scope")
-        require(("health" in policy) == (revision == 10), "wrong health scope")
+        require(("health" in policy) == (revision >= 10), "wrong health scope")
+        require(("repeat" in policy) == (revision >= 12), "wrong repeat scope")
+        require(("index" in policy) == (revision >= 13), "wrong renderer index scope")
+        require(("asset" in policy) == (revision >= 14), "wrong renderer asset scope")
+        require(("session" in policy) == (revision >= 15), "wrong renderer session scope")
+        require(("live" in policy) == (revision >= 16), "wrong live renderer scope")
+        if revision >= 16:
+            require(adapter, "live renderer requires a WebView adapter")
+            support_files.add("probe_live.py")
         require("pattern_sha256" not in policy or revision >= 7, "pattern helper outside relay scope")
         require(revision < 8 or "pattern_sha256" in policy, "engine requires a pattern helper")
         if revision >= 2:
@@ -185,7 +412,7 @@ def check(bundle, scratch):
                 expected["server"] += ["net.wait", "net.next_ready"]
                 movie = {
                     "fixtures": ["movie", "movie-reopen"], "call_limit": 8192,
-                    "clock_limit": 96, "local_limit": 256,
+                    "clock_limit": 96, "local_limit": 288 if revision >= 11 else 256,
                     "missing": ["/state/movie-generator-binding.json", "/state/movie-comfy-binding.json",
                                 "/state/movie-video-endpoint-binding.json"],
                     "rooted_missing": ["/state/universes", "/state/node-agent"],
@@ -195,18 +422,42 @@ def check(bundle, scratch):
                 }
                 require(json.dumps(policy["movie"], sort_keys=True) == json.dumps(movie, sort_keys=True),
                         "wrong movie policy")
-            if revision == 10:
+            if revision >= 10:
                 expected["server"] += ["net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                                        "net.received", "net.send_some", "net.unwatch", "net.close"]
                 health = {
                     "fixtures": ["health", "health-reopen"], "call_limit": 8192,
-                    "clock_limit": 128, "local_limit": 256, "clients": 1,
+                    "clock_limit": 128, "local_limit": 288 if revision >= 11 else 256, "clients": 1,
                     "wait": {"timeout_ms": 100, "count": 2, "ready": 1},
                     "request": {"method": "GET", "path": "/healthz", "max_bytes": 128},
                     "response": {"status": 200, "max_bytes": 1024},
                 }
                 require(json.dumps(policy["health"], sort_keys=True) == json.dumps(health, sort_keys=True),
                         "wrong health policy")
+            if revision >= 12:
+                repeat = dict(health, fixtures=["repeat", "repeat-reopen"], clients=2,
+                              step_limit=327680, call_limit=10240, clock_limit=192,
+                              wait={"timeout_ms": 100, "count": 4, "ready": 1})
+                require(json.dumps(policy["repeat"], sort_keys=True) == json.dumps(repeat, sort_keys=True),
+                        "wrong repeat policy")
+            if revision >= 13:
+                expected["server"].append("file.read_rooted_snapshot")
+                index = dict(health, fixtures=["index", "index-reopen"], step_limit=327680, cell_limit=10240,
+                             call_limit=10240, clock_limit=192,
+                             request={"method": "GET", "path": "/", "max_bytes": 128},
+                             setup={"path": "/state/setup.json", "function": "antimatter__setup__default_setup"},
+                             snapshot={"path": "/renderer/index.html", "max_bytes": 2048,
+                                       "read_limit": 2097152, "modified_ms": 1700000000000},
+                             response={"status": 200, "max_bytes": 2816})
+                require(json.dumps(policy["index"], sort_keys=True) == json.dumps(index, sort_keys=True),
+                        "wrong renderer index policy")
+            if revision >= 19:
+                expected["server"] += ["file.create_verified_rooted_file",
+                                       "file.read_verified_rooted_snapshot_with_permissions"]
+            if revision >= 21:
+                expected["server"] += ["file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"]
+            if revision == 20:
+                expected["server"] += ["file.rooted_stage_removal_open", "file.rooted_stage_unlink_file"]
         require(policy["operations"] == expected, "unexpected probe authority")
         for role, operations in expected.items():
             inventory = metadata["report"]["roles"][role]["interop_targets"]
@@ -215,7 +466,11 @@ def check(bundle, scratch):
             for operation in operations:
                 site = (("std_time", operation.removeprefix("std_time.")) if operation.startswith("std_time.")
                         else ("intrinsic", operation))
-                require(site in declared, f"{role}: missing signed call site for {operation}")
+                if role == "server" and operation == "std_time.now" and site not in declared:
+                    count = metadata["report"]["roles"][role]["opcodes"].get("TIME_NOW")
+                    require(type(count) is int and 0 < count <= 1_000_000, "missing server wall-clock opcode")
+                else:
+                    require(site in declared, f"{role}: missing signed call site for {operation}")
     require({p.name for p in public.parent.iterdir()} == support_files
             and not any(bundle.rglob("*.key")), "unexpected signing material or launcher files")
 
@@ -260,6 +515,31 @@ def check(bundle, scratch):
     for source, dest in ((image, extracted), (renamed, second)):
         require(json.loads(invoke(cli, "unpack", source, dest)) == receipt, "unpack receipt differs")
     first = check_resources(extracted)
+    if policy and revision >= 13:
+        require(0 < (extracted / "share/antimatter/renderer/index.html").stat().st_size <= 2048,
+                "renderer index outside signed probe limit")
+    if policy and revision >= 14:
+        check_assets(extracted / "share/antimatter/renderer", policy["asset"], index)
+        member = policy["asset"]["members"][0]
+        for args in (("server", "asset"), ("desktop", "asset", member),
+                     ("server", "asset-reopen", "index.html"), ("server", "index", member),
+                     ("server", "asset", member, member)):
+            invoke(cli, "probe", renamed, *args, reject=True)
+    if policy and revision >= 15:
+        check_session(extracted / "share/antimatter/renderer", policy["session"], policy["asset"])
+        for scenario in ("session", "session-reopen"):
+            invoke(cli, "probe", renamed, "desktop", scenario, reject=True)
+            invoke(cli, "probe", renamed, "server", scenario, member, reject=True)
+    if policy and revision >= 16:
+        check_live(extracted / "share/antimatter/renderer", policy["live"], policy["session"],
+                   first_run_profile=revision >= 17, lambda_desktop=revision >= 18,
+                   lambda_layout=revision >= 19, lambda_edit=revision == 20, setup_completion=revision >= 21,
+                   conversation_restart=revision >= 22, conversation_edit=revision >= 23,
+                   renderer_checkpoint=revision >= 24, conversation_draft=revision >= 25,
+                   clear_draft=26 <= revision <= 28, stale_draft=revision in (27, 28),
+                   preserve_clear=revision == 28, message_bookmark=revision == 29)
+        invoke(cli, "probe", renamed, "server", "live", reject=True)
+        invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")
     expected_chunks = [{"path": name, "length": (extracted / name).stat().st_size, "sha256": digest}
                        for name, digest in sorted(first.items()) if name != "a2e.json"]
@@ -320,6 +600,14 @@ def check(bundle, scratch):
     require(events == ["reliquary.admitted", "nil.executed"] * 2, "wrong direct admission order")
     trace.unlink()
 
+    if policy and revision >= 17:
+        require(receipt["grants"] == ["edition_read"], "profile requires the ordinary edition-only grant")
+        profile = json.loads(invoke(probe, "call", renamed, "server", policy["live"]["profile_function"]))
+        check_profile(profile, receipt)
+        events = [json.loads(line)["event"] for line in trace.read_bytes().splitlines()]
+        require(events == ["reliquary.admitted", "nil.executed"], "wrong profile admission order")
+        trace.unlink()
+
     if policy is not None:
         for name in sorted(f for f in support_files if f.endswith(".py")):
             shutil.copy2(public.parent / name, support / name)
@@ -345,6 +633,7 @@ def check(bundle, scratch):
         trace.unlink()
         require(not reached.exists() and not any(temporary.iterdir()), "probe leaked a launch or projection")
 
+    member = policy["asset"]["members"][0] if policy and revision >= 14 else "assets/main-abcdefgh.js"
     candidate = scratch / "candidate.re"
     destination = scratch / "must not be published"
 
@@ -362,7 +651,12 @@ def check(bundle, scratch):
                      ("probe", candidate, "server", "engine"), ("probe", candidate, "server", "engine-reopen"),
                      ("probe", candidate, "server", "movie"), ("probe", candidate, "server", "movie-reopen"),
                      ("probe", candidate, "server", "health"), ("probe", candidate, "server", "health-reopen"),
-                     ("probe", candidate, "desktop", "paired")):
+                     ("probe", candidate, "server", "repeat"), ("probe", candidate, "server", "repeat-reopen"),
+                     ("probe", candidate, "server", "index"), ("probe", candidate, "server", "index-reopen"),
+                     ("probe", candidate, "server", "asset", member),
+                     ("probe", candidate, "server", "asset-reopen", member),
+                     ("probe", candidate, "server", "session"), ("probe", candidate, "server", "session-reopen"),
+                     ("probe", candidate, "desktop", "paired"), ("probe", candidate, "desktop", "live")):
             invoke(probe, *args, reject=True)
             require(not os.path.lexists(destination), f"{case}: published an output directory")
         print(f"Rejected {case} before publication, trace or launch")

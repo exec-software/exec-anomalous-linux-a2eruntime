@@ -1,4 +1,4 @@
-# ADR 0013 — Follow media defaults through one idle server turn
+# ADR 0014 — Follow media defaults through one idle server turn
 
 ## Problem
 

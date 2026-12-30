@@ -1,4 +1,4 @@
-# ADR 0014 — Test one HTTP exchange on private loopback
+# ADR 0015 — Test one HTTP exchange on private loopback
 
 ## Problem
 

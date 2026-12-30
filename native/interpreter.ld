@@ -1,3 +1,5 @@
+/* Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+ * SPDX-License-Identifier: MIT */
 /* Only the Linux interpreter uses a separate constant pool in the task
  * arena. The signed delivery loader still uses guest.ld. */
 ENTRY(_start)

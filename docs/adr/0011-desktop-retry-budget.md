@@ -1,4 +1,4 @@
-# ADR 0010 — Reproduce desktop readiness limits from a paired receipt
+# ADR 0011 — Reproduce desktop readiness limits from a paired receipt
 
 ## Problem
 

@@ -1,1 +1,3 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
 """A2E build and inspection tools."""

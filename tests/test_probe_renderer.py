@@ -9,10 +9,10 @@ import json
 import socket
 from time import monotonic
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from a2e.probe_renderer import Renderer
+from a2e.probe_renderer import Renderer, _read
 
 
 INDEX = b'<div id="root"></div><script type="module" src="/assets/app.js"></script>'
@@ -39,6 +39,70 @@ def setup_request(server, body=BRIDGE, **overrides):
 
 
 class RendererTests(unittest.TestCase):
+    def test_only_the_exact_checkpoint_can_use_the_larger_save_allowance(self):
+        host = "127.0.0.1:12345"
+        save = "conversations:save"
+
+        def post(body, expected, *, history=b"{}", channels=(save,)):
+            client = Mock()
+            header = (f"POST /api/bridge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode()
+            client.recv.side_effect = [header + body[:512], body[512:]]
+            return _read(client, host, SETUP, guest_channels=channels, history=history, checkpoint=expected)
+
+        def checkpoint(size):
+            template = b'{"channel":"conversations:save","args":[{"pinned":[{"title":""}]},"receipt"]}'
+            return template.replace(b'""', b'"' + b'a' * (size - len(template)) + b'"')
+
+        for length in (512, 513, 516, 1024):
+            body = checkpoint(length)
+            with self.subTest(length=length):
+                self.assertEqual(post(body, body), (save, body))
+                with self.assertRaises(ValueError):
+                    post(body.replace(b'aaa', b'bbb', 1), body)
+                with self.assertRaises(ValueError):
+                    post(body, None)
+                with self.assertRaises(ValueError):
+                    post(body, body, history=None)
+                with self.assertRaises(ValueError):
+                    post(body, body, channels=())
+        for body in (checkpoint(1025), BRIDGE.ljust(516)):
+            with self.assertRaises(ValueError):
+                post(body, body, channels=(save, "surface:commit-layout"))
+        with self.assertRaises(ValueError):
+            post(BRIDGE.ljust(513), checkpoint(516))
+        self.assertIsNone(post(BRIDGE.ljust(512), checkpoint(516)))
+
+    def test_history_body_and_checkpoint_permission_change_together(self):
+        # At the instant sendall hands its last byte to the browser, the
+        # browser can already submit a save on a second connection.
+        body = b'{"channel":"conversations:load","args":[]}'
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                server = Renderer(FILES, SETUP)
+                server._host = "127.0.0.1:12345"
+                server._history = b'{"ok":true,"result":{"revision":4}}'
+                client = Mock()
+                client.recv.return_value = (
+                    f"POST /api/bridge HTTP/1.1\r\nHost: {server._host}\r\nOrigin: http://{server._host}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+                server._clients.add(client)
+
+                def send(data):
+                    if data == server._history:
+                        self.assertTrue(server._lock.locked())
+                        self.assertEqual(server._history_requests, 0)
+                        if fail:
+                            raise BrokenPipeError
+
+                client.sendall.side_effect = send
+                server._serve(client)
+                self.assertEqual(client.sendall.call_args.args, (server._history,))
+                self.assertEqual(server._history_requests, 0 if fail else 1)
+                self.assertEqual(server._bytes, 0 if fail else len(server._history))
+                self.assertEqual(server._rejected, int(fail))
+                self.assertFalse(server._lock.locked())
+
     def test_main_document_assets_and_only_the_guest_setup(self):
         with Renderer(FILES, SETUP) as server:
             self.assertRegex(server.address, r"^http://127\.0\.0\.1:[1-9][0-9]*/$")
@@ -90,6 +154,21 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(request(server, "/api/bridge", "POST", BRIDGE,
                                      **{"Content-Type": "application/json"})[0], 403)
             self.assertEqual(request(server, "/api/bridge")[0], 403)
+        self.assertEqual(server.receipt()["setup_requests"], 0)
+
+    def test_header_refusal_finishes_even_when_the_post_body_is_still_arriving(self):
+        with Renderer(FILES, SETUP) as server:
+            url = urlsplit(server.address)
+            with socket.create_connection((url.hostname, url.port), timeout=2) as client:
+                header = (f"POST /api/bridge HTTP/1.1\r\nHost: {url.netloc}\r\nOrigin: null\r\n"
+                          "Content-Type: application/json\r\nContent-Length: 6144\r\n\r\n")
+                client.sendall(header.encode() + b"x" * 6144)
+                with client.makefile("rb") as stream:
+                    headers, body = stream.read().split(b"\r\n\r\n")
+                self.assertTrue(headers.startswith(b"HTTP/1.1 403 Forbidden"))
+                self.assertIn(f"Content-Length: {len(body)}".encode(), headers)
+                self.assertEqual(json.loads(body)["ok"], False)
+        self.assertEqual(server.receipt()["rejected"], 1)
         self.assertEqual(server.receipt()["setup_requests"], 0)
 
     def test_ambiguous_or_oversized_requests_are_never_served(self):

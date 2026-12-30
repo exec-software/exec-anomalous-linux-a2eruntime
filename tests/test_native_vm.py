@@ -16,9 +16,10 @@ from a2e.package import build_loader, compress, deployment, descriptor
 from test_inspect_nil import image, instruction as op, text, word
 
 
-def fn(name, result, *body, params=()):
+def fn(name, result, *body, params=(), annotations=()):
     return (text(name) + word(len(params)) + b"".join(map(text, params)) + word(0)
-            + text(result) + word(0) + word(1) + word(0) + word(len(body)) + b"".join(body))
+            + text(result) + word(0) + word(1) + word(len(annotations)) + b"".join(map(text, annotations))
+            + word(len(body)) + b"".join(body))
 
 
 def number(n):
@@ -170,8 +171,52 @@ class NativeVMTests(unittest.TestCase):
                     "reads": 1, "value": 42, "stdout": "", "globals": 0, "patterns": 0,
                 })
 
+    def run_edition(self, raw):
+        """Run one binary edition with fresh records and the same compiled VM."""
+        packed = compress(raw)
+        record = struct.pack("<QQ32s32s", len(packed), len(raw), sha256(packed).digest(), sha256(raw).digest())
+        root = self.root
+        (root / "case.an").write_bytes(deployment(self.loader, record * 2))
+        (root / "case.nil.lz4").write_bytes(packed)
+        (root / "case.anpg").write_bytes(descriptor("server", len(packed)))
+        return subprocess.run([root / "bin/a2e-nil", root / "case.an", "server", root / "case.nil.lz4",
+                               root / "case.anpg", "main"], env={}, capture_output=True, text=True, timeout=10)
+
+    def test_v3_annotations_are_indexed_before_interpreting_main(self):
+        # Identical instructions exercise both type layouts. Function annotations
+        # have their own count even in a v3 edition without type annotations.
+        functions = word(1) + fn("main", "i64", op("NEW_STRUCT", "Box"), number(42), op("SET_FIELD", "n"),
+                                 op("GET_FIELD", "n"), op("RET"), annotations=("@entry",))
+        for flags in (0, 2):
+            with self.subTest(flags=flags):
+                raw = image(3, flags, {2: functions})
+                result = self.run_edition(raw)
+                self.assertEqual((result.returncode, result.stderr), (0, ""), result.stderr)
+                event = json.loads(result.stdout)
+                self.assertEqual(event["sha256"], sha256(raw).hexdigest())
+                self.assertEqual((event["value"], event["steps"], event["calls"]), (42, 5, 1))
+
+    def test_v3_malformed_annotations_fail_in_the_native_index(self):
+        # Preserve framing, compression and both digests. The interpreter must
+        # reject the metadata before it can run an otherwise valid main.
+        record = word(1) + text("Box") + word(1) + text("n") + text("i64")
+        enum = word(1) + text("Option") + word(1) + text("None") + text("")
+        valid = word(1) + text("@example")
+        main = word(1) + fn("main", "i64", number(42), op("RET"))
+        for flags, types, functions in (
+                (2, record + word(1) + text("missing-at") + enum + valid, main),
+                (2, record + valid + enum + word(1) + text(b"@\xff"), main),
+                (2, record + valid + enum + word(2) + text("@only-one"), main),
+                (2, record + enum, main),
+                (0, record + valid + enum + valid, main),
+                (2, record + valid + enum + valid,
+                 word(1) + fn("main", "i64", number(42), op("RET"), annotations=("@bad\0name",)))):
+            with self.subTest(flags=flags, types=types, functions=functions):
+                result = self.run_edition(image(3, flags, {1: types, 2: functions}))
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertIn("invalid NIL index (guest status 10)", result.stderr)
+
     def check_program(self, *body, value=None, failure=None, types=None, sample=None):
-        """Run one short program with fresh records and the same compiled VM."""
         constants = {"empty": "", "A": "A", "Z": "Z", "nul": "A\0B", "high": b"\xff\0", "utf8": "café"}
         if sample is not None:
             constants["sample"] = sample
@@ -181,14 +226,7 @@ class NativeVMTests(unittest.TestCase):
             2: word(1) + fn("main", kind, *body, op("RET")),
             3: word(len(constants)) + b"".join(text(k) + text(v) for k, v in constants.items()),
         })
-        packed = compress(raw)
-        record = struct.pack("<QQ32s32s", len(packed), len(raw), sha256(packed).digest(), sha256(raw).digest())
-        root = self.root
-        (root / "case.an").write_bytes(deployment(self.loader, record * 2))
-        (root / "case.nil.lz4").write_bytes(packed)
-        (root / "case.anpg").write_bytes(descriptor("server", len(packed)))
-        result = subprocess.run([root / "bin/a2e-nil", root / "case.an", "server", root / "case.nil.lz4",
-                                 root / "case.anpg", "main"], env={}, capture_output=True, text=True, timeout=10)
+        result = self.run_edition(raw)
         if failure:
             self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
             self.assertIn(f"guest status {failure}", result.stderr)
@@ -329,6 +367,78 @@ class NativeVMTests(unittest.TestCase):
                            failure=14)
         self.check_program(none, op("UNWRAP_VARIANT", "1", option, "i64"), failure=14)
 
+    def test_inferred_some_binds_the_record_type_for_option_methods(self):
+        # Matrix emits the two-operand constructor when choosing between
+        # Option.Some holding a prior thread and Option.None.
+        record = "nil::std::nildata::Value"
+        option = f"nil::std::core::Option<{record}>"
+        node = (op("NEW_STRUCT", record), literal("A"), op("SET_FIELD", "encoded"))
+        some = (*node, op("NEW_VARIANT", "Option::Some", "1"))
+        self.check_program(*some, op("IS_VARIANT", "Option::Some", option, record), value=True)
+        self.check_program(*some, op("IS_VARIANT", "Option::None", option, "void"), value=False)
+        self.check_program(*some, op("UNWRAP_VARIANT", "1", option, record), op("GET_FIELD", "encoded"), value="A")
+        scalar = "nil::std::core::Option<i64>"
+        for bad in (op("IS_VARIANT", "Option::None", scalar, "void"),
+                    op("IS_VARIANT", "Option::Some", scalar, "i64"),
+                    op("IS_VARIANT", "Option::Some", option, "i64"),
+                    op("IS_VARIANT", "Option::None", option, record),
+                    op("IS_VARIANT", "Result::Ok", option, record),
+                    op("UNWRAP_VARIANT", "1", option, "i64"),
+                    op("UNWRAP_VARIANT", "1", scalar, record),
+                    op("UNWRAP_VARIANT", "1", scalar, "i64"),
+                    op("UNWRAP_VARIANT", "1", "", record),
+                    op("UNWRAP_VARIANT", "1", f"nil::std::core::Result<{record},text>", record)):
+            with self.subTest(operand=bad):
+                self.check_program(*some, bad, failure=14)
+        for tag in ("Result::Ok", "Result::Error"):
+            result = (*node, op("NEW_VARIANT", tag, "1"))
+            self.check_program(*result, op("IS_VARIANT", "Option::Some", option, record), failure=14)
+            self.check_program(*result, op("IS_VARIANT", "Option::None", option, "void"), failure=14)
+            self.check_program(*result, op("UNWRAP_VARIANT", "1", option, record), failure=14)
+
+    def test_index_read_and_write_both_validate_type_and_bounds(self):
+        array = (number(7), op("NEW_ARRAY_LITERAL", "1", "i64"))
+        self.check_program(*array, number(0), op("GET_INDEX"), value=7)
+        for invalid in (number(-1), number(1), number(2**63 - 1), literal("A")):
+            with self.subTest(index=invalid):
+                self.check_program(*array, invalid, op("GET_INDEX"), failure=14)
+                self.check_program(*array, invalid, number(9), op("SET_INDEX"), failure=14)
+        self.check_program(*array, number(0), literal("A"), op("SET_INDEX"), failure=14)
+        self.check_program(*array, op("GET_INDEX"), failure=16)
+        self.check_program(*array, number(0), op("SET_INDEX"), failure=16)
+
+    def test_hex_integers_and_unsigned_widths_in_global_initializers(self):
+        for spelling, value in (("0xFEeD", 65261), ("+0XAB", 171), ("-0x8000000000000000", -2**63),
+                                ("0x7fffffffffffffff", 2**63-1)):
+            self.check_program(number(spelling), value=value)
+        for spelling in ("0x", "-0x", "0xa!", "0x1.0", "0x8000000000000000", "-0x8000000000000001"):
+            self.check_program(number(spelling), failure=14)
+        for kind, expected in (("u32", 2**32 - 1), ("u64", -1)):
+            self.check_program(number(-1), op("CAST", kind), op("CAST", kind), value=expected)
+            self.check_program(literal("A"), op("CAST", kind), failure=14)
+
+    def test_typed_array_and_record_globals_match_both_storage_operands(self):
+        for kind, item, expected in (("i64", number(7), 7), ("text", literal("A"), "A")):
+            array = f"array<{kind}>"
+            build = (item, op("NEW_ARRAY_LITERAL", "1", kind))
+            save = op("STORE_GLOBAL", "xs", array)
+            self.check_program(*build, save, op("LOAD_GLOBAL", "xs", array), number(0), op("GET_INDEX"),
+                               value=expected)
+            self.check_program(*build, op("STORE_GLOBAL", "xs", "array<bool>"), failure=14)
+            self.check_program(*build, save, op("LOAD_GLOBAL", "xs", "array<bool>"), failure=14)
+        box = (op("NEW_STRUCT", "Box"), number(5), op("SET_FIELD", "n"))
+        self.check_program(*box, op("STORE_GLOBAL", "box", "Box"), op("LOAD_GLOBAL", "box", "Box"),
+                           op("GET_FIELD", "n"), value=5)
+        self.check_program(*box, op("STORE_GLOBAL", "box", "Other"), failure=14)
+        self.check_program(number(2**31), op("STORE_GLOBAL", "n", "i32"), failure=14)
+
+    def test_split_sdk_typed_text_to_bytes(self):
+        convert = op("INTEROP_CALL", "intrinsic", "text.to_bytes", "1", "array<u8>")
+        self.check_program(literal("high"), convert, number(0), op("GET_INDEX"), value=255)
+        self.check_program(number(1), convert, failure=15)
+        self.check_program(literal("nul"), op("INTEROP_CALL", "intrinsic", "text.to_bytes", "1", "text"),
+                           failure=15)
+
     def test_byte_arrays_preserve_raw_text_and_aliases(self):
         to_bytes = op("INTEROP_CALL", "intrinsic", "text.to_bytes", "1", "i64")
         from_bytes = op("INTEROP_CALL", "intrinsic", "text.from_bytes", "1", "i64")
@@ -352,6 +462,14 @@ class NativeVMTests(unittest.TestCase):
         self.check_program(number(1), to_bytes, failure=15)
         self.check_program(number(3), number(42), op("INTEROP_CALL", "intrinsic", "array.new_u8",
                                                     "2", "array<u8>", "i64"), failure=15)
+
+    def test_signed_multiplication_for_renderer_http_dates(self):
+        for left, right, expected in ((-1, 0, 0), (2**40, -129, -129 * 2**40), (-2**62, 2, -2**63)):
+            self.check_program(number(left), number(right), op("MUL", "i64"), value=expected)
+        for left, right in ((-2**63, -1), (2**62, 2), (-2**62, 3)):
+            self.check_program(number(left), number(right), op("MUL", "i64"), failure=16)
+        self.check_program(number(1), op("CAST", "bool"), number(2), op("MUL", "i64"), failure=16)
+        self.check_program(number(3), number(5), op("MUL", "u64"), failure=16)
 
     def test_checked_integer_operations(self):
         self.check_program(number(2**48 + 3), number(2**48 + 1), op("BIT_AND", "i64"), value=2**48 + 1)

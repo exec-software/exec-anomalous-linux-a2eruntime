@@ -1,4 +1,4 @@
-# ADR 0011 — Compare relay startup and Goetic pattern searches
+# ADR 0012 — Compare relay startup and Goetic pattern searches
 
 ## Problem
 

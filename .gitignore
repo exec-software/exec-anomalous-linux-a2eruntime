@@ -1,3 +1,8 @@
-build/
 __pycache__/
 *.py[cod]
+*.key
+*.re
+build/
+
+# Local Djinn packages and build outputs
+/.execute/djinn-void/

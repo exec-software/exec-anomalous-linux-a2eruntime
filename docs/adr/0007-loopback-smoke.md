@@ -1,4 +1,4 @@
-# ADR 0006 — Exercise the listener and finish desktop smoke
+# ADR 0007 — Exercise the listener and finish desktop smoke
 
 ## Scope
 
@@ -76,7 +76,7 @@ upstream Rust codec. Their server/desktop masks are 2/2, 2/6 and 6/6.
 
 Run `python3 -B tests/check_renderer_bridge.py /path/to/pair` to compare
 the four relevant read-only startup requests independently. For a relocated
-pair, pass `--next /path/to/exec-antimatter-next` as well. The setup response
+pair, pass `--next /path/to/exec-anomalous-reliquary-antimatter` as well. The setup response
 matches the Linux release. The restricted controller returns HTTP 403 for
 `surface:get`, `surface:open-layout` and `user:get`. The first refusal selects
 the renderer's classic fallback. Linux returns `lambda` for a new profile.

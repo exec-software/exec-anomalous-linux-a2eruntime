@@ -1,4 +1,4 @@
-# ADR 0009 — Compare Dimension settings across two server processes
+# ADR 0010 — Compare Dimension settings across two server processes
 
 ## Problem
 

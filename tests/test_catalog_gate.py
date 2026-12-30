@@ -34,6 +34,108 @@ MANIFEST = b"/state/vendor/beholdd/manifest.json"
 BINARY = b"ADKS1\0\xff/\x80\x00"
 BOOL_RESULT = "nil::std::core::Result<bool,text>"
 BYTES_RESULT = "nil::std::core::Result<array<u8>,text>"
+SNAPSHOT = "nil::std::io::FileSnapshot"
+SNAPSHOT_RESULT = f"nil::std::core::Result<{SNAPSHOT},text>"
+PERMISSIONS = "nil::std::io::FileSnapshotWithPermissions"
+PERMISSIONS_RESULT = f"nil::std::core::Result<{PERMISSIONS},text>"
+LAYOUT_NAME = b"lambda-layout.json"
+REMOVE_OPEN = "file.rooted_stage_removal_open"
+UNLINK = "file.rooted_stage_unlink_file"
+REMOVAL_TOKEN = (1 << 50) + 7
+VERSIONED_READ = "file.read_versioned_rooted_snapshot"
+OWNED_REPLACE = "file.replace_versioned_owned_rooted_file"
+VERSIONED = "nil::std::io::VersionedFileSnapshot"
+VERSIONED_RESULT = f"nil::std::core::Result<{VERSIONED},text>"
+SAVED_SETUP = b'{"completedAt":null}\n'
+SETUP_DIGEST = sha256(SAVED_SETUP).hexdigest().encode()
+REVISION = b"0123456789abcdef" * 4
+USER_PATH = b"/state/user.json"
+HISTORY_PATH = b"/state/conversations.json"
+HISTORY_RESTART_MODES = ("history-save", "history-read")
+HISTORY_MODES = (*HISTORY_RESTART_MODES, "history-edit", "history-replay")
+CHECKPOINT = (
+    b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"createdAt":1700000000000,'
+    b'"id":"desk-1","messages":[{"content":"Keep this note after restart.","id":"note-1","role":"user"}],'
+    b'"pinnedAt":1700000000001,"revision":2,"title":"A2E notebook"}],"activeThreadId":"desk-1",'
+    b'"pinned":[],"drafts":{}},"receipt"]}'
+)
+# The scripted save and the WebView checkpoint have different object
+# ordering and different store revisions. Preserve both byte streams.
+DRAFT_SAVE = (
+    b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"id":"desk-1","title":"A2E notebook",'
+    b'"messages":[{"id":"note-1","role":"user","content":"Keep this note after restart."}],'
+    b'"createdAt":1700000000000,"pinnedAt":1700000000001,"revision":2}],"activeThreadId":"desk-1",'
+    b'"pinned":[],"drafts":{"desk-1":{"text":"Keep this draft.","attachments":[]}}},"receipt"]}'
+)
+DRAFT_RECEIPT = b'{"ok":true,"result":{"revision":3,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}}'
+
+
+def draft_records():
+    def snapshot(patch):
+        return json.dumps(dict(patch, version=1), sort_keys=True, separators=(",", ":")).encode()
+
+    browser = json.loads(CHECKPOINT)
+    current = browser["args"][0]
+    before = snapshot(current)
+    current.update(revision=3, drafts=json.loads(DRAFT_SAVE)["args"][0]["drafts"])
+    return before, snapshot(current), json.dumps(browser, separators=(",", ":")).encode()
+
+
+DRAFT_BASE, DRAFT_FILE, DRAFT_CHECKPOINT = draft_records()
+# The clear request uses the restored thread's field order from CHECKPOINT.
+# Only the first revision is the store revision. The thread stays at 2.
+CLEAR_SAVE = CHECKPOINT.replace(b'"revision":2', b'"revision":3', 1)
+CLEAR_FILE = DRAFT_BASE.replace(b'"revision":2', b'"revision":4', 1)
+CLEAR_RECEIPT = DRAFT_RECEIPT.replace(b'"revision":3', b'"revision":4', 1)
+CLEAR_CHECKPOINT = CHECKPOINT.replace(b'"revision":2', b'"revision":4', 1)
+# The stale writer submits the old WebView request unchanged. Linux restores
+# the draft at revision 5 even though revision 4 had already cleared it.
+STALE_FILE = DRAFT_FILE.replace(b'"revision":3', b'"revision":5', 1)
+STALE_RECEIPT = DRAFT_RECEIPT.replace(b'"revision":3', b'"revision":5', 1)
+STALE_CHECKPOINT = DRAFT_CHECKPOINT.replace(b'"revision":3', b'"revision":5', 1)
+
+
+@dataclass(frozen=True)
+class DraftCase:
+    name: str
+    revision: int
+    prior: bytes
+    save: bytes
+    record: bytes
+    receipt: bytes
+    checkpoint: bytes
+    second_save: bytes | None = None
+
+    @property
+    def load(self):
+        return b'{"ok":true,"result":' + self.record + b'}'
+
+
+DRAFT = DraftCase("draft", 3, DRAFT_BASE, DRAFT_SAVE, DRAFT_FILE, DRAFT_RECEIPT, DRAFT_CHECKPOINT)
+CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, CLEAR_SAVE)
+STALE = DraftCase("stale", 5, CLEAR_FILE, DRAFT_CHECKPOINT, STALE_FILE, STALE_RECEIPT, STALE_CHECKPOINT)
+PRESERVE = replace(CLEAR, prior=CLEAR_FILE, save=DRAFT_CHECKPOINT, second_save=None)
+
+
+def bookmark_case():
+    save = json.loads(DRAFT_CHECKPOINT)
+    patch = save["args"][0]
+    patch["pinned"] = [dict(id="pin-note-1", threadId="desk-1", messageId="note-1", createdAt=1700000000002,
+                            snippet="Keep this note after restart.", sourceName="Ada")]
+    first = json.dumps(save, separators=(",", ":")).encode()
+    record = json.dumps(dict(patch, version=1, revision=4), sort_keys=True, separators=(",", ":")).encode()
+    patch.update(revision=4, pinned=json.loads(record)["pinned"])
+    checkpoint = json.dumps(save, separators=(",", ":")).encode()
+    return DraftCase("bookmark", 4, DRAFT_FILE, first, record, CLEAR_RECEIPT, checkpoint, DRAFT_CHECKPOINT)
+
+
+BOOKMARK = bookmark_case()
+INDEX = bytes(range(256)) * 8
+HEADER = b"h" * 768
+ASSET_NAME = b"assets/main-AbCd_123.js"
+FONT_NAME = b"assets/z-12345678.ttf"
+MAX_ASSETS = {f"name{i}": f"assets/file-{i:08d}.js".encode() for i in range(19)}
+ASSET = bytes(range(256)) * 8192
 
 
 @dataclass(frozen=True)
@@ -69,7 +171,7 @@ def net_call(target, *args, result=INT_RESULT):
     return [*body, service("net." + target, len(args), result)]
 
 
-def health_turn():
+def health_turn(peer=PEER):
     """A complete socket transcript, at the request and response byte limits."""
     return [
         (net_call("listen", "host", 34567, 512), Exchange("net.listen", b"127.0.0.1", 34567, 512, value=LISTENER)),
@@ -77,23 +179,239 @@ def health_turn():
         (net_call("watch", LISTENER, 1), Exchange("net.watch", first=LISTENER, second=1, value=1)),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
         (net_call("next_ready"), Exchange("net.next_ready", value=LISTENER * 8 + 1)),
-        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=PEER)),
-        (net_call("set_blocking", PEER, False), Exchange("net.set_blocking", first=PEER)),
-        (net_call("set_no_delay", PEER, True), Exchange("net.set_no_delay", first=PEER, second=1, value=1)),
-        (net_call("peer_address", PEER, result=TEXT_RESULT),
-         Exchange("net.peer_address", first=PEER, data=b"127.0.0.1:65535")),
-        (net_call("watch", PEER, 1), Exchange("net.watch", first=PEER, second=1, value=2)),
+        (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER, value=peer)),
+        (net_call("set_blocking", peer, False), Exchange("net.set_blocking", first=peer)),
+        (net_call("set_no_delay", peer, True), Exchange("net.set_no_delay", first=peer, second=1, value=1)),
+        (net_call("peer_address", peer, result=TEXT_RESULT),
+         Exchange("net.peer_address", first=peer, data=b"127.0.0.1:65535")),
+        (net_call("watch", peer, 1), Exchange("net.watch", first=peer, second=1, value=2)),
         (net_call("accept", LISTENER), Exchange("net.accept", first=LISTENER)),
         (net_call("next_ready"), Exchange("net.next_ready")),
         (net_call("wait", 100), Exchange("net.wait", first=100, value=1)),
-        (net_call("next_ready"), Exchange("net.next_ready", value=PEER * 8 + 1)),
-        (net_call("receive", PEER, 65536), Exchange("net.receive", first=PEER, second=65536, value=128)),
+        (net_call("next_ready"), Exchange("net.next_ready", value=peer * 8 + 1)),
+        (net_call("receive", peer, 65536), Exchange("net.receive", first=peer, second=65536, value=128)),
         (net_call("received", result=TEXT_RESULT), Exchange("net.received", data=b"r" * 128)),
         (net_call("next_ready"), Exchange("net.next_ready")),
-        (net_call("send_some", PEER, "large", 0), Exchange("net.send_some", b"x" * 1024, first=PEER, value=1024)),
-        (net_call("unwatch", PEER), Exchange("net.unwatch", first=PEER, value=1)),
-        (net_call("close", PEER), Exchange("net.close", first=PEER, value=1)),
+        (net_call("send_some", peer, "large", 0), Exchange("net.send_some", b"x" * 1024, first=peer, value=1024)),
+        (net_call("unwatch", peer), Exchange("net.unwatch", first=peer, value=1)),
+        (net_call("close", peer), Exchange("net.close", first=peer, value=1)),
     ]
+
+
+def browser_turn(turn, request, snapshot=None):
+    """One guest peer, optionally reading a single signed static file."""
+    events = health_turn(PEER - turn)
+    events[14] = events[14][0], replace(events[14][1], value=len(request))
+    events[15] = events[15][0], replace(events[15][1], data=request)
+    if snapshot:
+        key, name = snapshot
+        events.insert(17, (index_read(name=key), replace(index_reply(), payload=name)))
+    return events[3:] if turn else events
+
+
+def bridge_post(name="surface:get", size=256, *, body=None):
+    if body is None:
+        body = json.dumps({"channel": name, "args": []}, separators=(",", ":")).encode()
+    header = b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nX-Test: "
+    tail = f"\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+    return header.ljust(size-len(tail), b"x") + tail
+
+
+def layout_turns(size=4096):
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, bridge_post()) +
+            browser_turn(2, bridge_post("surface:open-layout")) +
+            browser_turn(3, bridge_post("surface:commit-layout", size)))
+
+
+def array_bytes(size):
+    return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "255"),
+            op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8")]
+
+
+def layout_create(size, parents=False):
+    return [op("PUSH_CONST_STR", key) for key in ("root", "id", "layout")] + [
+        *array_bytes(size), op("PUSH_CONST", str(int(parents))), op("CAST", "bool"), service(probe.LAYOUT_CREATE, 5)]
+
+
+def layout_creation(size):
+    return Exchange(probe.LAYOUT_CREATE, ROOT + IDENTITY + LAYOUT_NAME + b"\xff" * size,
+                    len(ROOT), len(IDENTITY), len(LAYOUT_NAME), value=1)
+
+
+def committed_turns(size=4096):
+    events = layout_turns(size)
+    events.insert(-3, (layout_create(1), layout_creation(1)))
+    return events
+
+
+def layout_read(limit=921600, result=PERMISSIONS_RESULT):
+    return [op("PUSH_CONST_STR", key) for key in ("root", "id", "layout")] + [
+        op("PUSH_CONST", str(limit)), service(probe.LAYOUT_READ, 4, result)]
+
+
+def layout_snapshot(data):
+    return Exchange(probe.LAYOUT_READ, ROOT + IDENTITY + LAYOUT_NAME, len(ROOT), len(IDENTITY), 921600,
+                    1701234567890, data + sha256(data).hexdigest().encode())
+
+
+def removal_open(limit=921600, result=INT_RESULT):
+    return [*layout_read(limit)[:-1], service(REMOVE_OPEN, 4, result)]
+
+
+def unlink(token=REMOVAL_TOKEN):
+    return [op("PUSH_CONST", str(token)), service(UNLINK, 1)]
+
+
+def edit_turns():
+    """A read, one replacement and a conflicting large POST on the same listener."""
+    restore = browser_turn(3, bridge_post("surface:open-layout"))
+    restore.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+    edit = browser_turn(4, bridge_post("surface:commit-layout", 4096))
+    edit[-3:-3] = [
+        (layout_create(1), layout_creation(1)),
+        (write(True), Exchange(probe.WRITE, SETTINGS + BINARY, len(SETTINGS), 1, value=1)),
+        (removal_open(), Exchange(REMOVE_OPEN, ROOT + IDENTITY + LAYOUT_NAME, len(ROOT), len(IDENTITY),
+                                  921600, REMOVAL_TOKEN)),
+        (unlink(), Exchange(UNLINK, first=REMOVAL_TOKEN, value=1)),
+    ]
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) +
+            browser_turn(2, bridge_post()) + restore + edit +
+            browser_turn(5, bridge_post("surface:commit-layout", 4096)))
+
+
+def user_write():
+    return [op("PUSH_CONST_STR", "user_path"), *write(True)[1:]]
+
+
+def versioned_read(limit=32768, result=VERSIONED_RESULT):
+    return [op("PUSH_CONST_STR", key) for key in ("state", "id", "setup")] + [
+        op("PUSH_CONST", str(limit)), service(VERSIONED_READ, 4, result)]
+
+
+def owned_replace(digest="digest", revision="revision", limit=32768, *, identity="id", size=1):
+    return [op("PUSH_CONST_STR", key) for key in ("state", identity, "setup", digest, revision)] + [
+        *array_bytes(size), op("PUSH_CONST", str(limit)), service(OWNED_REPLACE, 7, TEXT_RESULT)]
+
+
+def setup_turns(save):
+    """User and wizard exchanges, including the versioned replacement on save."""
+    user = browser_turn(2, bridge_post("user:set" if save else "user:get"))
+    setup = browser_turn(3, bridge_post("setup:complete" if save else "setup:get"))
+    if save:
+        user.insert(-3, (user_write(), Exchange(probe.WRITE, USER_PATH + BINARY, len(USER_PATH), 1, value=1)))
+    else:
+        user.insert(-3, (index_read("state", "user", 32768), Exchange(probe.INDEX_READ, b"user.json", 32768,
+                         value=1701111111111, data=BINARY + sha256(BINARY).hexdigest().encode())))
+    setup.insert(-3, (index_read("state", "setup", 32768), Exchange(probe.INDEX_READ, b"setup.json", 32768,
+                      value=1702222222222, data=SAVED_SETUP + SETUP_DIGEST)))
+    if save:
+        target = b"/state" + IDENTITY + b"setup.json"
+        setup[-3:-3] = [
+            (versioned_read(), Exchange(VERSIONED_READ, target, 6, len(IDENTITY), 32768,
+                                        1702222222222, SAVED_SETUP + SETUP_DIGEST + REVISION)),
+            (owned_replace(), Exchange(OWNED_REPLACE, target + SETUP_DIGEST + REVISION + b"\xff",
+                                       6, len(IDENTITY), 32768, data=b"d" * 64)),
+        ]
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) + user + setup)
+
+
+def history_write(size=768, replace=False):
+    return [op("PUSH_CONST_STR", "history"), *array_bytes(size), *write(replace)[3:]]
+
+
+def history_read(limit=32505856):
+    return [op("PUSH_CONST_STR", "history"), *read(limit)[1:]]
+
+
+def history_turns(save):
+    """Fresh load, then create. A new server loads the bounded record once."""
+    load = browser_turn(2, bridge_post("conversations:load"))
+    if save:
+        update = browser_turn(3, bridge_post("conversations:save", 1024))
+        update.insert(-3, (history_write(), Exchange(probe.WRITE, HISTORY_PATH + b"\xff" * 768,
+                                                    len(HISTORY_PATH), value=1)))
+        load += update
+    else:
+        load.insert(-3, (history_read(), Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"\xff" * 768)))
+    return (browser_turn(0, b"GET /", ("index", b"index.html")) +
+            browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME)) + load)
+
+
+def history_edit_turns():
+    """Recover, replace once, then read the replacement during a stale save."""
+    original = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
+    updated = b"\xff" * 768
+    events = [(history_read(), original)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+    first = browser_turn(2, bridge_post("conversations:save", 1024))
+    first[-3:-3] = [
+        (history_read(), original),
+        (history_write(replace=True), Exchange(probe.WRITE, HISTORY_PATH + updated, len(HISTORY_PATH), 1, value=1)),
+    ]
+    stale = browser_turn(3, bridge_post("conversations:save", 1024))
+    stale.insert(-3, (history_read(), replace(original, data=updated)))
+    return events + first + stale
+
+
+def checkpoint_turns():
+    """Recovery, index, surface read, layout reopen and one unchanged checkpoint."""
+    record = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
+    events = [(history_read(), record)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, bridge_post())
+    layout = browser_turn(2, bridge_post("surface:open-layout"))
+    layout.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+    save = browser_turn(3, bridge_post(size=1024, body=CHECKPOINT))
+    save.insert(-3, (history_read(), record))
+    return events + layout + save
+
+
+def draft_turns(mode, case):
+    """Publish, clear or replay a draft and use the same snapshot across restarts."""
+    def read_record(data):
+        call = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"),
+                service("text.from_bytes", 1, "i64"), op("STORE_LOCAL", "record"), op("LOAD_LOCAL", "record")]
+        return call, Exchange(probe.READ, HISTORY_PATH, 32505856, data=data)
+
+    def post(turn, request, key, reply):
+        events = browser_turn(turn, request)
+        peer = PEER - turn
+        events[-3] = net_call("send_some", peer, key, 0), Exchange("net.send_some", reply, first=peer, value=len(reply))
+        return events
+
+    saving = mode in ("history-edit", "history-replay")
+    events = [read_record(case.prior if saving else case.record)]
+    events += browser_turn(0, b"GET /", ("index", b"index.html"))
+    events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+    if mode == "checkpoint":
+        events += browser_turn(2, bridge_post())
+        layout = browser_turn(3, bridge_post("surface:open-layout"))
+        layout.insert(-3, (layout_read(), layout_snapshot(b"{}")))
+        events += layout
+        request = bridge_post(size=1024, body=case.checkpoint)
+        last = post(4, request, case.name + "_receipt", case.receipt)
+    else:
+        if saving:
+            request = bridge_post(size=1024, body=case.save)
+            save = post(2, request, case.name + "_receipt", case.receipt)
+            save.insert(-3, read_record(case.prior))
+            if mode == "history-edit":
+                publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", case.name + "_file"),
+                           service("text.to_bytes", 1, "array<u8>"), *write(True)[3:]]
+                save.insert(-3, (publish, Exchange(probe.WRITE, HISTORY_PATH + case.record,
+                                                   len(HISTORY_PATH), 1, value=1)))
+            events += save
+        if saving and case.second_save:
+            request = bridge_post(size=1024, body=case.second_save)
+            last = post(3, request, case.name + "_receipt", case.receipt)
+        else:
+            last = post(3 if saving else 2, bridge_post("conversations:load"), case.name + "_load", case.load)
+    last.insert(-3, read_record(case.record))
+    return events + last
 
 
 def health_program(turn):
@@ -106,6 +424,32 @@ def health_program(turn):
             body.append(op("POP"))
         replies.append(exchange)
     return body, replies
+
+
+def index_read(root="renderer", name="index", limit=2097152, result=SNAPSHOT_RESULT):
+    return [op("PUSH_CONST_STR", root), op("PUSH_CONST_STR", name), op("PUSH_CONST", str(limit)),
+            service(probe.INDEX_READ, 3, result)]
+
+
+def index_reply():
+    return Exchange(probe.INDEX_READ, b"index.html", first=2097152, value=1700000000000,
+                    data=INDEX + sha256(INDEX).hexdigest().encode())
+
+
+def asset_reply():
+    return Exchange(probe.INDEX_READ, ASSET_NAME, first=2097152, value=1700000000000,
+                    data=ASSET + sha256(ASSET).hexdigest().encode())
+
+
+def choose_slots(*slots):
+    """Only the selector accompanying net.received may affect this turn."""
+    choices = iter(slots)
+
+    def select(page):
+        code = probe.WIRE.unpack_from(page, 4)[1]
+        page[2600] = next(choices) if probe.OPERATIONS[code] == "net.received" else 255
+
+    return select
 
 
 def entropy(size):
@@ -142,7 +486,17 @@ def edition(body, kind, *, types=None, helpers=()):
               "mixed": rb"\srv//apps\..\bin/service", "trailing": b"bin///", "slash": b"/",
               "bare": b"beholdd", "literal": b"a/./..", "dotfile": b".beholdd/config.v2.yaml",
               "host": b"127.0.0.1", "pattern": b"(a)?b", "subject": b"b", "large": b"x" * 1024,
-              "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+              "layout": LAYOUT_NAME, "state": b"/state", "user": b"user.json", "setup": b"setup.json",
+              "user_path": USER_PATH, "history": HISTORY_PATH, "digest": SETUP_DIGEST, "revision": REVISION,
+              "json_op": b"from_json", "checkpoint": CHECKPOINT, "deeper": b"[" + CHECKPOINT + b"]",
+              "framed": "π\0π".encode(), "pi": "π".encode(), "nul": b"\x00",
+              "reopened": b"z" * 4096, "too_long": b"z" * 4097,
+              "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
+              **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK):
+        values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
+                       case.name + "_file": case.record, case.name + "_receipt": case.receipt,
+                       case.name + "_load": case.load})
     constants = word(len(values)) + b"".join(text(k) + text(v) for k, v in values.items())
     parts = {2: word(1 + len(helpers)) + main + b"".join(helpers), 3: constants}
     if types is not None:
@@ -165,7 +519,8 @@ class CatalogGateTests(unittest.TestCase):
         build_loader(root, root, bytes(160), vm=True)
 
     def invoke(self, body, *replies, kind="i64", mode="catalog", failure=None, role="server",
-               denied=None, corrupt=None, types=None, helpers=()):
+               denied=None, corrupt=None, types=None, helpers=(), clocks=None, asset_name=ASSET_NAME,
+               session_names=(b"index.html", ASSET_NAME)):
         root = self.root
         raw = edition(body, kind, types=types, helpers=helpers)
         packed = compress(raw)
@@ -176,14 +531,26 @@ class CatalogGateTests(unittest.TestCase):
         if mode not in (None, "basic", "timed") or (mode == "timed" and role == "desktop"):
             struct.pack_into("<Q", desc, 48, 6)
         (root / "test.anpg").write_bytes(desc)
-        with probe.memory_file("catalog-test") as fd, mmap.mmap(fd, 4096) as page:
+        session = mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit",
+                           "setup-save", "setup-read", "checkpoint", *HISTORY_MODES)
+        asset = (mode == "asset" or session) and asset_name is not None
+        length = probe.ASSET_CHANNEL if asset else 4096
+        bulk = probe.ASSET_OFFSET if asset else probe.BULK
+        with probe.memory_file("catalog-test", asset=asset) as fd, mmap.mmap(fd, length) as page:
+            if asset and session:
+                for i, name in enumerate(session_names[:20]):
+                    start = 1208 + i * 69
+                    page[start:start+len(name)] = name
+                page[2588] = len(session_names)
+            elif asset:
+                page[probe.BULK:probe.BULK + len(asset_name) + 1] = asset_name + b"\0"
             cmd = [root / "bin/a2e-nil"]
             if mode:
                 cmd.extend(("--probe-fd" if mode == "basic" else f"--{mode}-probe-fd", str(fd)))
             cmd.extend((root / "test.an", role, root / "input", root / "test.anpg", "main"))
             env = {"XDG_RUNTIME_DIR": "/host/runtime", "HOME": "/host/home", "XDG_RUNTIME_DIR_EXTRA": "/unmapped",
                    "ANTIMATTER_KEYRING": "auto", "PATH": "/host/bin"}
-            if mode == "health":
+            if session or mode in ("health", "wide-health", "repeat", "index", "asset"):
                 env["ANTIMATTER_PORT"] = "34567"
             with subprocess.Popen(cmd, env=env, pass_fds=(fd,) if mode else (), stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True) as task:
@@ -202,12 +569,18 @@ class CatalogGateTests(unittest.TestCase):
                         size = len(exchange.payload)
                         self.assertEqual(probe.WIRE.unpack_from(page, 4),
                                          (seen, code, size, exchange.first, exchange.second))
-                        self.assertEqual(page[32:32+size], exchange.payload)
+                        extended = exchange.target == probe.LAYOUT_CREATE or (
+                            exchange.target == "checksum.sha256_hex" and size > 1024)
+                        start = bulk if extended or ((asset or mode == "index") and exchange.target == "net.send_some") else 32
+                        self.assertEqual(page[start:start+size], exchange.payload)
                         self.assertEqual(struct.unpack_from("<q", page, 1192), (exchange.third,))
                         data = exchange.data
-                        self.assertLessEqual(len(data), 1024)
+                        long_request = exchange.target == "net.received" and len(data) > 1024
+                        use_bulk = exchange.target in (probe.INDEX_READ, probe.LAYOUT_READ, VERSIONED_READ) or long_request
+                        start = bulk if use_bulk else 32
+                        self.assertLessEqual(len(data), length - bulk if start == bulk else 1024)
                         probe.WIRE.pack_into(page, 4, seen, code, len(data), exchange.value, 0)
-                        page[32:32+len(data)] = data
+                        page[start:start+len(data)] = data
                         if corrupt:
                             corrupt(page)
                         page[0] = exchange.status
@@ -216,6 +589,12 @@ class CatalogGateTests(unittest.TestCase):
                     if task.poll() is None:
                         task.kill()
                 self.assertEqual(seen, len(replies), stderr)
+                if clocks is not None:
+                    self.assertEqual(struct.unpack_from("<II", page, 1056), (clocks, 0))
+                    samples = struct.unpack_from("<16q", page, 1064)
+                    samples += struct.unpack_from(f"<{clocks - 16}q", page, 4096 if session else 1208)
+                    self.assertGreater(samples[0], 0)
+                    self.assertEqual(samples, tuple(sorted(samples)))
                 if denied:
                     self.assertEqual((task.returncode, stdout, page[0]), (1, "", 0), stderr)
                     self.assertIn(denied, stderr)
@@ -266,6 +645,992 @@ class CatalogGateTests(unittest.TestCase):
                                    "net.received", "net.send_some", "net.unwatch", "net.close"):
                 self.invoke(call, mode="movie", failure=15)
 
+    def test_repeat_serves_two_distinct_peers_without_rebinding(self):
+        first = health_turn()
+        second = health_turn(PEER - 1)[3:]  # Same listener, new connected socket.
+        body, replies = health_program(first + second)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *replies,
+                                     mode="repeat", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="repeat", failure=15)
+        self.invoke(body, mode="repeat", role="desktop", denied="startup requires server role")
+        before, replies = health_program(first)
+        for mode in ("health", "wide-health"):
+            self.invoke([*before, *second[0][0]], *replies, mode=mode, failure=15)
+        for wrong in (first[0][0], net_call("accept", LISTENER), net_call("close", PEER)):
+            self.invoke([*before, *wrong], *replies, mode="repeat", failure=15)
+
+    def test_repeat_rejects_closed_peer_token_and_stale_readiness(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        # A completed close cannot authorize the old handle again, whether
+        # it comes from the controller at accept or from the guest later.
+        body, replies = health_program(first + second[3:6])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("set_blocking", PEER, False)], *replies, mode="repeat", failure=15)
+        body, replies = health_program(first + second[3:14])
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER * 8 + 1), mode="repeat", failure=15)
+        self.invoke([*body, *net_call("receive", PEER, 65536)], *replies, mode="repeat", failure=15)
+
+    def test_index_copies_snapshot_before_reusing_bulk_storage_for_send_and_clocks(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # The outgoing message consumes all 2816 bytes, overwriting the original
+        # snapshot and digest. Clock samples are published here only on exit.
+        body = [clock, op("POP")] * 192 + [
+            *before, *index_read(), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+            op("STORE_LOCAL", "snapshot"), op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+            op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64"),
+            op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT), op("POP"), *after]
+        sent = Exchange("net.send_some", HEADER + INDEX, first=PEER, value=2816)
+        transcript = [*replies, index_reply(), sent, *closed]
+        for field, extra, expected in (("sha256", [], sha256(INDEX).hexdigest()),
+                                       ("modified_ms", [], 1700000000000),
+                                       ("content", [op("PUSH_CONST", "1"), op("GET_INDEX")], 1)):
+            with self.subTest(field=field):
+                check = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", field), *extra]
+                self.assertEqual(self.invoke([*body, *check], *transcript, mode="index", clocks=192,
+                                             kind="text" if field == "sha256" else "i64"), expected)
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="index", failure=15)
+        self.invoke(body, *replies, index_reply(), replace(sent, value=2815), mode="index", failure=15)
+
+    def test_asset_copies_full_snapshot_before_reusing_transfer_area_for_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        after, closed = health_program(turn[18:])
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        # A full 2 MiB snapshot includes all byte values. The outgoing header
+        # overwrites its first 1024 bytes, and body bytes overwrite the digest.
+        read = [*before, *index_read(name="asset"), op("UNWRAP_VARIANT", "1", SNAPSHOT_RESULT, SNAPSHOT),
+                op("STORE_LOCAL", "snapshot")]
+        content = [op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "content"), service("text.from_bytes", 1, "i64")]
+        send = [*content, op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        body = [clock, op("POP")] * 192 + [
+            *read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "large"), *send, op("POP"), *after]
+        sent = Exchange("net.send_some", b"x" * 1024 + ASSET, first=PEER, value=2098176)
+        transcript = [*replies, asset_reply(), sent, *closed]
+        self.assertEqual(self.invoke([*body, *content, op("PUSH_CONST", "255"), service("text.byte_at", 2, "i64")],
+                                     *transcript, mode="asset", clocks=192), 255)
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "snapshot"), op("GET_FIELD", "sha256")],
+                                     *transcript, mode="asset", kind="text"), sha256(ASSET).hexdigest())
+        self.invoke([*body, *net_call("wait", 100)], *transcript, mode="asset", failure=15)
+        self.invoke(body, *replies, asset_reply(), replace(sent, value=sent.value - 1), mode="asset", failure=15)
+        self.invoke([*read, op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "oversize"), *send],
+                    *replies, asset_reply(), mode="asset", failure=15)
+
+    def test_session_each_turn_requires_its_bound_snapshot_and_another_peer(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        before, replies = health_program(first[:17])
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="session", failure=15)
+        self.invoke([*before, *index_read()], *replies, replace(index_reply(), data=b"x" + index_reply().data),
+                    mode="session", failure=15)
+        turn = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, responses = health_program(turn)
+        for wrong in (index_read(), second[17][0], net_call("close", PEER)):
+            self.invoke([*body, *wrong], *responses, mode="session", failure=15)
+        turn += [(index_read(name="asset"), asset_reply())] + second[17:]
+        body, responses = health_program(turn)
+        # The VM refuses the first wait after the signed client count.
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received")], *responses,
+                                     mode="session", kind="text"), "r" * 128)
+        self.invoke([*body, *net_call("wait", 100)], *responses, mode="session", failure=15)
+
+    def test_session_rejects_a_peer_from_two_turns_ago(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, b"assets/z-12345678.js")
+        turns = (first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17] +
+                 [(index_read(name="asset"), asset_reply())] + second[17:] + third[3:6])
+        body, replies = health_program(turns)
+        self.invoke(body, *replies[:-1], replace(replies[-1], value=PEER), mode="session",
+                    session_names=names, failure=15)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="session",
+                                     session_names=names), 1)
+
+    def test_live_pins_one_slot_per_request_in_browser_order(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+        body, replies = health_program(turns)
+        # The selected font is required even if the request for the first
+        # asset would have succeeded in the ordered session.
+        for wrong in (index_read(), index_read(name="asset"), second[17][0]):
+            self.invoke([*body, *wrong], *replies, mode="live", session_names=names,
+                        corrupt=choose_slots(0, 2), failure=15)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="session", session_names=names,
+                    corrupt=choose_slots(0, 2), failure=15)
+        font = (index_read(name="font"), replace(index_reply(), payload=FONT_NAME))
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        turns += [font] + second[17:] + third[3:17] + [asset] + third[17:]
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 2, 1)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="live", session_names=names,
+                    corrupt=choose_slots(0, 2, 1), failure=15)
+        names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(18)), FONT_NAME)
+        body, replies = health_program(first[:17] + [(index_read(), index_reply())] + first[17:] +
+                                       second[3:17] + [font] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live",
+                                     session_names=names, corrupt=choose_slots(0, 19)), 1)
+
+    def test_live_cannot_retarget_a_bound_name_through_the_shared_page(self):
+        first, second = health_turn(), health_turn(PEER - 1)
+        turns = first[:17] + [(index_read(), index_reply())] + first[17:] + second[3:17]
+
+        def retarget():
+            select = choose_slots(0, 1)
+
+            def change(page):
+                select(page)
+                page[1208 + 69:1208 + 138] = FONT_NAME.ljust(69, b"\0")
+
+            return change
+
+        body, replies = health_program(turns)
+        self.invoke([*body, *index_read(name="font")], *replies, mode="live", corrupt=retarget(), failure=15)
+        asset = (index_read(name="asset"), replace(index_reply(), payload=ASSET_NAME))
+        body, replies = health_program(turns + [asset] + second[17:])
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="live", corrupt=retarget()), 1)
+
+    def test_live_rejects_out_of_order_index_reuse_and_invalid_slots_on_receipt(self):
+        first, second, third = health_turn(), health_turn(PEER - 1), health_turn(PEER - 2)
+        names = (b"index.html", ASSET_NAME, FONT_NAME)
+        index = first[:17] + [(index_read(), index_reply())] + first[17:]
+        font = second[3:17] + [(index_read(name="font"), replace(index_reply(), payload=FONT_NAME))] + second[17:]
+        for events, slots in ((first[:16], (1,)), (index + second[3:16], (0, 0)),
+                              (index + second[3:16], (0, 3)), (index + second[3:16], (0, 255)),
+                              (index + font + third[3:16], (0, 2, 2))):
+            with self.subTest(slots=slots):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="live", session_names=names,
+                            corrupt=choose_slots(*slots), failure=15)
+
+    def test_only_lambda_extends_one_frame_within_the_existing_instruction_pool(self):
+        padding = op("LABEL", "pad")
+        for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
+                               ("layout-reopen", 10240), ("layout-edit", 10240), ("checkpoint", 10240),
+                               ("setup-save", 10240), ("setup-read", 10240),
+                               *((mode, 10240) for mode in HISTORY_MODES)):
+            with self.subTest(mode=mode):
+                # The return instruction is appended by edition().
+                body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
+                self.assertEqual(self.invoke(body, mode=mode), 1)
+                self.invoke([padding, *body], mode=mode, failure=12)
+        main = [padding] * 10237 + [op("CALL", "helper", "0"), op("PUSH_CONST", "1")]
+        for total in (16384, 16385):
+            helper = function("helper", *([padding] * (total - 10240 - 1)), op("RET"))
+            with self.subTest(total=total):
+                if total == 16384:
+                    self.assertEqual(self.invoke(main, helpers=(helper,), mode="lambda"), 1)
+                else:
+                    self.invoke(main, helpers=(helper,), mode="lambda", failure=12)
+
+    def test_lambda_surface_reads_interleave_with_static_files_at_full_capacity(self):
+        # The table contains 20 static slots. The two POSTs have no filename
+        # and use the last two bits without weakening the live GET order.
+        names = (b"index.html", *MAX_ASSETS.values())
+        turns = browser_turn(0, b"GET /".ljust(128), ("index", names[0]))
+        turns += browser_turn(1, bridge_post())
+        slots = [0, 20]
+        for slot in range(19, 0, -1):
+            turns += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+            slots.append(slot)
+        turns += browser_turn(len(slots), bridge_post("surface:open-layout"))
+        slots.append(21)
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="lambda",
+                                     session_names=names, corrupt=choose_slots(*slots)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="lambda",
+                    session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_lambda_post_slots_are_ordered_one_use_and_method_bound(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        # End at the invalid net.received reply. Oversized POSTs must
+        # already have failed one step earlier at net.receive.
+        for events, slots in ((browser_turn(0, bridge_post())[:16], (2,)),
+                              (first + second[:13], (0, 3)),
+                              (first + second[:13], (0, 4)),
+                              (first + second + browser_turn(2, bridge_post())[:13], (0, 2, 2)),
+                              (first + browser_turn(1, bridge_post(size=257))[:12], (0,)),
+                              (first + browser_turn(1, b"GET /".ljust(129))[:13], (0, 1)),
+                              (first + browser_turn(1, b"POST /api/bridge HTTP/1.1")[:13], (0, 1)),
+                              (first + browser_turn(1, b"GET /")[:13], (0, 2)),
+                              (first + browser_turn(1, b"POST /wrong HTTP/1.1")[:13], (0, 2))):
+            with self.subTest(slots=slots, reply=events[-1][1].data[:24]):
+                body, replies = health_program(events)
+                self.invoke(body, *replies, mode="lambda", corrupt=choose_slots(*slots), failure=15)
+        for mode in ("live", "session"):
+            body, replies = health_program(first + second[:12])
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0), failure=15)
+
+    def test_lambda_only_a_post_can_send_without_reading_the_matching_snapshot(self):
+        first = browser_turn(0, b"GET /", ("index", b"index.html"))
+        second = browser_turn(1, bridge_post())
+        body, replies = health_program(first + second[:14])
+        for wrong in (index_read(), index_read(name="asset"), net_call("send_some", PEER - 1, "oversize", 0)):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2), failure=15)
+        third = browser_turn(2, b"GET /" + ASSET_NAME)
+        body, replies = health_program(first + second + third[:14])
+        for wrong in (index_read(), third[14][0]):
+            self.invoke([*body, *wrong], *replies, mode="lambda", corrupt=choose_slots(0, 2, 1), failure=15)
+
+    def test_layout_long_post_is_copied_before_the_asset_area_is_reused(self):
+        for size in (1024, 1025, 4096):
+            with self.subTest(size=size):
+                body, replies = health_program(committed_turns(size))
+                request = bridge_post("surface:commit-layout", size)
+                # The final HTTP response overwrites the beginning of the
+                # transfer area. Compare the whole saved request in the VM.
+                check = [op("LOAD_LOCAL", "net.received"), service("text.to_bytes", 1, "i64"),
+                         service("checksum.sha256_hex", 1, TEXT_RESULT),
+                         op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+                if size <= 3072:
+                    digest = sha256(request).hexdigest()
+                    reply = Exchange("checksum.sha256_hex", request, data=digest.encode())
+                    self.assertEqual(self.invoke([*body, *check], *replies, reply, kind="text", mode="layout",
+                                                 corrupt=choose_slots(0, 2, 3, 4)), digest)
+                else:
+                    self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received"), op("STRLEN")],
+                                                 *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4)), size)
+
+    def test_layout_full_capacity_still_allows_assets_after_the_commit(self):
+        names = (b"index.html", *MAX_ASSETS.values())
+        turns = committed_turns()
+        slots = [0, 20, 21, 22]
+        for slot in range(19, 0, -1):
+            turns += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+            slots.append(slot)
+        body, replies = health_program(turns)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="layout",
+                                     session_names=names, corrupt=choose_slots(*slots)), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="layout",
+                    session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_layout_commit_rejects_wrong_bulk_path_and_receive_length(self):
+        before = layout_turns()[:-17]
+        for request in (b"POST /api/bridge", b"POST /wrong HTTP/1.1".ljust(1025)):
+            body, replies = health_program(before + browser_turn(3, request)[:13])
+            self.invoke(body, *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for size in (1024, 1026, 4097):
+            body, replies = health_program(layout_turns(1025)[:-4])
+            replies[-1] = replace(replies[-1], data=bridge_post("surface:commit-layout", size))
+            self.invoke(body, *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_only_layout_commit_can_use_the_long_receive_and_the_third_post(self):
+        index = browser_turn(0, b"GET /", ("index", b"index.html"))
+        select = browser_turn(1, bridge_post())
+        last = browser_turn(2, bridge_post("surface:commit-layout", 1025))
+        for sequence, slots in ((index + last[:13], (0, 2)), (index + select + last[:13], (0, 2, 3)),
+                                (index + select + last[:13], (0, 2, 4)), (index + last[:13], (0, 4)),
+                                (index + last[:13], (0, 1)), (layout_turns(4097)[:-5], (0, 2, 3)),
+                                (committed_turns() + browser_turn(4, bridge_post())[:13], (0, 2, 3, 4, 4))):
+            with self.subTest(slots=slots):
+                body, replies = health_program(sequence)
+                self.invoke(body, *replies, mode="layout", corrupt=choose_slots(*slots), failure=15)
+        body, replies = health_program(layout_turns(256)[:-4])
+        self.invoke(body, *replies, mode="lambda", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        body, replies = health_program(committed_turns()[:-3])
+        self.invoke([*body, *net_call("send_some", PEER - 3, "oversize", 0)], *replies,
+                    mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_layout_create_requires_commit_slot_false_parent_flag_and_bounded_bytes(self):
+        first = layout_turns()[:-3]
+        body, replies = health_program(first)
+        unwrap = op("UNWRAP_VARIANT", "1", BOOL_RESULT, "bool")
+        for size in (1, 3072):
+            create = layout_creation(size)
+            self.assertIs(self.invoke([*body, *layout_create(size), unwrap], *replies, create, mode="layout",
+                                      kind="bool", corrupt=choose_slots(0, 2, 3, 4)), True)
+        self.invoke([*body, *layout_create(1), op("POP"), *layout_create(1)], *replies, layout_creation(1),
+                    mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        empty_name = layout_create(1)
+        empty_name[2] = op("PUSH_CONST_STR", "relative")
+        for bad in (layout_create(0), layout_create(3073), layout_create(1, True), empty_name, index_read(),
+                    net_call("send_some", PEER - 3, "large", 0)):
+            self.invoke([*body, *bad], *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        premature, served = health_program(first[:-1])
+        self.invoke([*premature, *layout_create(1)], *served, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for mode in ("layout", "lambda", "session", "live"):
+            self.invoke(layout_create(1), mode=mode, failure=15)
+        body, replies = health_program(layout_turns()[:-20])
+        self.invoke([*body, *layout_create(1)], *replies, mode="layout", corrupt=choose_slots(0, 2, 3), failure=15)
+
+    def test_only_layout_can_hash_a_large_payload(self):
+        for size in (1025, 3072):
+            data = b"\xff" * size
+            digest = sha256(data).hexdigest()
+            checksum = [*array_bytes(size), service("checksum.sha256_hex", 1, TEXT_RESULT),
+                        op("UNWRAP_VARIANT", "1", TEXT_RESULT, "text")]
+            reply = Exchange("checksum.sha256_hex", data, data=digest.encode())
+            for mode in ("layout", "layout-reopen", "layout-edit", "checkpoint"):
+                self.assertEqual(self.invoke(checksum, reply, mode=mode, kind="text"), digest)
+            self.invoke(checksum, mode="lambda", failure=15)
+        self.invoke([*array_bytes(3073), service("checksum.sha256_hex", 1, TEXT_RESULT)], mode="layout", failure=15)
+
+    def test_reopen_returns_typed_private_snapshot_across_the_next_send(self):
+        events = layout_turns()[:-17]
+        body, replies = health_program(events[:-3])
+        long_send = Exchange("net.send_some", b"z" * 4096, first=PEER - 2, value=4096)
+        tail, final = health_program([(net_call("send_some", PEER - 2, "reopened", 0), long_send), *events[-2:]])
+        record = [*layout_read(), op("UNWRAP_VARIANT", "1", PERMISSIONS_RESULT, PERMISSIONS), op("STORE_LOCAL", "r")]
+        for data in (b"{}", bytes(range(256)) * 12):
+            for name, expected in (("content", len(data)), ("sha256", sha256(data).hexdigest()),
+                                   ("modified_ms", 1701234567890), ("permissions", 0o600)):
+                with self.subTest(size=len(data), field=name):
+                    get = [op("LOAD_LOCAL", "r"), op("GET_FIELD", name)]
+                    if name == "content":
+                        get.append(op("LEN"))
+                    kind = "text" if name == "sha256" else "i64"
+                    actual = self.invoke([*body, *record, *tail, *get], *replies, layout_snapshot(data), *final,
+                                         kind=kind, mode="layout-reopen", corrupt=choose_slots(0, 2, 3))
+                    self.assertEqual(actual, expected)
+
+    def test_reopen_is_one_use_and_only_enlarges_the_open_layout_reply(self):
+        body, replies = health_program(layout_turns()[:-20])
+        reply = layout_snapshot(b"{}")
+        for mode in ("layout", "lambda"):
+            self.invoke([*body, *layout_read()], *replies, mode=mode, corrupt=choose_slots(0, 2, 3), failure=15)
+        for call in (layout_create(1), layout_read(limit=921601), layout_read(result=SNAPSHOT_RESULT),
+                     net_call("send_some", PEER - 2, "large", 0)):
+            self.invoke([*body, *call], *replies, mode="layout-reopen", corrupt=choose_slots(0, 2, 3), failure=15)
+        for bad in (layout_snapshot(b""), layout_snapshot(b"z" * 3073), replace(reply, data=b"{}" + b"G" * 64),
+                    replace(reply, status=3, value=0, data=b"error")):
+            self.invoke([*body, *layout_read()], *replies, bad, mode="layout-reopen",
+                        corrupt=choose_slots(0, 2, 3), failure=15)
+        for call in (layout_read(), layout_create(1), net_call("send_some", PEER - 2, "too_long", 0)):
+            self.invoke([*body, *layout_read(), op("POP"), *call], *replies, reply, mode="layout-reopen",
+                        corrupt=choose_slots(0, 2, 3), failure=15)
+        first, reads = health_program(layout_turns()[:-37])
+        for call in (layout_read(), net_call("send_some", PEER - 1, "oversize", 0)):
+            self.invoke([*first, *call], *reads, mode="layout-reopen", corrupt=choose_slots(0, 2), failure=15)
+        sequence = layout_turns(256)[:-4]
+        sequence.insert(-16, (layout_read(), reply))
+        short, received = health_program(sequence)
+        self.invoke(short, *received, mode="layout-reopen", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_edit_session_replaces_once_and_handles_a_second_long_post(self):
+        body, replies = health_program(edit_turns())
+        self.assertEqual(self.invoke([*body, op("LOAD_LOCAL", "net.received"), op("STRLEN")], *replies,
+                                     mode="layout-edit", corrupt=choose_slots(*range(6))), 4096)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="layout-edit",
+                    corrupt=choose_slots(*range(6)), failure=15)
+        self.invoke(body, mode="layout-edit", role="desktop", denied="startup requires server role")
+        self.invoke(body, mode="layout-edit", asset_name=None, denied="bad Linux probe channel")
+        for names in ((b"index.html",), (b"index.html", ASSET_NAME, FONT_NAME)):
+            self.invoke(body, mode="layout-edit", session_names=names, denied="bad renderer session")
+        # The browser modes can reorder assets. The scripted edit cannot
+        # skip past its one static member, even for a valid first POST.
+        out_of_order = browser_turn(0, b"GET /", ("index", b"index.html")) + browser_turn(1, bridge_post())[:13]
+        body, replies = health_program(out_of_order)
+        self.invoke(body, *replies, mode="layout-edit", corrupt=choose_slots(0, 2), failure=15)
+
+    def test_edit_requires_creation_replacement_then_one_matching_removal(self):
+        turns = edit_turns()
+        remove = next(i for i, (_, row) in enumerate(turns) if row.target == REMOVE_OPEN)
+        send = net_call("send_some", PEER - 4, "large", 0)
+        for offset, attempts in (
+            (-2, [write(True), removal_open(), unlink()]),
+            (-1, [write(False), removal_open(), send]),
+            (0, [layout_create(1), write(True), removal_open(921599), removal_open(result=BOOL_RESULT), unlink(), send]),
+            (1, [removal_open(), unlink(REMOVAL_TOKEN + 1), send]),
+            (2, [unlink(), removal_open()]),
+            # No second write, open or unlink is available on the stale request.
+            (len(turns) - remove - 3, [layout_create(1), write(True), removal_open(), unlink()]),
+        ):
+            body, replies = health_program(turns[:remove + offset])
+            for call in attempts:
+                with self.subTest(offset=offset, call=call[-1]):
+                    self.invoke([*body, *call], *replies, mode="layout-edit", corrupt=choose_slots(*range(6)), failure=15)
+        first, replies = health_program(committed_turns()[:-3])
+        self.invoke([*first, *removal_open()], *replies, mode="layout", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for mode in ("layout", "layout-reopen", "lambda", "session", "live"):
+            for call in (removal_open(), unlink()):
+                self.invoke(call, mode=mode, failure=15)
+
+    def test_edit_rejects_unsuccessful_publication_or_cleanup(self):
+        turns = edit_turns()
+        for i, (call, row) in enumerate(turns):
+            if row.target not in (probe.LAYOUT_CREATE, probe.WRITE, REMOVE_OPEN, UNLINK):
+                continue
+            body, replies = health_program(turns[:i])
+            for bad in (replace(row, value=0), replace(row, value=-1), replace(row, value=0, data=b"failure", status=3)):
+                with self.subTest(target=row.target, status=bad.status, value=bad.value):
+                    self.invoke([*body, *call], *replies, bad, mode="layout-edit",
+                                corrupt=choose_slots(*range(5)), failure=15)
+
+    def test_history_recovery_reads_once_before_listen_without_authorizing_a_send(self):
+        reply = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
+        read_length = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"), op("LEN")]
+        for mode in ("layout-reopen", "history-read", "history-edit", "history-replay", "checkpoint"):
+            self.assertEqual(self.invoke(read_length, reply, mode=mode), 768)
+            self.invoke(history_read(32505855), mode=mode, failure=15)
+            self.invoke([*read_length, *history_read()], reply, mode=mode, failure=15)
+            self.invoke(read_length, replace(reply, data=b"x" * 769), mode=mode, failure=15)
+            self.invoke(read_length, replace(reply, status=3, data=b"unavailable"), mode=mode, failure=15)
+            prefix, replies = health_program(browser_turn(0, b"GET /")[:17])
+            self.invoke([*read_length, op("POP"), *prefix, *net_call("send_some", PEER, "large", 0)],
+                        reply, *replies, mode=mode, corrupt=choose_slots(0), failure=15)
+        self.invoke(history_read(), mode="history-save", failure=15)
+        # A fresh listener still needs the startup reads for settings after watch.
+        events = history_turns(False)
+        events.insert(3, (read(), Exchange(probe.READ, SETTINGS, 262144, data=BINARY)))
+        body, replies = health_program(events)
+        self.assertEqual(self.invoke([*read_length, op("POP"), *body, op("PUSH_CONST", "1")], reply, *replies,
+                                     mode="history-read", corrupt=choose_slots(0, 1, 2)), 1)
+
+    def test_history_requires_fixed_peers_and_distinct_save_and_restart_slots(self):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
+            events = history_turns(clients == 4)
+            body, replies = health_program(events)
+            self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode=mode,
+                                         corrupt=choose_slots(*range(clients))), 1)
+            self.invoke([*body, *net_call("wait", 100)], *replies, mode=mode,
+                        corrupt=choose_slots(*range(clients)), failure=15)
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                        denied="bad renderer session")
+            # Fixed static slots cannot be skipped to authorize a POST.
+            early = browser_turn(0, b"GET /", ("index", b"index.html")) + browser_turn(1, bridge_post())[:13]
+            body, replies = health_program(early)
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 2), failure=15)
+
+    def test_history_enforces_slot_specific_request_and_response_limits(self):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
+            events = history_turns(clients == 4)
+            # Only the final save receives more than 256 bytes. Its receive
+            # count is capped at the ordinary wire buffer, even in session mode.
+            for turn in range(2, clients):
+                prefix = events[:next(i for i, (_, row) in enumerate(events)
+                                      if row.target == "net.close" and row.first == PEER - turn + 1) + 1]
+                size = 1025 if turn == 3 else 257
+                attempt = browser_turn(turn, bridge_post("conversations:load", size))
+                body, replies = health_program(prefix + attempt[:13 if mode == "history-save" and turn == 2 else 12])
+                self.invoke(body, *replies, mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
+            body, replies = health_program(events[:-3])
+            self.invoke([*body, *net_call("send_some", PEER - clients + 1, "oversize", 0)], *replies,
+                        mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
+
+    def test_history_rejects_wrong_file_arguments_and_out_of_order_requests(self):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
+            save = clients == 4
+            events = history_turns(save)
+            before, replies = health_program(events[:-4])
+            wrong = [write(), user_write(), history_write(replace=True), history_write(0), history_write(769),
+                     read(32505856), history_read(32505855), history_read() if save else history_write(),
+                     net_call("send_some", PEER - clients + 1, "large", 0)]
+            for call in wrong:
+                self.invoke([*before, *call], *replies, mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
+            # Initial empty load and completed operation never authorize another file exchange.
+            points = [len(events) - 3]
+            if save:
+                points.append(next(i for i, (_, row) in enumerate(events)
+                                   if row.target == "net.send_some" and row.first == PEER - 2))
+            for point in points:
+                before, replies = health_program(events[:point])
+                for call in (history_write(), history_read()):
+                    self.invoke([*before, *call], *replies, mode=mode, corrupt=choose_slots(*range(clients)), failure=15)
+
+    def test_history_rejects_failed_create_or_invalid_read_before_send(self):
+        for mode, clients in zip(HISTORY_RESTART_MODES, (4, 3)):
+            events = history_turns(clients == 4)
+            body, replies = health_program(events[:-3])
+            row = replies.pop()
+            wrong = [replace(row, value=0, status=3, data=b"unavailable")]
+            if clients == 4:
+                wrong.append(replace(row, value=0))
+            else:
+                wrong += [replace(row, data=b""), replace(row, data=b"x" * 769), replace(row, value=1)]
+            for reply in wrong:
+                self.invoke([*body, op("PUSH_CONST", "1")], *replies, reply, mode=mode,
+                            corrupt=choose_slots(*range(clients)), failure=15)
+
+    def test_history_edit_recovers_then_replaces_once_and_replies_to_a_stale_save(self):
+        events = history_edit_turns()
+        body, replies = health_program(events)
+        self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="history-edit",
+                                     corrupt=choose_slots(*range(4))), 1)
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode="history-edit",
+                    corrupt=choose_slots(*range(4)), failure=15)
+        self.invoke(body, mode="history-edit", role="desktop", denied="startup requires server role")
+        self.invoke(body, mode="history-edit", session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                    denied="bad renderer session")
+        first = next(i for i, (_, row) in enumerate(events) if row.target == "net.received" and row.data.startswith(b"POST"))
+        body, replies = health_program(events[:first + 1])
+        self.invoke(body, *replies, mode="history-edit", corrupt=choose_slots(0, 1, 3), failure=15)
+
+    def test_history_edit_reads_before_each_reply_and_only_replaces_after_the_first_read(self):
+        events = history_edit_turns()
+        first, stale = [i for i, (_, row) in enumerate(events) if i and row.target == probe.READ]
+        read_wrong = [history_read(32505855), read(32505856)]
+        write_wrong = [history_write(), user_write(), history_write(0, True), history_write(769, True)]
+        replace_once = history_write(replace=True)
+        for offset, calls in ((first, [*read_wrong, replace_once, net_call("send_some", PEER - 2, "large", 0)]),
+                              (first + 1, [history_read(), *write_wrong, net_call("send_some", PEER - 2, "large", 0)]),
+                              (first + 2, [history_read(), replace_once, net_call("send_some", PEER - 2, "oversize", 0)]),
+                              (stale, [*read_wrong, replace_once, net_call("send_some", PEER - 3, "large", 0)]),
+                              (stale + 1, [history_read(), history_write(), replace_once,
+                                           net_call("send_some", PEER - 3, "oversize", 0)])):
+            body, replies = health_program(events[:offset])
+            for call in calls:
+                with self.subTest(offset=offset, call=call[-1]):
+                    self.invoke([*body, *call], *replies, mode="history-edit",
+                                corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_history_edit_rejects_bad_file_replies_and_excessive_receives(self):
+        events = history_edit_turns()
+        for i, (call, row) in enumerate(events):
+            if row.target == "net.receive" and row.first in (PEER - 2, PEER - 3):
+                failures = [replace(row, value=1025)]
+            elif row.target == probe.READ:
+                failures = [replace(row, data=b""), replace(row, data=b"x" * 769),
+                            replace(row, status=3, data=b"unavailable")]
+            elif row.target == probe.WRITE:
+                failures = [replace(row, value=0), replace(row, value=0, data=b"failed", status=3)]
+            else:
+                continue
+            body, replies = health_program(events[:i])
+            for bad in failures:
+                with self.subTest(index=i, target=row.target, status=bad.status):
+                    self.invoke([*body, *call], *replies, bad, mode="history-edit",
+                                corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_draft_reuses_edit_then_read_and_checkpoint_without_changing_the_thread(self):
+        self.check_draft_sessions(DRAFT)
+
+    def test_clear_draft_replays_the_save_then_reopens_the_cleared_record_read_only(self):
+        self.check_draft_sessions(CLEAR)
+
+    def test_stale_draft_load_and_reopened_checkpoint_read_only_the_restored_record(self):
+        self.check_draft_sessions(STALE)
+
+    def test_history_replay_keeps_revision_four_during_load_and_checkpoint(self):
+        self.check_draft_sessions(PRESERVE, save_mode="history-replay")
+
+    def test_history_replay_only_accepts_a_long_first_post_in_a_fixed_four_client_session(self):
+        mode = "history-replay"
+        events = draft_turns(mode, PRESERVE)
+        body, replies = health_program(events)
+        self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+        self.invoke(body, mode=mode, session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                    denied="bad renderer session")
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+        save, load = [i for i, (_, row) in enumerate(events)
+                      if row.target == "net.received" and row.data.startswith(b"POST")]
+        self.assertEqual([len(events[i][1].data) for i in (save, load)], [1024, 256])
+        body, replies = health_program(events[:save + 1])
+        request = self.invoke([*body, op("LOAD_LOCAL", "net.received")], *replies, mode=mode,
+                              kind="text", corrupt=choose_slots(0, 1, 2))
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], DRAFT_CHECKPOINT)
+        self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 1, 3), failure=15)
+        for index, size in ((save, 1025), (load, 257)):
+            body, replies = health_program(events[:index])
+            replies[-1] = replace(replies[-1], value=size)
+            if index == load:
+                # 257 passes the overall receive cap, then fails once the
+                # controller selects the short load slot at net.received.
+                call, row = events[index]
+                body.extend(call)
+                replies.append(replace(row, data=bridge_post("conversations:load", size)))
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+
+    def test_history_replay_reads_on_recovery_and_before_both_replies_without_a_write(self):
+        mode = "history-replay"
+        events = draft_turns(mode, PRESERVE)
+        reads = [i for i, (_, row) in enumerate(events) if row.target == probe.READ]
+        self.assertEqual([events[i][1].data for i in reads], [CLEAR_FILE] * 3)
+        self.assertFalse(any(row.target == probe.WRITE for _, row in events))
+        self.assertEqual(events[reads[1] + 1][1].payload, CLEAR_RECEIPT)
+        self.assertEqual(events[reads[2] + 1][1].payload, CLEAR.load)
+        for i in reads[1:]:
+            before, replies = health_program(events[:i])
+            after, answers = health_program(events[:i + 1])
+            for call in (events[i + 1][0], history_read(32505855), history_write(), history_write(replace=True)):
+                self.invoke([*before, *call], *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+            for call in (history_read(), history_write(), history_write(replace=True),
+                         net_call("send_some", events[i + 1][1].first, "oversize", 0)):
+                self.invoke([*after, *call], *answers, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+            reply = answers.pop()
+            for bad in (replace(reply, data=b""), replace(reply, data=b"x" * 769),
+                        replace(reply, status=3, data=b"unavailable")):
+                self.invoke(after, *answers, bad, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+
+    def check_draft_sessions(self, case, *, save_mode="history-edit"):
+        load = b'{"channel":"conversations:load","args":[]}'
+        last = {save_mode: case.second_save or load, "history-read": load,
+                "checkpoint": case.checkpoint}
+        for mode, clients in ((save_mode, 4), ("history-read", 3), ("checkpoint", 5)):
+            with self.subTest(mode=mode):
+                events = draft_turns(mode, case)
+                body, replies = health_program(events)
+                record = self.invoke([*body, op("LOAD_LOCAL", "record")], *replies, mode=mode,
+                                     kind="text", corrupt=choose_slots(*range(clients)))
+                self.assertEqual(record.encode(), case.record)
+                # Neither the second POST (load or stale save) nor either
+                # restarted server can replace the newly published record.
+                before, received = health_program(events[:-3])
+                self.invoke([*before, *history_write(replace=True)], *received, mode=mode,
+                            corrupt=choose_slots(*range(clients)), failure=15)
+                request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *received, mode=mode,
+                                      kind="text", corrupt=choose_slots(*range(clients)))
+                self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], last[mode])
+
+    def test_bookmark_publishes_once_before_the_old_checkpoint_and_read_only_replay(self):
+        self.assertEqual(sha256(BOOKMARK.save).hexdigest(), "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        self.assertEqual(sha256(BOOKMARK.record).hexdigest(), "c077ca9f3ed3137209be015de8fd92fc1c97e18a30231ffa782bc7e582820e5e")
+        self.assertEqual(sha256(BOOKMARK.checkpoint).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+        self.check_draft_replacement(BOOKMARK)
+        self.check_draft_sessions(BOOKMARK)
+        replay = replace(BOOKMARK, prior=BOOKMARK.record, save=DRAFT_CHECKPOINT, second_save=None)
+        self.check_draft_sessions(replay, save_mode="history-replay")
+
+    def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
+        self.check_draft_replacement(DRAFT)
+
+    def test_clear_draft_requires_a_read_before_replacement_and_returns_the_same_receipt_twice(self):
+        self.check_draft_replacement(CLEAR)
+
+    def test_stale_draft_replays_revision_three_against_four_and_publishes_five_once(self):
+        self.assertEqual(json.loads(STALE.save)["args"][0]["revision"], 3)
+        self.assertEqual(json.loads(STALE.prior)["revision"], 4)
+        self.assertEqual(json.loads(STALE.prior)["drafts"], {})
+        self.assertEqual(json.loads(STALE.record)["drafts"], json.loads(DRAFT_FILE)["drafts"])
+        self.check_draft_replacement(STALE)
+
+    def check_draft_replacement(self, case):
+        events = draft_turns("history-edit", case)
+        write_slot = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
+        before, replies = health_program(events[:write_slot])
+        request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *replies, mode="history-edit",
+                              kind="text", corrupt=choose_slots(0, 1, 2))
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], case.save)
+        self.invoke([*before, *history_write()], *replies, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2), failure=15)
+        body, answers = health_program(events[:write_slot - 1])
+        self.invoke([*body, *events[write_slot][0]], *answers, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2), failure=15)
+        self.assertEqual(events[write_slot + 1][1].payload, case.receipt)
+        self.assertEqual(json.loads(case.receipt)["result"]["revision"], case.revision)
+        self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], 2)
+        self.assertEqual(events[-3][1].payload, case.receipt if case.second_save else case.load)
+        self.assertEqual([row.data for _, row in events if row.target == probe.READ],
+                         [case.prior, case.prior, case.record])
+        self.assertEqual([row.payload for _, row in events if row.target == probe.WRITE],
+                         [HISTORY_PATH + case.record])
+        # The second response requires an independent read of the published generation.
+        body, answers = health_program(events[:-4])
+        self.invoke([*body, *events[-3][0]], *answers, mode="history-edit",
+                    corrupt=choose_slots(0, 1, 2, 3), failure=15)
+
+    def test_draft_messages_match_captured_linux_bytes_and_guest_json_limits(self):
+        for raw, digest in ((DRAFT_BASE, "5fc159b3c629afbab11a3b1cffeeaccec473d56c28eddcbea5de7b242f3bf7db"),
+                            (DRAFT_SAVE, "0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c"),
+                            (DRAFT_FILE, "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293"),
+                            (DRAFT_RECEIPT, "d4bda96f2055da1109941c01926d9821b5fc738c99245e4bff4fb02547320858"),
+                            (DRAFT_CHECKPOINT, "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3"),
+                            (CLEAR_SAVE, "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f"),
+                            (CLEAR_FILE, "0703cde2cfc5cd7d71f8d5119feaf91bff83f8d9811b1180c0a198363005573b"),
+                            (CLEAR_RECEIPT, "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f"),
+                            (CLEAR_CHECKPOINT, "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665"),
+                            (STALE_FILE, "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed"),
+                            (STALE_RECEIPT, "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c"),
+                            (STALE_CHECKPOINT, "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")):
+            self.assertEqual(sha256(raw).hexdigest(), digest)
+        for mode, key, raw in (("history-edit", "draft_save", DRAFT_SAVE),
+                               ("history-read", "draft_file", DRAFT_FILE),
+                               ("checkpoint", "draft_checkpoint", DRAFT_CHECKPOINT),
+                               ("history-edit", "clear_save", CLEAR_SAVE),
+                               ("history-read", "clear_file", CLEAR_FILE),
+                               ("checkpoint", "clear_checkpoint", CLEAR_CHECKPOINT),
+                               ("history-edit", "bookmark_save", BOOKMARK.save),
+                               ("history-read", "bookmark_file", BOOKMARK.record),
+                               ("checkpoint", "bookmark_checkpoint", BOOKMARK.checkpoint),
+                               ("history-edit", "stale_save", DRAFT_CHECKPOINT),
+                               ("history-replay", "stale_save", DRAFT_CHECKPOINT),
+                               ("history-read", "stale_file", STALE_FILE),
+                               ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT)):
+            parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
+                op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
+                op("PUSH_CONST", "1"), op("GET_INDEX")]
+            self.assertEqual(self.invoke(parse, mode=mode, kind="text"),
+                             json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")))
+            if mode != "history-read":
+                self.invoke(parse, mode="history-read", failure=15)
+
+    def test_checkpoint_reorders_assets_around_the_three_fixed_posts(self):
+        for assets in (18, 19):
+            names = (b"index.html", *list(MAX_ASSETS.values())[:assets])
+            events = checkpoint_turns()
+            slots = [0, assets + 1, assets + 2, assets + 3]
+            for slot in range(assets, 0, -1):
+                events += browser_turn(len(slots), b"GET /" + names[slot], (f"name{slot-1}", names[slot]))
+                slots.append(slot)
+            body, replies = health_program(events)
+            self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode="checkpoint",
+                                         session_names=names, corrupt=choose_slots(*slots)), 1)
+            self.invoke([*body, *net_call("wait", 100)], *replies, mode="checkpoint",
+                        session_names=names, corrupt=choose_slots(*slots), failure=15)
+
+    def test_checkpoint_is_the_only_long_post_and_cannot_skip_either_surface_read(self):
+        events = checkpoint_turns()
+        posts = [i for i, (_, row) in enumerate(events) if row.target == "net.received" and row.data.startswith(b"POST")]
+        for turn, i in enumerate(posts, 1):
+            # The count for an excessive checkpoint fails at receive.
+            # Other bridge slots are classified at net.received.
+            data = bridge_post(size=1025 if turn == 3 else 257)
+            bad = browser_turn(turn, data)[:12 if turn == 3 else 13]
+            body, replies = health_program(events[:i - 12] + bad)
+            self.invoke(body, *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        for i, slots in ((posts[0], (0, 4)), (posts[1], (0, 2, 4)), (posts[2], (0, 2, 3, 3))):
+            body, replies = health_program(events[:i + 1])
+            self.invoke(body, *replies, mode="checkpoint", corrupt=choose_slots(*slots), failure=15)
+        # v23 has no such POST. It must still reject its receive count.
+        body, replies = health_program(events[:posts[2]])
+        self.invoke(body, *replies, mode="layout-reopen", corrupt=choose_slots(0, 2, 3), failure=15)
+
+    def test_checkpoint_requires_an_independent_history_read_and_forbids_writes(self):
+        events = checkpoint_turns()
+        before, replies = health_program(events[:-4])
+        commands = [history_write(), history_write(replace=True), user_write(), layout_create(1), layout_read(),
+                    read(32505856), history_read(32505855), net_call("send_some", PEER - 3, "large", 0)]
+        for call in commands:
+            self.invoke([*before, *call], *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        # The bridge read must never stand in for startup recovery.
+        before, replies = health_program(events[1:-4])
+        self.invoke([*before, *history_read()], *replies, mode="checkpoint",
+                    corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        before, replies = health_program(events[:-3])
+        for call in (history_read(), history_write(), history_write(replace=True), layout_create(1),
+                     net_call("send_some", PEER - 3, "oversize", 0)):
+            self.invoke([*before, *call], *replies, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+        reply = replies.pop()
+        for bad in (replace(reply, data=b""), replace(reply, data=b"x" * 769),
+                    replace(reply, status=3, data=b"unavailable")):
+            self.invoke(before, *replies, bad, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
+
+    def test_checkpoint_edit_and_replay_are_the_only_seven_level_message_modes(self):
+        self.assertEqual(len(CHECKPOINT), 316)
+        self.assertEqual(sha256(CHECKPOINT).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+
+        def parse(name):
+            return [op("PUSH_CONST_STR", key) for key in ("json_op", name, "relative")] + [
+                op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
+                op("PUSH_CONST", "1"), op("GET_INDEX"), op("STRLEN")]
+
+        for mode in ("checkpoint", "history-edit", "history-replay"):
+            self.assertEqual(self.invoke(parse("checkpoint"), mode=mode), len(CHECKPOINT))
+            self.invoke(parse("deeper"), mode=mode, failure=15)
+        for mode in (None, "session", "layout", "layout-reopen", "history-save", "history-read"):
+            self.invoke(parse("checkpoint"), mode=mode, failure=15)
+
+    def test_literal_search_counts_bytes_and_clamps_start_like_the_sdk(self):
+        def find(needle, start):
+            return [op("PUSH_CONST_STR", "framed"), op("PUSH_CONST_STR", needle), op("PUSH_CONST", str(start)),
+                    service("text.index_of_literal_from", 3, "i64")]
+
+        for needle, start, expected in (("nul", 0, 2), ("pi", 1, 3), ("pi", -10, 0),
+                                        ("relative", 100, 5), ("pi", 5, -1),
+                                        ("relative", -2**63, 0), ("relative", 2**63 - 1, 5), ("asset", 0, -1)):
+            with self.subTest(needle=needle, start=start):
+                self.assertEqual(self.invoke(find(needle, start), mode=None), expected)
+        body = find("pi", 0)
+        for index, bad in ((0, op("PUSH_CONST", "0")), (1, op("PUSH_CONST", "1")),
+                           (2, op("PUSH_CONST_STR", "pi")), (3, service("text.index_of_literal_from", 2, "i64")),
+                           (3, service("text.index_of_literal_from", 3, "text"))):
+            self.invoke([*body[:index], bad, *body[index+1:]], mode=None, failure=15)
+        self.invoke(body[1:], mode=None, failure=15)
+
+    def test_literal_search_bounds_repeated_near_matches(self):
+        def kilobytes(count):
+            block = op("PUSH_CONST_STR", "large")
+            return [block, *([block, op("STR_CONCAT")] * (count - 1))]
+
+        # A two-byte suffix mismatches after every 8192-byte common prefix.
+        # The shorter scan needs (8192 - 1) * (8192 + 1) comparisons.
+        tail = [*kilobytes(8), op("PUSH_CONST_STR", "pi"), op("STR_CONCAT"), op("PUSH_CONST", "0"),
+                service("text.index_of_literal_from", 3, "i64")]
+        self.assertEqual(self.invoke([*kilobytes(16), *tail], mode=None), -1)
+        self.invoke([*kilobytes(17), *tail], mode=None, failure=15)
+
+    def test_signed_integer_to_string_requires_the_exact_source_type(self):
+        for value in (0, 1, -1, -2**63, 2**63 - 1):
+            body = [op("PUSH_CONST", str(value)), op("TO_STRING", "i64")]
+            self.assertEqual(self.invoke(body, mode=None, kind="text"), str(value))
+        for args in ((), ("u64",), ("text",), ("i64", "extra")):
+            self.invoke([op("PUSH_CONST", "1"), op("TO_STRING", *args)], mode=None, failure=16)
+        self.invoke([op("TO_STRING", "i64")], mode=None, failure=16)
+        self.invoke([op("PUSH_CONST_STR", "pi"), op("TO_STRING", "i64")], mode=None, failure=14)
+
+    def test_setup_runs_only_two_fixed_posts_and_reopens_in_read_mode(self):
+        for save, mode in ((True, "setup-save"), (False, "setup-read")):
+            body, replies = health_program(setup_turns(save))
+            self.assertEqual(self.invoke([*body, op("PUSH_CONST", "1")], *replies, mode=mode,
+                                         corrupt=choose_slots(*range(4))), 1)
+            self.invoke([*body, *net_call("wait", 100)], *replies, mode=mode,
+                        corrupt=choose_slots(*range(4)), failure=15)
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                        denied="bad renderer session")
+            index = browser_turn(0, b"GET /", ("index", b"index.html"))
+            asset = browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
+            skipped = index + browser_turn(1, bridge_post("user:get"))[:13]
+            oversized = index + asset + browser_turn(2, bridge_post("user:get", 257))[:12]
+            for events, slots in ((skipped, (0, 2)), (oversized, (0, 1))):
+                script, answers = health_program(events)
+                self.invoke(script, *answers, mode=mode, corrupt=choose_slots(*slots), failure=15)
+
+    def test_setup_binds_read_and_write_to_the_matching_turn(self):
+        for save, mode in ((True, "setup-save"), (False, "setup-read")):
+            events = setup_turns(save)
+            start = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE or row.payload == b"user.json")
+            for i, wrong in ((start, [write(True), index_read("state", "setup", 32768), versioned_read(),
+                                      index_read("state", "user", 32768) if save else user_write()]),
+                             (start + 1, [user_write(), index_read("state", "user", 32768)]),
+                             (len(events) - 3, [user_write(), versioned_read(), owned_replace(), layout_create(1),
+                                               net_call("send_some", PEER - 3, "oversize", 0)])):
+                body, replies = health_program(events[:i])
+                for call in wrong:
+                    with self.subTest(mode=mode, index=i, call=call[-1]):
+                        self.invoke([*body, *call], *replies, mode=mode, corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_setup_versioned_snapshot_retains_digest_revision_and_bytes(self):
+        events = setup_turns(True)
+        before, replies = health_program(events[:-5])
+        tail, rest = health_program(events[-4:])
+        snapshot = [*versioned_read(), op("UNWRAP_VARIANT", "1", VERSIONED_RESULT, VERSIONED), op("STORE_LOCAL", "s")]
+        for field, value in (("content", len(SAVED_SETUP)), ("modified_ms", 1702222222222),
+                             ("revision", REVISION.decode()), ("sha256", SETUP_DIGEST.decode())):
+            get = [op("LOAD_LOCAL", "s"), op("GET_FIELD", field)]
+            if field == "content":
+                get.append(op("LEN"))
+            result = self.invoke([*before, *snapshot, *tail, *get], *replies, events[-5][1], *rest,
+                                 mode="setup-save", kind="text" if type(value) is str else "i64",
+                                 corrupt=choose_slots(*range(4)))
+            self.assertEqual(result, value)
+
+    def test_setup_limits_file_bytes_separately_from_wire_metadata(self):
+        events = setup_turns(True)
+        write_at = next(i for i, (_, row) in enumerate(events) if row.target == probe.WRITE)
+        for index in (write_at, -4):
+            body, replies = health_program(events[:index])
+            row = events[index][1]
+            before = row.payload[:-len(BINARY)] if index == write_at else row.payload[:-1]
+            for n in (0, 768, 769):
+                call = ([user_write()[0], *array_bytes(n), *write(True)[3:]] if index == write_at
+                        else owned_replace(size=n))
+                if n == 768:
+                    response = replace(row, payload=before + b"\xff" * n)
+                    self.assertEqual(self.invoke([*body, *call, op("POP"), op("PUSH_CONST", "1")], *replies, response,
+                                                 mode="setup-save", corrupt=choose_slots(*range(4))), 1)
+                else:
+                    self.invoke([*body, *call], *replies, mode="setup-save",
+                                corrupt=choose_slots(*range(4)), failure=15)
+        for index in (-6, -5):
+            body, replies = health_program(events[:index])
+            call, row = events[index]
+            suffix = row.data[len(SAVED_SETUP):]
+            data = b"x" * 768 + suffix
+            self.assertEqual(self.invoke([*body, *call, op("POP"), op("PUSH_CONST", "1")], *replies,
+                                         replace(row, data=data), mode="setup-save", corrupt=choose_slots(*range(4))), 1)
+            self.invoke([*body, *call], *replies, replace(row, data=b"x" + data),
+                        mode="setup-save", corrupt=choose_slots(*range(4)), failure=15)
+
+    def test_setup_rejects_unbound_revision_and_malformed_replies(self):
+        events = setup_turns(True)
+        send = net_call("send_some", PEER - 3, "large", 0)
+        for index, wrong in ((-6, [index_read("state", "setup", 32769), versioned_read(), owned_replace(), send]),
+                             (-5, [versioned_read(32769), versioned_read(result=SNAPSHOT_RESULT), owned_replace(), send]),
+                             (-4, [versioned_read(), owned_replace("revision"), owned_replace(revision="digest"),
+                                   owned_replace(identity="host"), owned_replace(limit=32767), send])):
+            body, replies = health_program(events[:index])
+            for call in wrong:
+                self.invoke([*body, *call], *replies, mode="setup-save", corrupt=choose_slots(*range(4)), failure=15)
+            call, row = events[index]
+            oversize = 65 if row.target == OWNED_REPLACE else 1025
+            for data in (b"", row.data[:-1] + b"G", b"a" * oversize):
+                self.invoke([*body, *call], *replies, replace(row, data=data), mode="setup-save",
+                            corrupt=choose_slots(*range(4)), failure=15)
+        for mode in ("layout", "layout-reopen", "layout-edit", "checkpoint"):
+            self.invoke(versioned_read(), mode=mode, failure=15)
+            self.invoke(owned_replace(), mode=mode, failure=15)
+
+    def test_session_requires_index_then_sorted_unique_names_on_the_right_channel(self):
+        body = [op("PUSH_CONST", "1")]
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "checkpoint"):
+            self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+            self.invoke(body, mode=mode, asset_name=None, denied="bad Linux probe channel")
+            for names in ((), (b"index.html",), (b"other.html", ASSET_NAME), (b"index.html",) + (ASSET_NAME,) * 20):
+                self.invoke(body, mode=mode, session_names=names, denied="bad renderer session")
+            for tail in ((ASSET_NAME, ASSET_NAME), (ASSET_NAME, b"assets/a-12345678.js"),
+                         (b"assets/../a.js",), (b"assets/" + b"x" * 62,), (b"index.html",)):
+                self.invoke(body, mode=mode, session_names=(b"index.html", *tail), denied="bad asset transfer")
+            names = (b"index.html", *(f"assets/x-{i:08d}.js".encode() for i in range(19)))
+            self.assertEqual(self.invoke(body, mode=mode, session_names=names), 1)
+
+    def test_session_service_count_includes_non_network_operations(self):
+        call = [op("INTEROP_CALL", "std_time", "now", "0", "i64"), op("POP")]
+        replies = [Exchange("std_time.now", value=1)] * 1024
+        for mode in ("session", "live", "lambda", "layout", "layout-reopen", "layout-edit",
+                     "setup-save", "setup-read", "checkpoint", *HISTORY_MODES):
+            self.assertEqual(self.invoke(call * 1024 + [op("PUSH_CONST", "1")], *replies, mode=mode), 1)
+            self.invoke(call * 1025, *replies, mode=mode, failure=15)
+
+    def test_asset_requires_a_bound_name_and_an_exact_transfer_channel(self):
+        self.invoke(index_read(name="asset"), mode="asset", role="desktop", denied="startup requires server role")
+        self.invoke(index_read(name="asset"), mode="asset", asset_name=None, denied="bad Linux probe channel")
+        for name in (b"", b"assets/", b"index.html", b"assets/../x.js", b"assets/a/b.js",
+                     b"assets/a\\b.js", b"assets/" + b"x" * 62):
+            with self.subTest(name=name):
+                self.invoke(index_read(name="asset"), mode="asset", asset_name=name, denied="bad asset transfer")
+        before, replies = health_program(health_turn()[:17])
+        for name in (ASSET_NAME + b"x", ASSET_NAME[:-1], b"assets/main-XbCd_123.js"):
+            with self.subTest(name=name):
+                self.invoke([*before, *index_read(name="asset")], *replies, mode="asset", asset_name=name, failure=15)
+        self.invoke([*before, *index_read(name="asset")], *replies, mode="index", failure=15)
+        self.invoke([*before, *index_read()], *replies, mode="asset", failure=15)
+
+    def test_asset_requires_one_bounded_snapshot_before_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        read = index_read(name="asset")
+        self.invoke(read, mode="asset", failure=15)
+        for call in (index_read(root="root", name="asset"), index_read(name="asset", limit=2048),
+                     index_read(name="asset", result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="asset", failure=15)
+        good = asset_reply()
+        self.invoke([*before, *read, op("POP"), *read], *replies, good, mode="asset", failure=15)
+        for bad in (replace(good, value=0), replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=ASSET + b"g" * 64)):
+            self.invoke([*before, *read], *replies, bad, mode="asset", failure=15)
+
+    def test_index_requires_one_exact_snapshot_between_ready_drain_and_send(self):
+        turn = health_turn()
+        before, replies = health_program(turn[:17])
+        self.invoke(index_read(), mode="index", role="desktop", denied="startup requires server role")
+        early, pending = health_program(turn[:16])
+        self.invoke([*early, *index_read()], *pending, mode="index", failure=15)
+        for mode in ("health", "wide-health", "repeat"):
+            with self.subTest(mode=mode):
+                self.invoke([*before, *index_read()], *replies, mode=mode, failure=15)
+                self.invoke([*before, *net_call("send_some", PEER, "oversize", 0)], *replies,
+                            mode=mode, failure=15)
+        for call in (index_read(root="root"), index_read(name="bare"), index_read(limit=2048),
+                     index_read(result=TEXT_RESULT), turn[17][0]):
+            self.invoke([*before, *call], *replies, mode="index", failure=15)
+        read = [*before, *index_read(), op("POP")]
+        self.invoke([*read, *index_read()], *replies, index_reply(), mode="index", failure=15)
+        oversized = [op("PUSH_CONST", str(PEER)), op("PUSH_CONST_STR", "header"),
+                     op("PUSH_CONST_STR", "large"), op("STR_CONCAT"), op("PUSH_CONST_STR", "oversize"),
+                     op("STR_CONCAT"), op("PUSH_CONST", "0"), service("net.send_some", 3, INT_RESULT)]
+        self.invoke([*read, *oversized], *replies, index_reply(), mode="index", failure=15)
+
+    def test_index_refuses_invalid_snapshot_metadata_and_sizes(self):
+        before, replies = health_program(health_turn()[:17])
+        good = index_reply()
+        for bad in (replace(good, value=good.value + 1), replace(good, status=3, value=0),
+                    replace(good, data=good.data[-64:]), replace(good, data=b"x" + good.data),
+                    replace(good, data=good.data[:-1] + b"A"), replace(good, data=INDEX + b"g" * 64)):
+            self.invoke([*before, *index_read()], *replies, bad, mode="index", failure=15)
+
     def test_health_rejects_skipped_or_repeated_socket_steps(self):
         turn = health_turn()
         for index in range(len(turn)):
@@ -312,14 +1677,29 @@ class CatalogGateTests(unittest.TestCase):
                 replies[-1] = replace(replies[-1], **change)
                 self.invoke(body, *replies, mode="health", failure=15)
 
-    def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
-        self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode="movie"), 123)
-        self.invoke([op("TIME_NOW")], mode="engine", failure=16)
-        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
+    def test_wall_clock_opcode_uses_the_timed_server_channel(self):
+        for mode in ("timed", "loopback", "settings", "engine", "movie", "wide-health"):
             with self.subTest(mode=mode):
-                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock], mode=mode), 0)
-                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15)
+                self.assertEqual(self.invoke([op("TIME_NOW")], Exchange("std_time.now", value=123), mode=mode), 123)
+        for mode in (None, "basic"):
+            self.invoke([op("TIME_NOW")], mode=mode, failure=16)
+        self.invoke([op("TIME_NOW")], mode="timed", role="desktop", failure=16)
+        self.invoke([op("TIME_NOW", "extra")], mode="timed", failure=16)
+
+    def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
+        clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
+        for mode, count, limit in (("checkpoint", 1920, 288), *((mode, 1920, 288) for mode in HISTORY_MODES),
+                                   ("setup-read", 1920, 288), ("setup-save", 1920, 288),
+                                   ("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
+                                    ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
+                                   ("asset", 192, 288),
+                                   ("index", 192, 288), ("repeat", 192, 288),
+                                   ("wide-health", 128, 288), ("wide-movie", 96, 288),
+                                   ("health", 128, 256), ("movie", 96, 256), ("engine", 16, 192)):
+            with self.subTest(mode=mode):
+                self.assertGreaterEqual(self.invoke([clock, op("POP")] * (count - 1) + [clock],
+                                                    mode=mode, clocks=count), 0)
+                self.invoke([clock, op("POP")] * count + [clock], mode=mode, failure=15, clocks=count)
                 body = [ins for i in range(limit) for ins in (op("PUSH_CONST", str(i)), op("STORE_LOCAL", str(i)))]
                 self.assertEqual(self.invoke(body + [op("LOAD_LOCAL", str(limit - 1))], mode=mode), limit - 1)
                 self.invoke(body + [op("PUSH_CONST", "0"), op("STORE_LOCAL", "extra")], mode=mode, failure=13)
@@ -530,7 +1910,7 @@ class CatalogGateTests(unittest.TestCase):
                 self.assertEqual(self.invoke(body, mode=mode, types=types), 30)
                 self.invoke(body, mode=mode, failure=15)  # No Result schema.
 
-    def test_movie_and_health_double_call_limit(self):
+    def test_server_call_limits(self):
         helper = function("helper", op("RET"))
 
         def calls(total):
@@ -541,10 +1921,48 @@ class CatalogGateTests(unittest.TestCase):
                     op("PUSH_CONST", "1"), op("SUB", "i64"), op("STORE_LOCAL", "left"),
                     op("LOAD_LOCAL", "left"), op("JMP_IF", "again"), op("LOAD_LOCAL", "left")]
 
-        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192)):
+        for mode, limit in ((None, 4096), ("engine", 4096), ("movie", 8192), ("health", 8192),
+                            ("wide-health", 8192), ("repeat", 10240), ("index", 10240), ("asset", 10240),
+                            ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
+                            ("layout-reopen", 51200), ("layout-edit", 51200), ("checkpoint", 51200),
+                            ("setup-save", 51200), ("setup-read", 51200),
+                            *((mode, 51200) for mode in HISTORY_MODES)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
+
+    def test_extended_server_instruction_budgets(self):
+        def steps(total):
+            # Three setup instructions, six per iteration, then LOAD_LOCAL
+            # and the implicit RET. Jump targets skip the label itself.
+            turns, padding = divmod(total - 5, 6)
+            return [op("PUSH_CONST", str(turns)), op("STORE_LOCAL", "left"), op("LABEL", "loop"),
+                    op("LOAD_LOCAL", "left"), op("PUSH_CONST", "1"), op("SUB", "i64"),
+                    op("STORE_LOCAL", "left"), op("LOAD_LOCAL", "left"), op("JMP_IF", "loop"),
+                    *([op("LABEL", "pad")] * padding), op("LOAD_LOCAL", "left")]
+
+        for mode, limit in (("wide-health", 250000), ("repeat", 327680), ("index", 327680), ("asset", 327680),
+                            ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
+                            ("layout-reopen", 3276800), ("layout-edit", 3276800), ("checkpoint", 3276800),
+                            ("setup-save", 3276800), ("setup-read", 3276800),
+                            *((mode, 3276800) for mode in HISTORY_MODES)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
+                self.invoke(steps(limit + 1), mode=mode, failure=17)
+
+    def test_only_renderer_probes_reserve_extra_cells(self):
+        def array(size):
+            return [op("PUSH_CONST", str(size)), op("PUSH_CONST", "0"),
+                    op("INTEROP_CALL", "intrinsic", "array.new_u8", "2", "array<u8>", "u8"), op("LEN")]
+        for mode, cells in (("repeat", 8192), ("index", 10240), ("asset", 10240),
+                            ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
+                            ("layout-reopen", 32768), ("layout-edit", 32768), ("checkpoint", 32768),
+                            ("setup-save", 32768), ("setup-read", 32768),
+                            *((mode, 32768) for mode in HISTORY_MODES)):
+            with self.subTest(mode=mode):
+                # One aggregate header precedes the contiguous byte cells.
+                self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)
+                self.invoke(array(cells), mode=mode, failure=15)
 
     def test_engine_paths_keep_literal_dots_and_empty_filenames(self):
         for key, parent, name in (

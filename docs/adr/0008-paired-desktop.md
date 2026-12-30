@@ -1,4 +1,4 @@
-# ADR 0007 — Compare the guest desktop with the real server
+# ADR 0008 — Compare the guest desktop with the real server
 
 ## Decision
 

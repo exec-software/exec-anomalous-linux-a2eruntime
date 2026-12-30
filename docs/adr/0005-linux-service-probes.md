@@ -1,6 +1,6 @@
-# ADR 0004 — Exercise the first Linux services during signed startup
+# ADR 0005 — Exercise the first Linux services during signed startup
 
-This records the v1 policy. See [ADR 0005](0005-timed-startup.md) for
+This records the v1 policy. See [ADR 0006](0006-timed-startup.md) for
 the v2 clock descriptor, occupied-port case and Ready event delivery.
 
 ## Decision
