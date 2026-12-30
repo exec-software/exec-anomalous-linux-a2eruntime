@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
-from a2e.probe_state import bookmark_request, checkpoint_exchange, clear_request, draft_request
+from a2e.probe_state import bookmark_request, checkpoint_exchange, clear_request, draft_request, unpin_request
 from test_probe_renderer import request, setup_request
 
 
@@ -266,12 +266,23 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(json.loads(old)["args"][0], dict(patch, pinned=[]))
         self.check_two_saves("history_bookmark", body, old)
 
+    def test_unpin_then_replay_the_exact_pinned_webview_save(self):
+        body = unpin_request()
+        pinned, _ = checkpoint_exchange(revision=4, message_bookmark=True)
+        self.assertEqual(sha256(body).hexdigest(), "0f6380f18550dfe150631d9fa81bbbef3503bc2b35b8a7b576b2c9a809cd5b57")
+        self.assertEqual(json.loads(body)["args"][0], dict(json.loads(pinned)["args"][0], pinned=[]))
+        self.assertEqual((len(body), len(pinned)), (369, 516))
+        self.check_two_saves("history_unpin", body, pinned)
+
     def check_two_saves(self, phase, first, second):
         save = "conversations:save"
         plan = dict(member=SCRIPT, save=[save, save])
         receipt = b'{"revision":4,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
+        removing = phase == "history_unpin"
+        if removing:
+            receipt = receipt.replace(b'"revision":4', b'"revision":5')
         for wrong in (None, 0, 1):
-            state = Mock(setup_phase=phase, readback={})
+            state = Mock(setup_phase=phase, readback={}, remove_bookmark=removing)
             state.history_response.return_value = b'{"ok":true,"result":' + receipt + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -283,7 +294,7 @@ class LiveTests(unittest.TestCase):
                 for attempt, body in enumerate((first, second)):
                     if wrong == attempt:
                         with self.assertRaisesRegex(ValueError, "unexpected health response"):
-                            exchange(client, save, commit=body, result=receipt.replace(b"4", b"3"))
+                            exchange(client, save, commit=body, result=receipt.replace(b"5" if removing else b"4", b"3"))
                         self.assertFalse(client.complete)
                         break
                     exchange(client, save, commit=body, result=receipt)
@@ -302,7 +313,7 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(sha256(data).hexdigest(), "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed")
         results = {save: receipt, load: data}
         for wrong in (None, save, load):
-            state = Mock(setup_phase="history_stale", readback={})
+            state = Mock(setup_phase="history_stale", readback={}, remove_bookmark=False)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))

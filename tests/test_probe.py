@@ -548,7 +548,7 @@ class ProbeTests(unittest.TestCase):
                       lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-                      message_bookmark=False):
+                      message_bookmark=False, remove_bookmark=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -562,7 +562,7 @@ class ProbeTests(unittest.TestCase):
                                         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
                                         conversation_draft=conversation_draft, clear_draft=clear_draft,
                                         stale_draft=stale_draft, preserve_clear=preserve_clear,
-                                        message_bookmark=message_bookmark)
+                                        message_bookmark=message_bookmark, remove_bookmark=remove_bookmark)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -856,6 +856,29 @@ class ProbeTests(unittest.TestCase):
             else:
                 live["checkpoint"]["body_sha256"] = turn["body_sha256"]
             with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_unpin_requires_the_pinned_checkpoint_and_a_read_only_replay_before_launch(self):
+        name = "assets/main-12345678.js"
+        for phase, field, value, error in (
+                ("history_bookmark", "save", ["conversations:save"] * 2, "message bookmark"),
+                ("history_bookmark", "delayed_sha256", "a" * 64, "message bookmark"),
+                ("history_unpin", "pinned", [{}], "bookmark removal"),
+                ("history_unpin", "base_revision", 3, "bookmark removal"),
+                ("history_unpin", "delayed_sha256", "b" * 64, "bookmark removal"),
+                ("history_stale", "current_revision", 4, "stale draft"),
+                ("history_stale", "allow_replace", True, "stale draft"),
+                ("checkpoint", "revision", 4, "renderer checkpoint")):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, message_bookmark=True, remove_bookmark=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            report["linux_probe"]["live"][phase][field] = value
+            with self.subTest(phase=phase, field=field), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, error):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})

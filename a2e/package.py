@@ -173,7 +173,9 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
                   lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                   conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
+                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
+                  message_bookmark=False, remove_bookmark=False):
+    message_bookmark = message_bookmark or remove_bookmark
     stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     conversation_draft = conversation_draft or clear_draft or message_bookmark
@@ -246,7 +248,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart,
         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
         conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft,
-        preserve_clear=preserve_clear, message_bookmark=message_bookmark)
+        preserve_clear=preserve_clear, message_bookmark=message_bookmark, remove_bookmark=remove_bookmark)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -315,7 +317,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
             lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
             conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-            conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
+            conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
+            message_bookmark=False, remove_bookmark=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -386,7 +389,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       conversation_restart=conversation_restart, conversation_edit=conversation_edit,
                       renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
                       clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
-                      message_bookmark=message_bookmark)
+                      message_bookmark=message_bookmark, remove_bookmark=remove_bookmark)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -436,6 +439,8 @@ if __name__ == "__main__":
                           help="sign v28 to verify a delayed save cannot restore a cleared draft")
     variants.add_argument("--message-bookmark", action="store_true",
                           help="sign v29 to keep a new message bookmark and draft through delayed saves and restart")
+    variants.add_argument("--remove-bookmark", action="store_true",
+                          help="sign v30 to remove a message bookmark and replay an older pinned save")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
@@ -445,4 +450,5 @@ if __name__ == "__main__":
             setup_completion=args.setup_completion, conversation_restart=args.conversation_restart,
             conversation_edit=args.conversation_edit, renderer_checkpoint=args.renderer_checkpoint,
             conversation_draft=args.conversation_draft, clear_draft=args.clear_draft, stale_draft=args.stale_draft,
-            preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark)
+            preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark,
+            remove_bookmark=args.remove_bookmark)

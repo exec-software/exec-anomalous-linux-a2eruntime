@@ -15,12 +15,12 @@ if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
     from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                              history_edit_patch, history_patch)
+                              history_edit_patch, history_patch, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
     from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                             history_edit_patch, history_patch)
+                             history_edit_patch, history_patch, unpin_request)
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -143,9 +143,13 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, clear_request())
         elif self._phase == "history_bookmark" and self.slot == 2:
             self._request = _post(self.port, bookmark_request())
-        elif self._phase == "history_bookmark" or (self._phase == "history_stale" and self.slot == 2):
-            # Replay the original revision 3 WebView save, which has no message pins.
-            self._request = _post(self.port, checkpoint_exchange(revision=3)[0])
+        elif self._phase == "history_unpin" and self.slot == 2:
+            self._request = _post(self.port, unpin_request())
+        elif self._phase in ("history_bookmark", "history_unpin", "history_stale") and self.bridge_call == "conversations:save":
+            # Only the removal profile replays a pinned checkpoint.
+            pinned = self.state.remove_bookmark
+            delayed, _ = checkpoint_exchange(revision=4 if pinned else 3, message_bookmark=pinned)
+            self._request = _post(self.port, delayed)
         elif self._phase == "history_draft" and self.slot == 2:
             self._request = _post(self.port, draft_request())
         else:

@@ -22,12 +22,12 @@ if __package__:
     from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
     from .probe_state import (HISTORY_EDITS, StateGrant, bookmark_request, checkpoint_exchange,
-                              clear_request, draft_request, message_bookmark)
+                              clear_request, draft_request, message_bookmark, unpin_request)
 else:
     from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
     from probe_state import (HISTORY_EDITS, StateGrant, bookmark_request, checkpoint_exchange,
-                             clear_request, draft_request, message_bookmark)
+                             clear_request, draft_request, message_bookmark, unpin_request)
 
 
 # This is a private exchange with the A2E interpreter, outside the ANPG ABI.
@@ -675,7 +675,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                            conversation_edit=version >= 23, renderer_checkpoint=version >= 24,
                            conversation_draft=version >= 25, clear_draft=26 <= version <= 28,
                            stale_draft=version in (27, 28), preserve_clear=version == 28,
-                           message_bookmark=version == 29)
+                           message_bookmark=version in (29, 30), remove_bookmark=version == 30)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -706,8 +706,10 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                     phases.append("history_edit")
                 if version >= 25:
                     phases.append("history_draft")
-                if version == 29:
+                if version in (29, 30):
                     phases.append("history_bookmark")
+                    if version == 30:
+                        phases.append("history_unpin")
                 elif version >= 26:
                     phases.append("history_clear")
                 if version >= 27:
@@ -761,7 +763,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 30)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 31)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -891,18 +893,36 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid conversation draft")
             else:
                 require("history_draft" not in limits, "unsigned conversation draft")
-            if version == 29:
+            if version >= 27:
+                removal = version == 30
+                base = 4 if removal else 3
+                delayed = sha256(checkpoint_exchange(revision=base, message_bookmark=removal)[0]).hexdigest()
+            if version in (29, 30):
                 bookmark = {
                     "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
                     "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
                     "request_limit": 1024, "response_limit": 1024, "bookmark": message_bookmark(),
                     "body_sha256": sha256(bookmark_request()).hexdigest(),
-                    "delayed_sha256": sha256(checkpoint_exchange(revision=3)[0]).hexdigest(),
                 }
+                if removal:
+                    bookmark["save"][1] = "conversations:load"
+                else:
+                    bookmark["delayed_sha256"] = delayed
                 require(json.dumps(limits.get("history_bookmark"), sort_keys=True) == json.dumps(bookmark, sort_keys=True),
                         "invalid message bookmark")
             else:
                 require("history_bookmark" not in limits, "unsigned message bookmark")
+            if version == 30:
+                unpin = {
+                    "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 4, "thread_revision": 2, "mode": "receipt",
+                    "request_limit": 1024, "response_limit": 1024, "pinned": [],
+                    "body_sha256": sha256(unpin_request()).hexdigest(), "delayed_sha256": delayed,
+                }
+                require(json.dumps(limits.get("history_unpin"), sort_keys=True) == json.dumps(unpin, sort_keys=True),
+                        "invalid bookmark removal")
+            else:
+                require("history_unpin" not in limits, "unsigned bookmark removal")
             if 26 <= version <= 28:
                 clear = {
                     "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
@@ -917,18 +937,18 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             if version >= 27:
                 stale = {
                     "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
-                    "member": members[0], "base_revision": 3, "current_revision": 4, "thread_revision": 2,
+                    "member": members[0], "base_revision": base, "current_revision": base + 1, "thread_revision": 2,
                     "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
-                    "body_sha256": sha256(checkpoint_exchange(revision=3)[0]).hexdigest(),
+                    "body_sha256": delayed,
                 }
-                if version in (28, 29):
+                if version in (28, 29, 30):
                     stale["allow_replace"] = False
                 require(json.dumps(limits.get("history_stale"), sort_keys=True) == json.dumps(stale, sort_keys=True),
                         "invalid stale draft")
             else:
                 require("history_stale" not in limits, "unsigned stale draft")
             if version >= 24:
-                revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4}[version]
+                revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5}[version]
                 request_body, reply_body = checkpoint_exchange(revision=revision, message_bookmark=version == 29)
                 expected = {
                     "channel": "conversations:save", "mode": "receipt", "revision": revision,
@@ -1139,7 +1159,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
         if session:
             switch = ("--history-save-probe-fd" if phase == "history_save"
-                      else "--history-replay-probe-fd" if phase == "history_stale" and version in (28, 29)
+                      else "--history-replay-probe-fd" if phase == "history_stale" and version in (28, 29, 30)
                       else "--history-edit-probe-fd" if phase in HISTORY_EDITS
                       else "--history-read-probe-fd" if phase == "history_read"
                       else "--setup-save-probe-fd" if phase == "save" else "--setup-read-probe-fd" if phase == "read"

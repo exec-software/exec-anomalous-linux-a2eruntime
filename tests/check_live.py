@@ -16,11 +16,12 @@ import time
 
 from check_repeat import (HISTORY_ACTIONS, check_history, check_launch, check_preferences, check_snapshot,
                           compare_sockets, default_bytes, received_layout, reliquary, require, setup_bytes)
-from repeat_linux import (BOOKMARK, BOOKMARK_HISTORY, BOOKMARK_PAYLOAD, BOOKMARK_PHASES,
+from repeat_linux import (BOOKMARK, BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTORY, BOOKMARK_PAYLOAD, BOOKMARK_PHASES,
                           CHECKPOINT, CLEARED_HISTORY, CLEAR_PAYLOAD, CLEAR_PHASES, CLEAR_REPLY, COMMIT, COMMITTED,
                           COMPLETION, DRAFT, DRAFT_HISTORY, DRAFT_PAYLOAD, DRAFT_PHASES, DRAFT_REPLY, EDITED_HISTORY,
                           HISTORY, HISTORY_PHASES, HISTORY_THREAD, MESSAGE, OPEN_LAYOUT, SAVED_HISTORY, STALE_CONTENT,
                           STALE_HISTORY, STALE_PAYLOAD, STALE_PHASES, STALE_REPLY, SURFACE_BODIES, SURFACE_FILES,
+                          UNPIN_HISTORY, UNPIN_PAYLOAD, UNPIN_PHASES, UNPIN_REPLY,
                           check_linux, checkpoint_payload, compact_reply, edited_layout,
                           history_value, layout_evidence, preference_body, read_renderer, reopened_body)
 
@@ -188,7 +189,8 @@ def check_default(decision, report, function, expected):
 
 
 def compare_bridge(control, setup, profile, *, saved=False, history=False, edited_history=False,
-                   draft=False, cleared=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
+                   draft=False, cleared=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
+                   remove_bookmark=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
     require(control.get("user_json_absent") is (not saved), "unexpected Linux profile state")
     expected = {}
@@ -198,7 +200,8 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False, edite
         expected[channel] = dict(status=200, value=value, body_bytes=len(body), body_sha256=sha256(body).hexdigest())
     if history:
         value = history_value(edited=edited_history, draft=draft, cleared=cleared or preserve_clear,
-                              stale_draft=stale_draft and not preserve_clear, message_bookmark=message_bookmark)
+                              stale_draft=stale_draft and not preserve_clear, message_bookmark=message_bookmark,
+                              remove_bookmark=remove_bookmark)
         body = preference_body(value)
         expected["conversations:load"] = dict(status=200, value=value,
                                                body_bytes=len(body), body_sha256=sha256(body).hexdigest())
@@ -224,7 +227,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    bookmarking = policy.get("schema") == "a2e.linux.probe.v29"
+    removing = policy.get("schema") == "a2e.linux.probe.v30"
+    bookmarking = removing or policy.get("schema") == "a2e.linux.probe.v29"
     preserving = policy.get("schema") == "a2e.linux.probe.v28"
     replaying = preserving or policy.get("schema") == "a2e.linux.probe.v27"
     clearing = replaying or policy.get("schema") == "a2e.linux.probe.v26"
@@ -270,18 +274,31 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     else:
         require("history_clear" not in signed, "unexpected draft clear scope")
     if bookmarking:
-        expected = dict(member=signed["members"][0], save=BOOKMARK_PHASES["history_bookmark"], clients=4, waits=8,
+        phases = UNPIN_PHASES if removing else BOOKMARK_PHASES
+        expected = dict(member=signed["members"][0], save=phases["history_bookmark"], clients=4, waits=8,
                         base_revision=3, thread_revision=2, request_limit=1024, response_limit=1024,
-                        bookmark=BOOKMARK, mode="receipt", body_sha256=sha256(BOOKMARK_PAYLOAD).hexdigest(),
-                        delayed_sha256=sha256(STALE_PAYLOAD).hexdigest())
+                        bookmark=BOOKMARK, mode="receipt", body_sha256=sha256(BOOKMARK_PAYLOAD).hexdigest())
+        if not removing:
+            expected["delayed_sha256"] = sha256(STALE_PAYLOAD).hexdigest()
         require(reliquary.canonical(signed.get("history_bookmark")) == reliquary.canonical(expected),
                 "wrong signed message bookmark scope")
     else:
         require("history_bookmark" not in signed, "unexpected message bookmark scope")
+    if removing:
+        expected = dict(member=signed["members"][0], save=UNPIN_PHASES["history_unpin"], clients=4, waits=8,
+                        base_revision=4, thread_revision=2, request_limit=1024, response_limit=1024,
+                        pinned=[], mode="receipt", body_sha256=sha256(UNPIN_PAYLOAD).hexdigest(),
+                        delayed_sha256=sha256(BOOKMARK_CHECKPOINT_PAYLOAD).hexdigest())
+        require(reliquary.canonical(signed.get("history_unpin")) == reliquary.canonical(expected),
+                "wrong signed bookmark removal scope")
+    else:
+        require("history_unpin" not in signed, "unexpected bookmark removal scope")
     if replaying or bookmarking:
+        prior = 4 if removing else 3
+        delayed = BOOKMARK_CHECKPOINT_PAYLOAD if removing else STALE_PAYLOAD
         expected = dict(member=signed["members"][0], save=STALE_PHASES["history_stale"], clients=4, waits=8,
-                        base_revision=3, current_revision=4, thread_revision=2, request_limit=1024, response_limit=1024,
-                        mode="receipt", body_sha256=sha256(STALE_PAYLOAD).hexdigest())
+                        base_revision=prior, current_revision=prior + 1, thread_revision=2, request_limit=1024,
+                        response_limit=1024, mode="receipt", body_sha256=sha256(delayed).hexdigest())
         if preserving or bookmarking:
             expected["allow_replace"] = False
         require(reliquary.canonical(signed.get("history_stale")) == reliquary.canonical(expected),
@@ -289,7 +306,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     else:
         require("history_stale" not in signed, "unexpected stale draft scope")
     state = dict(draft=drafting, cleared=clearing, stale_draft=replaying and not preserving,
-                 message_bookmark=bookmarking)
+                 message_bookmark=bookmarking, remove_bookmark=removing)
     if checkpoint:
         payload = checkpoint_payload(**state)
         reply = compact_reply(**state)
@@ -417,7 +434,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     return {name: responses[name] for name in order[1:]}
 
 
-def check_restart(first, second, *, preserve_clear=False, message_bookmark=False):
+def check_restart(first, second, *, preserve_clear=False, message_bookmark=False, remove_bookmark=False):
     """Bind the windows and optional edit to sequential launches on one private profile."""
     def directory(run):
         rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
@@ -444,13 +461,15 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     replaying = "history_stale" in first
     require(not drafting or editing_history, "missing edit before draft")
     require(not clearing or drafting, "missing draft before clear")
+    message_bookmark = message_bookmark or remove_bookmark
+    history_phases = UNPIN_PHASES if remove_bookmark else BOOKMARK_PHASES if message_bookmark else STALE_PHASES
     require(("history_bookmark" in first) == message_bookmark, "wrong bookmark phase")
-    require(not message_bookmark or (BOOKMARK_PHASES.keys() <= first.keys() and not clearing and not preserve_clear),
+    require(("history_unpin" in first) == remove_bookmark, "wrong bookmark removal phase")
+    require(not message_bookmark or (history_phases.keys() <= first.keys() and not clearing and not preserve_clear),
             "missing or conflicting bookmark phase")
     require(not replaying or clearing or message_bookmark, "missing clear or bookmark before delayed save")
     require(not preserve_clear or replaying, "missing stale draft replay after clear")
     read_only = preserve_clear or message_bookmark
-    history_phases = BOOKMARK_PHASES if message_bookmark else STALE_PHASES
     for phase in (*COMPLETION, *history_phases):
         if phase not in first:
             continue
@@ -465,14 +484,17 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                           cleared=clearing and phase in ("history_clear", "history_stale", "history_read"),
                           stale_draft=replaying and not read_only and phase in ("history_stale", "history_read"),
                           message_bookmark=message_bookmark and phase in (
-                              "history_bookmark", "history_stale", "history_read"))
+                              "history_bookmark", "history_stale", "history_read"),
+                          remove_bookmark=remove_bookmark and phase in (
+                              "history_unpin", "history_stale", "history_read"))
             next_phase = {"history_save": "history_edit", "history_edit": "history_draft",
                           "history_draft": "history_bookmark" if message_bookmark else "history_clear",
-                          "history_clear": "history_stale"}.get(phase)
+                          "history_bookmark": "history_unpin", "history_clear": "history_stale"}.get(phase)
             if next_phase in first and not (read_only and next_phase == "history_stale"):
                 check_history(first[next_phase].get("history"), edited=True, draft=next_phase == "history_draft",
                               cleared=next_phase == "history_clear", stale_draft=next_phase == "history_stale",
-                              message_bookmark=next_phase == "history_bookmark")
+                              message_bookmark=next_phase == "history_bookmark",
+                              remove_bookmark=next_phase == "history_unpin")
                 require(run["history"]["modified_ms"] < first[next_phase]["history"]["modified_ms"],
                         "conversation publication did not follow the previous save")
             else:
@@ -510,17 +532,23 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
             if clearing or message_bookmark:
                 phase = "history_bookmark" if message_bookmark else "history_clear"
                 sends = [row for row in first[phase]["services"] if row["operation"] == "net.send_some"]
-                receipt_digest = sha256(CLEAR_REPLY).hexdigest()
+                full = sha256(preference_body(BOOKMARK_HISTORY if message_bookmark else CLEARED_HISTORY)).hexdigest()
+                if remove_bookmark:
+                    pinned = [*checkpoint[:2], sha256(CLEAR_REPLY).hexdigest(), full]
+                    require([row["body_sha256"] for row in sends] == pinned,
+                            "missing revision 4 bookmark receipt or full read-back")
+                    sends = [row for row in first["history_unpin"]["services"] if row["operation"] == "net.send_some"]
+                    full = sha256(preference_body(UNPIN_HISTORY)).hexdigest()
+                receipt_digest = sha256(UNPIN_REPLY if remove_bookmark else CLEAR_REPLY).hexdigest()
                 require([row["body_sha256"] for row in sends] == [*checkpoint[:2], receipt_digest, receipt_digest]
                         and reliquary.canonical(sends[-1]) == reliquary.canonical(sends[-2]),
-                        "wrong revision 4 receipt or second reply")
-                full = sha256(preference_body(BOOKMARK_HISTORY if message_bookmark else CLEARED_HISTORY)).hexdigest()
+                        "wrong compact receipt or second reply")
             if replaying:
                 replay = [row["body_sha256"] for row in first["history_stale"]["services"]
                           if row["operation"] == "net.send_some"]
                 if not read_only:
                     full = sha256(preference_body(STALE_HISTORY)).hexdigest()
-                receipt = CLEAR_REPLY if read_only else STALE_REPLY
+                receipt = UNPIN_REPLY if remove_bookmark else CLEAR_REPLY if read_only else STALE_REPLY
                 require(replay == [*checkpoint[:2], sha256(receipt).hexdigest(), full],
                         "wrong stale draft receipt or conversation body")
             require(restored == [*checkpoint[:2], full],
@@ -530,7 +558,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
             if "checkpoint_requests" in renderer:
                 order = renderer["order"]
                 reply = compact_reply(draft=drafting, cleared=clearing, stale_draft=replaying and not read_only,
-                                      message_bookmark=message_bookmark)
+                                      message_bookmark=message_bookmark, remove_bookmark=remove_bookmark)
                 sent = [row["body_sha256"] for row in after["services"] if row["operation"] == "net.send_some"]
                 require(editing_history and type(renderer["checkpoint_requests"]) is int
                         and renderer["checkpoint_requests"] == 1 and order.count(CHECKPOINT) == 1
@@ -546,14 +574,16 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
 
 def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
           setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-          conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
+          conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
+          remove_bookmark=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    bookmarking = policy.get("schema") == "a2e.linux.probe.v29"
+    removing = policy.get("schema") == "a2e.linux.probe.v30"
+    bookmarking = removing or policy.get("schema") == "a2e.linux.probe.v29"
     preserving = policy.get("schema") == "a2e.linux.probe.v28"
     replaying = preserving or policy.get("schema") == "a2e.linux.probe.v27"
     clearing = replaying or policy.get("schema") == "a2e.linux.probe.v26"
@@ -578,7 +608,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(clearing or not clear_draft, "package with --clear-draft first")
     require(not stale_draft or (replaying and not preserving), "package with --stale-draft first")
     require(preserving or not preserve_clear, "package with --preserve-clear first")
-    require(bookmarking or not message_bookmark, "package with --message-bookmark first")
+    require(not message_bookmark or (bookmarking and not removing), "package with --message-bookmark first")
+    require(not remove_bookmark or removing, "package with --remove-bookmark first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -610,8 +641,10 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(("history_draft" in guest) == drafting, "wrong conversation draft count")
     require(("history_clear" in guest) == clearing, "wrong draft clear count")
     require(("history_bookmark" in guest) == bookmarking, "wrong message bookmark count")
+    require(("history_unpin" in guest) == removing, "wrong bookmark removal count")
     require(("history_stale" in guest) == (replaying or bookmarking), "wrong delayed save count")
-    history_phases = (BOOKMARK_PHASES if bookmarking else STALE_PHASES if replaying else CLEAR_PHASES if clearing
+    history_phases = (UNPIN_PHASES if removing else BOOKMARK_PHASES if bookmarking else STALE_PHASES if replaying
+                      else CLEAR_PHASES if clearing
                       else DRAFT_PHASES if drafting else HISTORY_PHASES if editing_history else HISTORY)
     if persist:
         nested = {"edit", "reopen", *COMPLETION, *HISTORY_ACTIONS}
@@ -629,7 +662,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                 launches[phase] = None
         launches["restart"] = guest["reopen"]
         restored = edited_layout(initial) if editing else initial
-        check_restart(guest, guest["reopen"], preserve_clear=preserving, message_bookmark=bookmarking)
+        check_restart(guest, guest["reopen"], preserve_clear=preserving, message_bookmark=bookmarking,
+                      remove_bookmark=removing)
     else:
         require("reopen" not in guest, "unexpected second live desktop")
 
@@ -671,7 +705,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                            lambda_desktop=surface, layout=initial, lambda_edit=editing, setup_completion=completing,
                            conversation_restart=history, conversation_edit=editing_history, renderer_checkpoint=checkpoint,
                            conversation_draft=drafting, clear_draft=clearing, stale_draft=replaying,
-                           preserve_clear=preserving, message_bookmark=bookmarking,
+                           preserve_clear=preserving, message_bookmark=bookmarking, remove_bookmark=removing,
                            reopen_members=list(orders["restart"]) if persist else None)
     previous_history = None
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
@@ -685,14 +719,16 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     "Linux preferences changed on restart")
         replay = replaying and phase in ("history_stale", "history_read", "restart")
         cleared = replay or clearing and phase in ("history_clear", "history_read", "restart")
-        bookmarked = bookmarking and phase in ("history_bookmark", "history_stale", "history_read", "restart")
+        bookmarked = bookmarking and phase in (
+            "history_bookmark", "history_unpin", "history_stale", "history_read", "restart")
         draft = bookmarked or cleared or drafting and phase in ("history_draft", "history_read", "restart")
         edited = draft or editing_history and phase in ("history_edit", "history_read", "restart")
         state = dict(draft=draft, cleared=cleared, stale_draft=replay, preserve_clear=preserving and replay,
                      message_bookmark=bookmarked)
         if history and phase in (*history_phases, "restart"):
-            check_history(control.get("history"), edited=edited, **state)
-            if phase in ("history_edit", "history_draft", "history_clear", "history_bookmark") or (
+            check_history(control.get("history"), edited=edited, **state,
+                          remove_bookmark=removing and bookmarked and phase != "history_bookmark")
+            if phase in ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin") or (
                     phase == "history_stale" and not (preserving or bookmarking)):
                 require(previous_history["modified_ms"] < control["history"]["modified_ms"],
                         "Linux conversation publication did not follow the previous save")
@@ -703,11 +739,11 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
             require("history" not in control, "unexpected Linux conversation checkpoint")
         compare_sockets(traces[phase], control, index=index, assets=orders[phase],
                         preferences=server.get("preferences"), edited_history=edited,
-                        renderer_checkpoint=checkpoint and phase == "restart", **state,
-                        **options[phase])
+                        renderer_checkpoint=checkpoint and phase == "restart", remove_bookmark=removing and bookmarked,
+                        **state, **options[phase])
         if fresh and desktop is not None:
             compare_bridge(control, setup, profile, saved=saved, history=history and saved,
-                           edited_history=edited, **state)
+                           edited_history=edited, remove_bookmark=removing and bookmarked, **state)
         if surface:
             require(control.get("surface_files_absent") == SURFACE_FILES
                     and control.get("user_json_absent") is (not saved), "Linux published unrelated desktop state")
@@ -736,14 +772,18 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                 for phase, control in zip(history_phases, controls[3:-1], strict=True):
                     result["linux_" + phase] = control
                 if bookmarking:
-                    result["message_bookmark_preserved"] = all(
-                        runs[prefix + "history_bookmark"]["history"] == runs[prefix + "history_stale"]["history"]
+                    outcome = "message_bookmark_removed" if removing else "message_bookmark_preserved"
+                    publication = "history_unpin" if removing else "history_bookmark"
+                    result[outcome] = all(
+                        runs[prefix + "history_bookmark"]["history"]["value"] == BOOKMARK_HISTORY
+                        and runs[prefix + publication]["history"] == runs[prefix + "history_stale"]["history"]
                         == runs[prefix + "history_read"]["history"] == reopened["history"]
-                        and reopened["history"]["value"] == BOOKMARK_HISTORY
+                        and reopened["history"]["value"] == (UNPIN_HISTORY if removing else BOOKMARK_HISTORY)
                         for runs, prefix, reopened in ((guest, "", guest["reopen"]["live_server"]),
                                                        (result, "linux_", result["linux_reopen"])))
-                    require(result["message_bookmark_preserved"], "message bookmark changed after delayed save")
-                    scope += ", and the revision 4 message bookmark and draft survived two delayed saves, "
+                    require(result[outcome], "message bookmark changed after delayed save")
+                    action = "revision 5 bookmark removal" if removing else "revision 4 message bookmark"
+                    scope += f", and the {action} and draft survived two delayed saves, "
                     scope += "read-back and a WebView checkpoint without rewriting the conversation"
                 elif replaying:
                     result["stale_draft_restored"] = all(
@@ -795,7 +835,9 @@ if __name__ == "__main__":
     parser.add_argument("--clear-draft", action="store_true", help="require signed v26 draft clear and duplicate")
     parser.add_argument("--stale-draft", action="store_true", help="reproduce signed v27 stale draft restoration bug")
     parser.add_argument("--preserve-clear", action="store_true", help="require signed v28 stale save without replacement")
-    parser.add_argument("--message-bookmark", action="store_true", help="require signed v29 message bookmark replay")
+    bookmarks = parser.add_mutually_exclusive_group()
+    bookmarks.add_argument("--message-bookmark", action="store_true", help="require signed v29 message bookmark replay")
+    bookmarks.add_argument("--remove-bookmark", action="store_true", help="require signed v30 bookmark removal replay")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
@@ -803,4 +845,5 @@ if __name__ == "__main__":
                            conversation_restart=args.conversation_restart, conversation_edit=args.conversation_edit,
                            renderer_checkpoint=args.renderer_checkpoint, conversation_draft=args.conversation_draft,
                            clear_draft=args.clear_draft, stale_draft=args.stale_draft,
-                           preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark), indent=2))
+                           preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark,
+                           remove_bookmark=args.remove_bookmark), indent=2))

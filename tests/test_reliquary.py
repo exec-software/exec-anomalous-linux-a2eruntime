@@ -1418,7 +1418,8 @@ class SignedTests(unittest.TestCase):
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
                                      (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
-                                     (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3)):
+                                     (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3),
+                                     (self.unpin_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1427,7 +1428,7 @@ class SignedTests(unittest.TestCase):
                                renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
                                clear_draft="history_clear" in live, stale_draft="history_clear" in live and "history_stale" in live,
                                preserve_clear=candidate["schema"] == "a2e.linux.probe.v28",
-                               message_bookmark="history_bookmark" in live)
+                               message_bookmark="history_bookmark" in live, remove_bookmark="history_unpin" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1682,6 +1683,59 @@ class SignedTests(unittest.TestCase):
             reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
         )
         return dict(draft, schema="a2e.linux.probe.v29", live=live)
+
+    def unpin_policy(self, draft):
+        live = self.bookmark_policy(draft)["live"]
+        pinned = live["checkpoint"]["body_sha256"]
+        live["history_bookmark"]["save"][1] = "conversations:load"
+        del live["history_bookmark"]["delayed_sha256"]
+        live["history_unpin"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 4, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024, "pinned": [],
+            "body_sha256": "0f6380f18550dfe150631d9fa81bbbef3503bc2b35b8a7b576b2c9a809cd5b57",
+            "delayed_sha256": pinned,
+        }
+        live["history_stale"].update(base_revision=4, current_revision=5, body_sha256=pinned)
+        live["checkpoint"] = self.stale_policy(draft)["live"]["checkpoint"]
+        return dict(draft, schema="a2e.linux.probe.v30", live=live)
+
+    def test_v30_requires_readback_before_removal_and_the_old_pinned_save_twice(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        prior = self.bookmark_policy(draft)
+        restored = self.stale_policy(self.clear_policy(draft))
+        policy = self.report["linux_probe"] = self.unpin_policy(draft)
+        live = policy["live"]
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        check_live(renderer, live, profile["session"], remove_bookmark=True)
+        with self.assertRaisesRegex(ValueError, "bookmark removal"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], remove_bookmark=True)
+        removal, replay = live["history_unpin"], live["history_stale"]
+        self.assertEqual(live["checkpoint"], restored["live"]["checkpoint"])
+        changes = [dict(removal, **{key: value}) for key, value in (
+            ("pinned", [live["history_bookmark"]["bookmark"]]), ("base_revision", 4.0),
+            ("thread_revision", 3), ("body_sha256", removal["delayed_sha256"]),
+            ("delayed_sha256", live["history_bookmark"]["body_sha256"]),
+            ("save", replay["save"]), ("mode", "snapshot"), ("allow_replace", True))]
+        for changed in [prior["live"], restored["live"], dict(live, history_bookmark=prior["live"]["history_bookmark"]),
+                        dict(live, history_stale=prior["live"]["history_stale"]),
+                        dict(live, history_stale=dict(replay, allow_replace=0)),
+                        dict(live, checkpoint=prior["live"]["checkpoint"]),
+                        *(dict(live, history_unpin=change) for change in changes),
+                        *({k: v for k, v in live.items() if k != omit}
+                          for omit in ("history_unpin", "history_bookmark", "history_stale"))]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(unpin=changed.get("history_unpin")):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], remove_bookmark=True)
+        for old in (prior, restored):
+            self.report["linux_probe"] = dict(old, live=live)
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
 
     def test_v29_binds_the_bookmark_both_delayed_saves_and_the_reopened_checkpoint(self):
         _, profile, renderer = self.install_profile()
