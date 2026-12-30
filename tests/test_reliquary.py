@@ -1419,7 +1419,8 @@ class SignedTests(unittest.TestCase):
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
                                      (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
                                      (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3),
-                                     (self.unpin_policy(draft), 3), (self.revisions_policy(draft), 3)):
+                                     (self.unpin_policy(draft), 3), (self.revisions_policy(draft), 3),
+                                     (self.multiline_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1429,7 +1430,8 @@ class SignedTests(unittest.TestCase):
                                clear_draft="history_clear" in live, stale_draft="history_clear" in live and "history_stale" in live,
                                preserve_clear=candidate["schema"] == "a2e.linux.probe.v28",
                                message_bookmark="history_bookmark" in live, remove_bookmark="history_unpin" in live,
-                               draft_revisions="history_newer" in live)
+                               draft_revisions="history_newer" in live,
+                               multiline_draft=candidate["schema"] == "a2e.linux.probe.v32")
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1720,6 +1722,45 @@ class SignedTests(unittest.TestCase):
             reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
         )
         return dict(draft, schema="a2e.linux.probe.v31", live=live)
+
+    def multiline_policy(self, draft):
+        live = self.revisions_policy(draft)["live"]
+        live["history_fresh"].update(
+            draft={"text": "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes", "attachments": []},
+            body_sha256="53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930",
+        )
+        live["checkpoint"]["body_sha256"] = "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"
+        return dict(draft, schema="a2e.linux.probe.v32", live=live)
+
+    def test_v32_binds_exact_utf8_edit_and_browser_checkpoint(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        previous = self.revisions_policy(draft)
+        policy = self.report["linux_probe"] = self.multiline_policy(draft)
+        live, old = policy["live"], previous["live"]
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        check_live(renderer, live, profile["session"], draft_revisions=True, multiline_draft=True)
+        for flag in (True, 1, None):
+            with self.assertRaisesRegex(ValueError, "multiline draft"):
+                re.probe_policy("", self.files[re.DATA + "desktop.anpg"], multiline_draft=flag)
+        fresh = live["history_fresh"]
+        edit = fresh["draft"]
+        changes = [dict(live, history_fresh=old["history_fresh"]), dict(live, checkpoint=old["checkpoint"]),
+                   dict(live, history_fresh=dict(fresh, body_sha256=old["history_fresh"]["body_sha256"]))]
+        for before, after in (("\n", "\r\n"), ("e\u0301", "é"), ("é", "e\u0301"), ("📝", "🗒"), ("\\", "/")):
+            changed = dict(edit, text=edit["text"].replace(before, after))
+            changes.append(dict(live, history_fresh=dict(fresh, draft=changed)))
+        for changed in changes:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                check_live(renderer, changed, profile["session"], draft_revisions=True, multiline_draft=True)
+        for source, target in ((previous, policy), (policy, previous)):
+            self.report["linux_probe"] = dict(source, schema=target["schema"])
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
 
     def test_v31_binds_both_edits_the_replay_and_the_fresh_checkpoint(self):
         _, profile, renderer = self.install_profile()
@@ -2474,6 +2515,16 @@ class SignedTests(unittest.TestCase):
             check_live(stage / re.DATA / "renderer", bookmarked["live"], session["session"], message_bookmark=True)
             with self.assertRaisesRegex(ValueError, "bookmark requires"):
                 install_probe(stage, self.report, message_bookmark=True, preserve_clear=True)
+            for invalid in (0, 1, None, ""):
+                with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
+                    install_probe(stage, self.report, draft_revisions=invalid, multiline_draft=True)
+                with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
+                    install_probe(stage, self.report, multiline_draft=invalid)
+            install_probe(stage, self.report, multiline_draft=True)
+            multiline = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(multiline, self.multiline_policy(draft))
+            self.assertEqual(multiline["operations"], draft["operations"])
+            check_live(stage / re.DATA / "renderer", multiline["live"], session["session"], multiline_draft=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

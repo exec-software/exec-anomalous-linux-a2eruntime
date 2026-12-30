@@ -24,6 +24,7 @@ programs feed two launch paths.
 | Keep a message bookmark in the v29 test | Two delayed saves leave the bookmark and unsent draft intact | The guest publishes revision 4 once and the reopened WebView returns the same saved state |
 | Remove a message bookmark in the v30 test | Two delayed saves leave the bookmark removed and the draft intact | The guest verifies the pinned revision 4 file first, then reopens at revision 5 with only the thread pinned |
 | Replace an unsent draft in the v31 test | Two delayed saves preserve the newer text at revision 4 | A fresh edit advances the store once to revision 5 and the WebView reopens with that text |
+| Reopen a multiline UTF-8 draft in the v32 test | The saved text retains both accent forms, Japanese text, an emoji and a literal backslash | The guest reads the same 364 bytes on restart and verifies the WebView’s revision 5 checkpoint |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -723,6 +724,27 @@ Require both `matches_linux` and `draft_revisions_preserved` to be
 `true`. Compare the 338-byte document and the final WebView request.
 The affected application can also reach revision 5 by restoring the
 old text. Its 99-byte receipt alone cannot distinguish the two results.
+
+## Verify a multiline UTF-8 draft
+
+Use the same application as v31 in a fresh pair. Keep the Linux
+release in `$PAIR/linux` and leave `$PAIR/anomalous` absent.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --multiline-draft
+python3 -B tests/check_live.py --multiline-draft "$PAIR" > "$PAIR/multiline-draft.json"
+```
+
+Require `matches_linux`, `draft_revisions_preserved` and
+`multiline_draft_preserved` to be `true`. The [v32 comparison](docs/adr/0043-multiline-draft.md)
+keeps both delayed saves and replaces the draft once with two lines.
+The scripted edit and the reopened WebView checkpoint are each 400
+bytes. They carry different base revisions. Check the 364-byte store
+and 385-byte full load as well. The SDK writes the line feed as
+`\u000a`, while the browser sends `\n`. Both must preserve the
+literal backslash in `C:\notes` and both Unicode accent forms.
+The guest accepts raw UTF-8 here. Non-ASCII `\uXXXX` escapes remain
+outside the supported guest JSON subset.
 
 ## Execute a function without the Linux VM
 

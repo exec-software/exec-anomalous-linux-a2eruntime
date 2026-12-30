@@ -548,7 +548,8 @@ class ProbeTests(unittest.TestCase):
                       lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-                      message_bookmark=False, remove_bookmark=False, draft_revisions=False):
+                      message_bookmark=False, remove_bookmark=False, draft_revisions=False,
+                      multiline_draft=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -563,7 +564,7 @@ class ProbeTests(unittest.TestCase):
                                         conversation_draft=conversation_draft, clear_draft=clear_draft,
                                         stale_draft=stale_draft, preserve_clear=preserve_clear,
                                         message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
-                                        draft_revisions=draft_revisions)
+                                        draft_revisions=draft_revisions, multiline_draft=multiline_draft)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -863,8 +864,19 @@ class ProbeTests(unittest.TestCase):
                 isolate.assert_not_called()
 
     def test_draft_revisions_validate_both_writes_before_launch(self):
+        for multiline in (False, True):
+            with self.subTest(multiline=multiline):
+                self.check_revision_policy(multiline)
+
+    def check_revision_policy(self, multiline):
         name = "assets/main-12345678.js"
+        other_request = ("f43646c792466eadf0976ac76a37be9091497fbccb276d5426d0f7b024b729ea" if multiline else
+                         "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930")
+        other_checkpoint = ("a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f" if multiline else
+                            "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354")
         for turn, field, value, error in (
+                ("history_fresh", "body_sha256", other_request, "draft revision"),
+                ("checkpoint", "body_sha256", other_checkpoint, "renderer checkpoint"),
                 ("history_newer", "save", ["conversations:save", "conversations:load"], "draft revision"),
                 ("history_newer", "delayed_sha256", "b" * 64, "draft revision"),
                 ("history_stale", "allow_replace", True, "stale draft"),
@@ -875,7 +887,7 @@ class ProbeTests(unittest.TestCase):
             report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
                                         live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
                                         conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
-                                        conversation_draft=True, draft_revisions=True)
+                                        conversation_draft=True, draft_revisions=True, multiline_draft=multiline)
             report["roles"]["desktop"] = {"sha256": "b" * 64}
             report["linux_probe"]["live"][turn][field] = value
             with self.subTest(turn=turn, field=field), patch.object(probe, "private_loopback") as isolate:

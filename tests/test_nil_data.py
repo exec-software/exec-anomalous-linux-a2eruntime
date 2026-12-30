@@ -32,7 +32,8 @@ class NilDataTests(unittest.TestCase):
         cls.request.restype = c.c_int
 
     def reply(self, op, source="", argument="", index=0, capacity=4096, *, message_envelope=False):
-        buffers = [c.create_string_buffer(text.encode()) for text in (op, source, argument)]
+        buffers = [c.create_string_buffer(text.encode() if isinstance(text, str) else text)
+                   for text in (op, source, argument)]
         spans = [Span(c.addressof(buf), len(buf) - 1) for buf in buffers]
         out = c.create_string_buffer(capacity + 1)
         out[capacity] = b"!"
@@ -102,7 +103,7 @@ class NilDataTests(unittest.TestCase):
 
     def test_key_checks_the_entire_object_and_keeps_the_existing_input_limits(self):
         for bad in (r'{"a":1,"\u0061":2}', '{"a":1,"b":}', '{"a":1}x', '{"a":1,}',
-                    '{"a":0,"b":{"x":1,"x":2}}', r'{"a":1,"\u0000":0}', '{"é":1}',
+                    '{"a":0,"b":{"x":1,"x":2}}', r'{"a":1,"\u0000":0}', b'{"\xc0\xaf":1}',
                     '{"a":1,"b":' + '[' * 6 + '0' + ']' * 6 + '}', json.dumps(dict.fromkeys(range(17)))):
             with self.subTest(source=bad):
                 self.assertIsNone(self.reply("key", bad))
@@ -161,7 +162,7 @@ class NilDataTests(unittest.TestCase):
                 # The SDK checks the source shape before parsing the value.
                 self.assertEqual(self.reply(op, "{}", "["), ["expected array", ""])
                 for bad in ("", " ", "[", "[0,]", "[01]", "[1]x", "[] []", "{}x",
-                            r'[{"a":0,"\u0061":1}]', '[{"x":1,"y":}]', '["é"]', r'["\u0000"]'):
+                            r'[{"a":0,"\u0061":1}]', '[{"x":1,"y":}]', b'["\x80"]', r'["\u0000"]'):
                     self.assertIsNone(self.reply(op, bad, "0"), bad)
                     self.assertIsNone(self.reply(op, "[0]", bad), bad)
                 for bad in ("1 2", "null,", "true]", "01", '{"x":2} trailing', r'{"a":1,"\u0061":2}', r'"\uD800"'):
@@ -354,9 +355,54 @@ class NilDataTests(unittest.TestCase):
             self.assertEqual(self.reply("bounded_json:3:" + op, source, arg),
                              [name + " exceeds the caller's JSON byte limit", ""])
 
+    def test_utf8_text_round_trip_and_byte_limits(self):
+        text = "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes"
+        encoded = json.dumps(text, ensure_ascii=False).replace(r"\n", r"\u000a", 1)
+        size = len(encoded.encode())
+        self.assertEqual(self.reply("string", "", text, capacity=size), ["", encoded])
+        self.assertIsNone(self.reply("string", "", text, capacity=size - 1))
+        self.assertEqual(self.reply("text", encoded), ["", text])
+        self.assertEqual(self.reply("from_json", json.dumps(text, ensure_ascii=False)), ["", encoded])
+        self.assertEqual(self.reply("append", "[]", encoded), ["", "[" + encoded + "]"])
+        self.assertEqual(self.reply(f"bounded_json:{size}:from_json", encoded), ["", encoded])
+        self.assertEqual(self.reply(f"bounded_json:{size-1}:from_json", encoded),
+                         ["source exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:3:optional_get", "{}", "📝"),
+                         ["argument exceeds the caller's JSON byte limit", ""])
+        for cp in (127, 128, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff):
+            raw = chr(cp)
+            self.assertEqual(self.reply("text", '"' + raw + '"'), ["", raw])
+            self.assertEqual(self.reply("string", "", raw), ["", '"' + raw + '"'])
+
+    def test_utf8_keys_compare_decoded_bytes_without_normalization(self):
+        source = '{"📝":"東京","é":1,"e\u0301":0,"a":{"é":3}}'
+        expected = '{"a":{"é":3},"e\u0301":0,"é":1,"📝":"東京"}'
+        self.assertEqual(self.reply("from_json", source), ["", expected])
+        for i, (key, value) in enumerate(json.loads(expected).items()):
+            self.assertEqual(self.reply("key", source, index=i), ["", key])
+            self.assertEqual(self.reply("get", source, key),
+                             ["", json.dumps(value, ensure_ascii=False, separators=(",", ":"))])
+        self.assertEqual(self.reply("set_fields", source, '{"é":2}'), ["", expected.replace(":1", ":2")])
+        self.assertEqual(self.reply("get", source, '東京"\n'), [r'missing object member "東京\"\u000a"', ""])
+        self.assertIsNone(self.reply("get", source, "é" * 257))
+        self.assertIsNone(self.reply("from_json", '{"é":1,"é":2}'))
+
+    def test_invalid_utf8_is_refused_even_outside_the_requested_value(self):
+        for bad in (b"\0", b"\x80", b"\xbf", b"\xc0\x80", b"\xc1\xbf", b"\xc2", b"\xc2!",
+                    b"\xe0\x9f\xbf", b"\xe1\x80", b"\xed\xa0\x80", b"\xed\xbf\xbf",
+                    b"\xf0\x8f\xbf\xbf", b"\xf1\x80\x80", b"\xf1\x80\x80!",
+                    b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xff"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.reply("string", "", bad))
+                self.assertIsNone(self.reply("get", "{}", bad))
+                self.assertIsNone(self.reply("get", b'{"ok":1,"other":"' + bad + b'"}', "ok"))
+                self.assertIsNone(self.reply("set_fields", "{}", b'{"' + bad + b'":1}'))
+        for escape in (r"\u0000", r"\u0080", r"\u00e9", r"\u00c3\u00a9", r"\ud83d\udcdd", r"\udfff"):
+            self.assertIsNone(self.reply("text", '"' + escape + '"'), escape)
+
     def test_refusals(self):
         for source in ('{"x":1,"x":2}', '{"x":1,"z":}', '{"x":1} trailing',
-                       '{"x":01}', '{"x":"é"}', '{"x":' + '[' * 7 + '0' + ']' * 7 + '}'):
+                       '{"x":01}', b'{"x":"\xff"}', '{"x":' + '[' * 7 + '0' + ']' * 7 + '}'):
             self.assertIsNone(self.reply("optional_get", source, "x"), source)
         for source in ('"trailing" extra', r'"\u0000"', r'"\uD800"', r'"\u00ZZ"', '"broken'):
             self.assertIsNone(self.reply("text", source), source)

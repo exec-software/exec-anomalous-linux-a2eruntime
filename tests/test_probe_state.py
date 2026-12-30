@@ -224,7 +224,8 @@ class StateGrantTests(unittest.TestCase):
             preserve_clear=getattr(self, "preserve_clear", False),
             message_bookmark=getattr(self, "message_bookmark", False),
             remove_bookmark=getattr(self, "remove_bookmark", False),
-            draft_revisions=getattr(self, "draft_revisions", False)))
+            draft_revisions=getattr(self, "draft_revisions", False),
+            multiline_draft=getattr(self, "multiline_draft", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1743,11 +1744,25 @@ class StateGrantTests(unittest.TestCase):
     def test_only_an_edit_based_on_the_recovered_newer_draft_advances_the_store(self):
         self.check_edited_history(checkpoint=True, draft=True, revisions=True)
 
+    def test_multiline_draft_survives_a_fresh_save_both_loads_and_the_read_only_checkpoint(self):
+        self.check_edited_history(checkpoint=True, draft=True, multiline=True)
+
+    def test_multiline_draft_requires_a_live_scope_and_boolean_flags(self):
+        grant = StateGrant(self.parent, "live", multiline_draft=True)
+        self.assertTrue(grant.draft_revisions and grant.conversation_draft)
+        with self.assertRaisesRegex(ValueError, "live desktop"):
+            StateGrant(self.parent, "startup", multiline_draft=True)
+        for flag in (0, 1, None, "true"):
+            for kwargs in (dict(multiline_draft=flag), dict(multiline_draft=True, draft_revisions=flag)):
+                with self.subTest(flags=kwargs), self.assertRaises(ValueError):
+                    StateGrant(self.parent, "live", **kwargs)
+
     def test_draft_revisions_are_separate_from_clear_and_bookmark_profiles(self):
         for flags in (dict(clear_draft=True), dict(stale_draft=True), dict(preserve_clear=True),
                       dict(message_bookmark=True), dict(message_bookmark=True, remove_bookmark=True)):
-            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, "draft revisions"):
-                StateGrant(self.parent, "live", draft_revisions=True, **flags)
+            for profile in (dict(draft_revisions=True), dict(multiline_draft=True)):
+                with self.subTest(flags=flags, profile=profile), self.assertRaisesRegex(ValueError, "draft revisions"):
+                    StateGrant(self.parent, "live", **profile, **flags)
         with self.assertRaises(ValueError):
             StateGrant(self.parent, "live", draft_revisions=1)
 
@@ -1822,6 +1837,17 @@ class StateGrantTests(unittest.TestCase):
     newer_body = draft_body.replace(b'"revision":3', b'"revision":4', 1).replace(
         b"Keep this draft.", b"This is a newer unsent message.")
     fresh_body = stale_body.replace(b"Keep this draft.", b"Fresh edit after restart.")
+    # Native NILData uses a lowercase Unicode escape for LF and preserves
+    # the literal path separator before the n in "notes".
+    multiline_text = (r'Café 東京 📝\u000aSave \"cafe' + '\u0301' + r'\" in C:\\notes').encode()
+    multiline_body = stale_body.replace(b"Keep this draft.", multiline_text)
+
+    def wrong_multiline_bodies(self):
+        body = self.multiline_body
+        return (self.fresh_body, body.replace(rb"\u000a", rb"\n"), body.replace(rb"\u000a", rb"\u000A"),
+                body.replace(rb"\u000a", b"\n"), body.replace(rb"\\notes", rb"\notes"),
+                body.replace("cafe\u0301".encode(), "café".encode()),
+                body.replace("é".encode(), rb"\u00e9"), body.replace("📝".encode(), b"\xf0\x9f\x93"))
 
     def publish_history_draft(self, editor, prior, *, stale=False, pin=False, fresh=False):
         path = self.state / "conversations.json"
@@ -1834,6 +1860,10 @@ class StateGrantTests(unittest.TestCase):
             previous, body, receipt = self.draft_body, self.bookmark_body, self.clear_receipt
         if fresh:
             previous, body, receipt = self.newer_body, self.fresh_body, self.stale_receipt
+            if self.multiline_draft:
+                body = self.multiline_body
+                self.assertEqual(sha256(body).hexdigest(),
+                                 "98e6109f1559f14e313a2068015061beb1a5069f95188fae1d944a04612f65df")
         self.assertEqual(self.history_body, previous)
         save, load = "conversations:save", "conversations:load"
         with editor.reopen() as writer:
@@ -1852,6 +1882,12 @@ class StateGrantTests(unittest.TestCase):
                 writer.history_evidence()
             # The original thread and its message must remain intact.
             text = b"Fresh edit after restart." if fresh else b"Keep this draft."
+            if fresh:
+                if self.multiline_draft:
+                    text = self.multiline_text
+                for other in self.wrong_multiline_bodies() if self.multiline_draft else (self.multiline_body,):
+                    with self.subTest(body=other), self.assertRaises(ValueError):
+                        writer.write_history(target, other, True)
             for name, data, replace in ((target, body, False), (target, body, 1), (target, bytearray(body), True),
                                         (target, previous, True), (target, wrong_generation, True),
                                         (target, body + b" ", True),
@@ -1893,7 +1929,8 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                self.assertEqual(self.history, dict(value=json.loads(body), bytes=476 if pin else 338 if fresh else 329, mode=0o600,
+                size = 476 if pin else 364 if fresh and self.multiline_draft else 338 if fresh else 329
+                self.assertEqual(self.history, dict(value=json.loads(body), bytes=size, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         self.history_body = body
         return writer, saved
@@ -2019,7 +2056,7 @@ class StateGrantTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replay.read_history(target, 32505856)
                 for body in (self.clear_body, self.draft_body, self.stale_body, self.bookmark_body,
-                             self.newer_body, self.fresh_body):
+                             self.newer_body, self.fresh_body, self.multiline_body):
                     for replace in (False, True):
                         with self.assertRaises(ValueError):
                             replay.write_history(target, body, replace)
@@ -2036,8 +2073,10 @@ class StateGrantTests(unittest.TestCase):
         return replay
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
-                             remove=False, revisions=False):
+                             remove=False, revisions=False, multiline=False):
+        self.multiline_draft = multiline
         self.draft_revisions = revisions
+        revisions = revisions or multiline
         self.remove_bookmark = remove
         self.message_bookmark = bookmark
         self.renderer_checkpoint = checkpoint
@@ -2088,7 +2127,15 @@ class StateGrantTests(unittest.TestCase):
             if revisions:
                 wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
                                      for data in (self.newer_body, self.stale_body))
-                wrong_replies.append(reply.replace(b"Fresh edit", b"Older edit"))
+                if multiline:
+                    self.assertEqual(len(reply), 385)
+                    self.assertEqual(sha256(reply).hexdigest(),
+                                     "0353c87b760a514e248a800eabce5b18064cd393ec0d0b34e09a49035d3528ca")
+                    wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
+                                         for data in self.wrong_multiline_bodies())
+                else:
+                    wrong_replies.extend((reply.replace(b"Fresh edit", b"Older edit"),
+                                          b'{"ok":true,"result":' + self.multiline_body + b'}'))
             else:
                 wrong_replies.append(reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear and not stale
                                      else reply.replace(b"Keep this draft.", b"Send this draft."))

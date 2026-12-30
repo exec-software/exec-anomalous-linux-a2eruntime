@@ -136,24 +136,33 @@ UNPIN_CHECKPOINT_PAYLOAD = STALE_CHECKPOINT_PAYLOAD
 # must retain the newer text until an edit based on revision 4 succeeds.
 NEWER_HISTORY = dict(DRAFT_HISTORY, revision=4, drafts={"desk-1": dict(DRAFT, text="This is a newer unsent message.")})
 FRESH_HISTORY = dict(DRAFT_HISTORY, revision=5, drafts={"desk-1": dict(DRAFT, text="Fresh edit after restart.")})
+# Preserve both representations of é. JSON.stringify emits the Unicode
+# characters as UTF-8 and escapes the newline, quotes and backslash.
+MULTILINE_TEXT = 'Café 東京 📝\nSave "cafe\u0301" in C:\\notes'
+MULTILINE_HISTORY = dict(FRESH_HISTORY, drafts={"desk-1": dict(DRAFT, text=MULTILINE_TEXT)})
 
 
 def _revision_payload(history, *, checkpoint=False):
     patch = json.loads(DRAFT_CHECKPOINT_PAYLOAD)["args"][0]
     patch.update(revision=history["revision"] if checkpoint else history["revision"] - 1, drafts=history["drafts"])
-    return json.dumps(dict(channel=CHECKPOINT, args=[patch, "receipt"]), separators=(",", ":")).encode()
+    return json.dumps(dict(channel=CHECKPOINT, args=[patch, "receipt"]), ensure_ascii=False,
+                      separators=(",", ":")).encode()
 
 
 NEWER_PAYLOAD = _revision_payload(NEWER_HISTORY)
 FRESH_PAYLOAD = _revision_payload(FRESH_HISTORY)
 NEWER_CHECKPOINT_PAYLOAD = _revision_payload(NEWER_HISTORY, checkpoint=True)
 FRESH_CHECKPOINT_PAYLOAD = _revision_payload(FRESH_HISTORY, checkpoint=True)
+MULTILINE_PAYLOAD = _revision_payload(MULTILINE_HISTORY)
+MULTILINE_CHECKPOINT_PAYLOAD = _revision_payload(MULTILINE_HISTORY, checkpoint=True)
 
 
 def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
-                  remove_bookmark=False, newer_draft=False, draft_revisions=False):
+                  remove_bookmark=False, newer_draft=False, draft_revisions=False, multiline_draft=False):
     if newer_draft:
         return NEWER_HISTORY
+    if multiline_draft:
+        return MULTILINE_HISTORY
     if draft_revisions:
         return FRESH_HISTORY
     if remove_bookmark:
@@ -168,10 +177,10 @@ def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False
 
 
 def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
-                  newer_draft=False, draft_revisions=False):
+                  newer_draft=False, draft_revisions=False, multiline_draft=False):
     if newer_draft:
         return CLEAR_REPLY
-    if draft_revisions or remove_bookmark:
+    if draft_revisions or multiline_draft or remove_bookmark:
         return UNPIN_REPLY
     if message_bookmark:
         return CLEAR_REPLY
@@ -181,9 +190,11 @@ def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_book
 
 
 def checkpoint_payload(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
-                       newer_draft=False, draft_revisions=False):
+                       newer_draft=False, draft_revisions=False, multiline_draft=False):
     if newer_draft:
         return NEWER_CHECKPOINT_PAYLOAD
+    if multiline_draft:
+        return MULTILINE_CHECKPOINT_PAYLOAD
     if draft_revisions:
         return FRESH_CHECKPOINT_PAYLOAD
     if remove_bookmark:
@@ -203,7 +214,10 @@ def message_patch(*, stale=False):
 
 
 def preference_bytes(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    # NIL writes LF as a lowercase Unicode escape. Consume whole escape
+    # pairs so the escaped backslash in C:\\notes stays a literal backslash.
+    return re.sub(rb"\\.", lambda m: rb"\u000a" if m[0] == rb"\n" else m[0], data)
 
 
 def preference_body(value):
@@ -256,10 +270,11 @@ def _history_locks(root, pid):
 
 def _history_exchange(root, port, channel, pid, *, fresh=False, edited=False, stale=False, draft=False,
                       cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
-                      newer_draft=False, draft_revisions=False):
+                      newer_draft=False, draft_revisions=False, multiline_draft=False):
     writing = channel == "conversations:save"
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
-                 remove_bookmark=remove_bookmark, newer_draft=newer_draft, draft_revisions=draft_revisions)
+                 remove_bookmark=remove_bookmark, newer_draft=newer_draft, draft_revisions=draft_revisions,
+                 multiline_draft=multiline_draft)
     if (channel not in HISTORY["history_save"] or (fresh and (writing or edited))
             or (stale and not (writing and edited)) or (any(state.values()) and (writing or fresh))):
         raise ValueError("Unexpected conversation operation")
@@ -337,14 +352,14 @@ def _unpin_save(root, port, pid, operation):
                          prior=dict(draft=True, message_bookmark=True) if publish else current, current=current)
 
 
-def _revision_save(root, port, pid, operation):
+def _revision_save(root, port, pid, operation, *, multiline_draft=False):
     newer = dict(newer_draft=True)
-    fresh = dict(draft_revisions=True)
+    fresh = dict(draft_revisions=True, multiline_draft=multiline_draft)
     payload, prior, current = {
         "newer": (NEWER_PAYLOAD, dict(draft=True), newer),
         "replay": (STALE_PAYLOAD, newer, newer),
-        "fresh": (FRESH_PAYLOAD, newer, fresh),
-        "checkpoint": (FRESH_CHECKPOINT_PAYLOAD, fresh, fresh),
+        "fresh": (MULTILINE_PAYLOAD if multiline_draft else FRESH_PAYLOAD, newer, fresh),
+        "checkpoint": (checkpoint_payload(**fresh), fresh, fresh),
     }[operation]
     return _save_receipt(root, port, pid, payload, publish=operation in ("newer", "fresh"),
                          prior=prior, current=current)
@@ -376,9 +391,9 @@ def _save_receipt(root, port, pid, payload, *, publish, prior, current):
 
 
 def _renderer_checkpoint(root, port, pid, *, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
-                         remove_bookmark=False, draft_revisions=False):
-    if draft_revisions:
-        return _revision_save(root, port, pid, "checkpoint")
+                         remove_bookmark=False, draft_revisions=False, multiline_draft=False):
+    if draft_revisions or multiline_draft:
+        return _revision_save(root, port, pid, "checkpoint", multiline_draft=multiline_draft)
     if remove_bookmark:
         return _unpin_save(root, port, pid, "checkpoint")
     if message_bookmark:
@@ -393,8 +408,9 @@ def _worker_phases(draft_revisions, remove_bookmark, message_bookmark):
 
 
 def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draft, preserve_clear, message_bookmark,
-                   remove_bookmark=False, draft_revisions=False):
+                   remove_bookmark=False, draft_revisions=False, multiline_draft=False):
     """Issue the ordered scripted POSTs and keep the browser checkpoint separate."""
+    draft_revisions = draft_revisions or multiline_draft
     channels = _worker_phases(draft_revisions, remove_bookmark, message_bookmark)
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft)
     turns = []
@@ -402,7 +418,7 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
         if draft_revisions and channel == CHECKPOINT and phase in ("history_newer", "history_stale", "history_fresh"):
             operation = {("history_newer", 0): "newer", ("history_newer", 1): "replay",
                          ("history_stale", 0): "replay", ("history_fresh", 0): "fresh"}[phase, i]
-            turns.append(_revision_save(root, port, pid, operation))
+            turns.append(_revision_save(root, port, pid, operation, multiline_draft=multiline_draft))
         elif remove_bookmark and phase in ("history_unpin", "history_stale") and channel == CHECKPOINT:
             initial = phase == "history_unpin" and i == 0
             turns.append(_unpin_save(root, port, pid, "publish" if initial else "replay"))
@@ -421,7 +437,8 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
             stale = phase == "history_edit" and i == 1
             turns.append(_history_exchange(root, port, channel, pid, fresh=fresh, edited=edited, stale=stale,
                                            newer_draft=draft_revisions and phase == "history_stale",
-                                           draft_revisions=draft_revisions, message_bookmark=message_bookmark,
+                                           draft_revisions=draft_revisions, multiline_draft=multiline_draft,
+                                           message_bookmark=message_bookmark,
                                            remove_bookmark=remove_bookmark and phase != "history_bookmark", **state))
     return turns
 
@@ -745,7 +762,7 @@ def _edit_layout(root, port, layout):
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
          lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False,
          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
-         message_bookmark=False, remove_bookmark=False, draft_revisions=False):
+         message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -763,6 +780,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
+    draft_revisions = draft_revisions or multiline_draft
     phases = _worker_phases(draft_revisions, remove_bookmark, message_bookmark)
     saved = completion in ("setup_read", "restart", "history_restart", *phases)
     if renderer_checkpoint and not (completion == "history_restart" and edited_history and reopen and lambda_desktop):
@@ -799,7 +817,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
         exchanges = []
         loaded = None
         state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
-                     remove_bookmark=remove_bookmark, draft_revisions=draft_revisions)
+                     remove_bookmark=remove_bookmark, draft_revisions=draft_revisions, multiline_draft=multiline_draft)
         for name, body in requests:
             if renderer_checkpoint and name == CHECKPOINT:
                 loaded = _history_exchange(root, port, "conversations:load", process.pid, edited=True, **state)
@@ -868,7 +886,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False,
                 conversation_restart=False, conversation_edit=False, renderer_checkpoint=False, conversation_draft=False,
                 clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
-                remove_bookmark=False, draft_revisions=False):
+                remove_bookmark=False, draft_revisions=False, multiline_draft=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -877,6 +895,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     message_bookmark = message_bookmark or remove_bookmark
+    if type(multiline_draft) is not bool:
+        raise ValueError("Expected a boolean multiline draft flag")
+    draft_revisions = draft_revisions or multiline_draft
     if sum((message_bookmark, clear_draft, draft_revisions)) > 1:
         raise ValueError("Bookmark, clear and draft revisions require different conversation histories")
     conversation_draft = conversation_draft or clear_draft or message_bookmark or draft_revisions
@@ -932,6 +953,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
         history = root / "state/conversations.json"
+        revision_worker = "--revisions-multiline" if multiline_draft else "--revisions"
         for phase, port in zip(phases, ports, strict=True):
             data, version, order = layout, 1, members
             mode = "--renderer-worker" if setup is not None else "--worker"
@@ -945,7 +967,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             elif phase in history_phases:
                 mode = "--history-save-worker" if phase == "history_save" else "--history-read-worker"
                 if draft_revisions and phase in ("history_stale", "history_read"):
-                    mode = "--revisions-replay-worker" if phase == "history_stale" else "--revisions-read-worker"
+                    mode = "--revisions-replay-worker" if phase == "history_stale" else revision_worker + "-read-worker"
                 elif message_bookmark and phase in ("history_stale", "history_read"):
                     prefix = "--unpin" if remove_bookmark else "--bookmark"
                     mode = prefix + ("-replay-worker" if phase == "history_stale" else "-read-worker")
@@ -962,7 +984,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                             "history_clear": "--clear-save-worker", "history_stale": "--stale-save-worker",
                             "history_bookmark": "--unpin-bookmark-worker" if remove_bookmark else "--bookmark-save-worker",
                             "history_unpin": "--unpin-save-worker", "history_newer": "--revisions-newer-worker",
-                            "history_fresh": "--revisions-fresh-worker"}[phase]
+                            "history_fresh": revision_worker + "-fresh-worker"}[phase]
                 elif stale_draft and not preserve_clear and phase == "history_read":
                     mode = "--stale-read-worker"
                 elif clear_draft and phase == "history_read":
@@ -973,7 +995,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             elif saved:
                 mode = "--history-restart-worker" if conversation_restart else "--complete-worker"
                 if draft_revisions:
-                    mode = "--revisions-restart-worker"
+                    mode = revision_worker + "-restart-worker"
                 elif message_bookmark:
                     mode = "--unpin-restart-worker" if remove_bookmark else "--bookmark-restart-worker"
                 elif stale_draft and not preserve_clear:
@@ -1030,6 +1052,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             result = json.loads(output)
             if conversation_restart:
                 if phase in (*history_phases, "restart"):
+                    current_edit = phase in ("history_fresh", "history_read", "restart")
                     record = _history(root, edited=conversation_edit and phase != "history_save",
                                       draft=conversation_draft and phase not in ("history_save", "history_edit"),
                                       cleared=clear_draft and phase in ("history_clear", "history_stale",
@@ -1041,8 +1064,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                                       remove_bookmark=remove_bookmark and phase in (
                                           "history_unpin", "history_stale", "history_read", "restart"),
                                       newer_draft=draft_revisions and phase in ("history_newer", "history_stale"),
-                                      draft_revisions=draft_revisions and phase in (
-                                          "history_fresh", "history_read", "restart"))
+                                      draft_revisions=draft_revisions and current_edit,
+                                      multiline_draft=multiline_draft and current_edit)
                     if preference_bytes(result.get("history")) != preference_bytes(record):
                         raise ValueError("Linux conversation changed after closing the server")
                     publishes = phase in ("history_save", "history_edit", "history_draft",
@@ -1111,7 +1134,10 @@ if __name__ == "__main__":
                         "--unpin-read-worker": "history_read", "--unpin-restart-worker": "history_restart",
                         "--revisions-newer-worker": "history_newer", "--revisions-replay-worker": "history_stale",
                         "--revisions-fresh-worker": "history_fresh", "--revisions-read-worker": "history_read",
-                        "--revisions-restart-worker": "history_restart"}
+                        "--revisions-restart-worker": "history_restart",
+                        "--revisions-multiline-fresh-worker": "history_fresh",
+                        "--revisions-multiline-read-worker": "history_read",
+                        "--revisions-multiline-restart-worker": "history_restart"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True, reopen=True,
@@ -1122,7 +1148,8 @@ if __name__ == "__main__":
                               renderer_checkpoint=sys.argv[1] in ("--checkpoint-worker", "--draft-restart-worker",
                                                                   "--clear-restart-worker", "--stale-restart-worker",
                                                                   "--bookmark-restart-worker", "--unpin-restart-worker",
-                                                                  "--revisions-restart-worker"),
+                                                                  "--revisions-restart-worker",
+                                                                  "--revisions-multiline-restart-worker"),
                               draft=sys.argv[1].startswith(("--draft-", "--clear-", "--stale-", "--preserve-",
                                                             "--bookmark-", "--unpin-", "--revisions-")),
                               cleared=sys.argv[1].startswith(("--clear-", "--stale-", "--preserve-")),
@@ -1130,7 +1157,8 @@ if __name__ == "__main__":
                               preserve_clear=sys.argv[1] == "--preserve-save-worker",
                               message_bookmark=sys.argv[1].startswith(("--bookmark-", "--unpin-")),
                               remove_bookmark=sys.argv[1].startswith("--unpin-"),
-                              draft_revisions=sys.argv[1].startswith("--revisions-"))))
+                              draft_revisions=sys.argv[1].startswith("--revisions-"),
+                              multiline_draft=sys.argv[1].startswith("--revisions-multiline-"))))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,

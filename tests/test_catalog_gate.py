@@ -143,6 +143,14 @@ FRESH = replace(STALE, name="fresh", prior=NEWER.record,
                 save=NEWER.checkpoint.replace(b"This is a newer unsent message.", b"Fresh edit after restart."),
                 record=STALE_FILE.replace(b"Keep this draft.", b"Fresh edit after restart."),
                 checkpoint=STALE_CHECKPOINT.replace(b"Keep this draft.", b"Fresh edit after restart."))
+# The browser sends a short LF escape. NILData stores a lowercase Unicode
+# escape, preserving the decomposed accent and the backslash before "notes".
+MULTILINE_BROWSER = json.dumps('Café 東京 📝\nSave "cafe\u0301" in C:\\notes', ensure_ascii=False).encode()
+MULTILINE_STORED = MULTILINE_BROWSER.replace(rb"\nSave", rb"\u000aSave")
+MULTILINE = replace(FRESH, name="multiline",
+                    save=FRESH.save.replace(b'"Fresh edit after restart."', MULTILINE_BROWSER),
+                    record=FRESH.record.replace(b'"Fresh edit after restart."', MULTILINE_STORED),
+                    checkpoint=FRESH.checkpoint.replace(b'"Fresh edit after restart."', MULTILINE_BROWSER))
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -506,7 +514,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1311,6 +1319,16 @@ class CatalogGateTests(unittest.TestCase):
         replay = replace(NEWER, prior=NEWER.record, save=DRAFT_CHECKPOINT, second_save=None)
         self.check_draft_sessions(replay, save_mode="history-replay")
 
+    def test_multiline_draft_preserves_linux_storage_and_browser_bytes_across_restart(self):
+        for raw, size, digest in (
+                (MULTILINE.save, 400, "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930"),
+                (MULTILINE.record, 364, "98e6109f1559f14e313a2068015061beb1a5069f95188fae1d944a04612f65df"),
+                (MULTILINE.load, 385, "0353c87b760a514e248a800eabce5b18064cd393ec0d0b34e09a49035d3528ca"),
+                (MULTILINE.checkpoint, 400, "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354")):
+            self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+        self.check_draft_replacement(MULTILINE)
+        self.check_draft_sessions(MULTILINE)
+
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
 
@@ -1375,12 +1393,16 @@ class CatalogGateTests(unittest.TestCase):
                                ("history-edit", "stale_save", DRAFT_CHECKPOINT),
                                ("history-replay", "stale_save", DRAFT_CHECKPOINT),
                                ("history-read", "stale_file", STALE_FILE),
-                               ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT)):
+                               ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT),
+                               ("history-edit", "multiline_save", MULTILINE.save),
+                               ("history-read", "multiline_file", MULTILINE.record),
+                               ("checkpoint", "multiline_checkpoint", MULTILINE.checkpoint)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX")]
-            self.assertEqual(self.invoke(parse, mode=mode, kind="text"),
-                             json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")))
+            expected = json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual(self.invoke(parse, mode=mode, kind="text").encode(),
+                             expected.replace(MULTILINE_BROWSER, MULTILINE_STORED))
             if mode != "history-read":
                 self.invoke(parse, mode="history-read", failure=15)
 

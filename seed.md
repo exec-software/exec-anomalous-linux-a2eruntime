@@ -173,10 +173,16 @@ newer draft at revision 4. A fresh edit advances the store once to
 revision 5. The reopened WebView submits the fresh text unchanged.
 The affected build instead attempts a second write in `history_newer`.
 
-Next, exercise a multiline draft with non-ASCII text and JSON escapes.
-Compare the exact saved bytes, restored text and WebView checkpoint
-within the existing limits. Preserve v27 on the affected build and v28
-as the empty-draft control. The model-free profile disables typing.
+[ADR 0043](docs/adr/0043-multiline-draft.md) adds v32. The original
+guest stopped in NILData on the fresh edit. The corrected guest
+preserves raw UTF-8, the literal path and the line feed through the
+364-byte store, independent load and 400-byte WebView checkpoint.
+The eight-page executable limit and host grants are unchanged.
+
+Next, compare non-ASCII JSON escapes and surrogate pairs with the
+SDK. Keep malformed input refusal and the original byte ceilings.
+Preserve v27 on the affected build and v28 as the empty-draft control.
+The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 

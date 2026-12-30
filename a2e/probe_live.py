@@ -15,12 +15,12 @@ if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
     from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                              history_edit_patch, history_patch, revised_draft_request, unpin_request)
+                              history_edit_patch, history_json, history_patch, revised_draft_request, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
     from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                             history_edit_patch, history_patch, revised_draft_request, unpin_request)
+                             history_edit_patch, history_json, history_patch, revised_draft_request, unpin_request)
 
 
 # These bytes are acceptance criteria only. The guest must generate and
@@ -146,7 +146,8 @@ class SetupListener(HealthListener):
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
         elif self._phase in ("history_newer", "history_fresh") and self.slot == 2:
-            self._request = _post(self.port, revised_draft_request(3 if self._phase == "history_newer" else 4))
+            base = 3 if self._phase == "history_newer" else 4
+            self._request = _post(self.port, revised_draft_request(base, multiline_draft=self.state.multiline_draft))
         elif (self._phase in ("history_bookmark", "history_unpin", "history_newer", "history_stale")
               and self.bridge_call == "conversations:save"):
             # Only the removal profile replays a pinned checkpoint.
@@ -303,7 +304,7 @@ class LiveRenderer(Renderer):
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
-                 checkpoint_revision=None, message_bookmark=False, draft_revisions=False):
+                 checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -336,6 +337,10 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._layout_sent = False
+        if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
+            raise ValueError("invalid draft revision flags")
+        if multiline_draft and not draft_revisions:
+            raise ValueError("multiline draft requires draft revisions")
         if draft_revisions and checkpoint_revision is None:
             raise ValueError("draft revisions require a renderer checkpoint")
         if message_bookmark and checkpoint_revision is None:
@@ -344,7 +349,8 @@ class LiveRenderer(Renderer):
             if not history or not self._guest_channels or layout_version != 1:
                 raise ValueError("checkpoint requires a reopened conversation")
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
-                                                   message_bookmark=message_bookmark, draft_revisions=draft_revisions)
+                                                   message_bookmark=message_bookmark, draft_revisions=draft_revisions,
+                                                   multiline_draft=multiline_draft)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
@@ -455,7 +461,7 @@ class LiveRenderer(Renderer):
                 raise ValueError("missing live layout evidence")
         if self._history is not None:
             snapshot = self.server.get("history", {})
-            data = json.dumps(snapshot.get("value"), sort_keys=True, separators=(",", ":")).encode()
+            data = history_json(snapshot.get("value"))
             if (self._history_requests != 1 or self._history != b'{"ok":true,"result":' + data + b'}'
                     or snapshot.get("sha256") != sha256(data).hexdigest()):
                 raise ValueError("missing or incorrect WebView history read")
