@@ -549,7 +549,7 @@ class ProbeTests(unittest.TestCase):
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                       message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                      multiline_draft=False):
+                      multiline_draft=False, unicode_escapes=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -564,7 +564,8 @@ class ProbeTests(unittest.TestCase):
                                         conversation_draft=conversation_draft, clear_draft=clear_draft,
                                         stale_draft=stale_draft, preserve_clear=preserve_clear,
                                         message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
-                                        draft_revisions=draft_revisions, multiline_draft=multiline_draft)
+                                        draft_revisions=draft_revisions, multiline_draft=multiline_draft,
+                                        unicode_escapes=unicode_escapes)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -864,13 +865,13 @@ class ProbeTests(unittest.TestCase):
                 isolate.assert_not_called()
 
     def test_draft_revisions_validate_both_writes_before_launch(self):
-        for multiline in (False, True):
-            with self.subTest(multiline=multiline):
-                self.check_revision_policy(multiline)
+        for multiline, escaped in ((False, False), (True, False), (True, True)):
+            with self.subTest(multiline=multiline, escaped=escaped):
+                self.check_revision_policy(multiline, escaped)
 
-    def check_revision_policy(self, multiline):
+    def check_revision_policy(self, multiline, escaped):
         name = "assets/main-12345678.js"
-        other_request = ("f43646c792466eadf0976ac76a37be9091497fbccb276d5426d0f7b024b729ea" if multiline else
+        other_request = ("0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192" if multiline and not escaped else
                          "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930")
         other_checkpoint = ("a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f" if multiline else
                             "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354")
@@ -887,7 +888,8 @@ class ProbeTests(unittest.TestCase):
             report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
                                         live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
                                         conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
-                                        conversation_draft=True, draft_revisions=True, multiline_draft=multiline)
+                                        conversation_draft=True, draft_revisions=True, multiline_draft=multiline,
+                                        unicode_escapes=escaped)
             report["roles"]["desktop"] = {"sha256": "b" * 64}
             report["linux_probe"]["live"][turn][field] = value
             with self.subTest(turn=turn, field=field), patch.object(probe, "private_loopback") as isolate:

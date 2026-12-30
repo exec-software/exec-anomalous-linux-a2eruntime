@@ -345,11 +345,12 @@ static int payload_type(Value v, Span type) {
     if (v.kind == ARRAY)
         return type.n > 7 && IS((Span){type.p,6},"array<") && type.p[type.n-1] == '>' &&
                same(span(v), (Span){type.p+6,type.n-7});
-    return (v.kind == NIL_BOOL && IS(type,"bool")) ||
-           (v.kind == NIL_TEXT && IS(type,"text")) ||
-           (v.kind == NIL_INT && (IS(type,"i64") || IS(type,"i32"))) ||
-           (v.kind == DECIMAL_LITERAL && IS(type,"f64")) ||
-           ((v.kind == RECORD || v.kind == VARIANT) && same(type,span(v)));
+    static const struct { uint8_t kind; const char *type; } scalar[] = {
+        {NIL_BOOL,"bool"}, {NIL_TEXT,"text"}, {NIL_INT,"i64"}, {NIL_INT,"i32"}, {DECIMAL_LITERAL,"f64"}
+    };
+    for (uint32_t i = 0; i < sizeof scalar / sizeof *scalar; ++i)
+        if (v.kind == scalar[i].kind && IS(type,scalar[i].type)) return 1;
+    return (v.kind == RECORD || v.kind == VARIANT) && same(type,span(v));
 }
 /* An array value aliases its header. Growth moves only the elements, so
  * all locals and records holding the same array observe the append. */

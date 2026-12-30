@@ -151,6 +151,8 @@ MULTILINE = replace(FRESH, name="multiline",
                     save=FRESH.save.replace(b'"Fresh edit after restart."', MULTILINE_BROWSER),
                     record=FRESH.record.replace(b'"Fresh edit after restart."', MULTILINE_STORED),
                     checkpoint=FRESH.checkpoint.replace(b'"Fresh edit after restart."', MULTILINE_BROWSER))
+ESCAPED = replace(MULTILINE, name="escaped",
+                  save=json.dumps(json.loads(MULTILINE.save), ensure_ascii=True, separators=(",", ":")).encode())
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -514,7 +516,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1329,6 +1331,13 @@ class CatalogGateTests(unittest.TestCase):
         self.check_draft_replacement(MULTILINE)
         self.check_draft_sessions(MULTILINE)
 
+    def test_escaped_edit_reopens_the_same_utf8_record_and_webview_checkpoint(self):
+        self.assertEqual((len(ESCAPED.save), sha256(ESCAPED.save).hexdigest()),
+                         (422, "0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192"))
+        self.assertEqual(json.loads(ESCAPED.save), json.loads(MULTILINE.save))
+        self.check_draft_replacement(ESCAPED)
+        self.check_draft_sessions(ESCAPED)
+
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
 
@@ -1395,6 +1404,7 @@ class CatalogGateTests(unittest.TestCase):
                                ("history-read", "stale_file", STALE_FILE),
                                ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT),
                                ("history-edit", "multiline_save", MULTILINE.save),
+                               ("history-edit", "escaped_save", ESCAPED.save),
                                ("history-read", "multiline_file", MULTILINE.record),
                                ("checkpoint", "multiline_checkpoint", MULTILINE.checkpoint)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [

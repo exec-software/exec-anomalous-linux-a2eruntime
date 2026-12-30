@@ -347,6 +347,31 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(sha256(data).hexdigest(), "98e6109f1559f14e313a2068015061beb1a5069f95188fae1d944a04612f65df")
         self.check_save_then_load("history_fresh", body, reply[len(b'{"ok":true,"result":'):-1], data, multiline=True)
 
+    def test_escaped_unicode_edit_reopens_with_the_unescaped_browser_checkpoint(self):
+        escaped = revised_draft_request(4, multiline_draft=True, unicode_escapes=True)
+        raw = revised_draft_request(4, multiline_draft=True)
+        self.assertEqual(json.loads(escaped), json.loads(raw))
+        self.assertTrue(escaped.isascii())
+        self.assertEqual(len(escaped), 422)
+        self.assertIn(rb'Caf\u00e9 \u6771\u4eac \ud83d\udcdd\nSave \"cafe\u0301\" in C:\\notes', escaped)
+        self.assertEqual(sha256(escaped).hexdigest(), "0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192")
+        checkpoint, reply = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+        self.assertEqual(checkpoint, raw.replace(b'"revision":4', b'"revision":5', 1))
+        self.assertEqual(len(checkpoint), 400)
+        self.check_save_then_load("history_fresh", escaped, reply[len(b'{"ok":true,"result":'):-1],
+                                  self.stored_document(checkpoint), multiline=True, unicode_escapes=True)
+
+    def test_escaped_input_is_allowed_only_on_the_fresh_multiline_edit(self):
+        for base, multiline, flag in [(3, True, True), (4, False, True), (4, True, 1),
+                                      (4, True, None), (4, True, 0), (4, True, "yes")]:
+            with self.subTest(base=base, multiline=multiline, flag=flag):
+                with self.assertRaises(ValueError):
+                    revised_draft_request(base, multiline_draft=multiline, unicode_escapes=flag)
+                state = Mock(setup_phase="history_fresh" if base == 4 else "history_newer",
+                             multiline_draft=multiline)
+                with self.assertRaises(ValueError):
+                    SetupListener(None, {}, state, {}, unicode_escapes=flag)
+
     @staticmethod
     def stored_document(checkpoint):
         snapshot = dict(json.loads(checkpoint)["args"][0], version=1)
@@ -354,7 +379,7 @@ class LiveTests(unittest.TestCase):
         # Only replace the actual line break, leaving the literal path intact.
         return data.replace(rb"\nSave", rb"\u000aSave")
 
-    def check_save_then_load(self, phase, body, receipt, data, *, multiline=False):
+    def check_save_then_load(self, phase, body, receipt, data, *, multiline=False, unicode_escapes=False):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
@@ -368,7 +393,7 @@ class LiveTests(unittest.TestCase):
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
-                client = SetupListener(reservation, FILES, state, plan)
+                client = SetupListener(reservation, FILES, state, plan, unicode_escapes=unicode_escapes)
                 self.addCleanup(client.close)
                 start(client)
                 for name in ("index.html", SCRIPT):

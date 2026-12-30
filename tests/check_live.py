@@ -23,7 +23,7 @@ from repeat_linux import (BOOKMARK, BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTOR
                           MULTILINE_HISTORY, MULTILINE_PAYLOAD, NEWER_HISTORY, NEWER_PAYLOAD,
                           OPEN_LAYOUT, REVISIONS_PHASES, SAVED_HISTORY, STALE_CONTENT,
                           STALE_HISTORY, STALE_PAYLOAD, STALE_PHASES, STALE_REPLY, SURFACE_BODIES, SURFACE_FILES,
-                          UNPIN_HISTORY, UNPIN_PAYLOAD, UNPIN_PHASES, UNPIN_REPLY,
+                          UNICODE_ESCAPES_PAYLOAD, UNPIN_HISTORY, UNPIN_PAYLOAD, UNPIN_PHASES, UNPIN_REPLY,
                           check_linux, checkpoint_payload, compact_reply, edited_layout,
                           history_value, layout_evidence, preference_body, read_renderer, reopened_body)
 
@@ -192,8 +192,9 @@ def check_default(decision, report, function, expected):
 
 def compare_bridge(control, setup, profile, *, saved=False, history=False, edited_history=False,
                    draft=False, cleared=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
-                   remove_bookmark=False, draft_revisions=False, multiline_draft=False):
+                   remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
+    multiline_draft = multiline_draft or unicode_escapes
     require(control.get("user_json_absent") is (not saved), "unexpected Linux profile state")
     expected = {}
     for channel, default in (("setup:get", setup), ("user:get", profile)):
@@ -230,7 +231,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    multiline = policy.get("schema") == "a2e.linux.probe.v32"
+    escaped = policy.get("schema") == "a2e.linux.probe.v33"
+    multiline = escaped or policy.get("schema") == "a2e.linux.probe.v32"
     revising = multiline or policy.get("schema") == "a2e.linux.probe.v31"
     removing = policy.get("schema") == "a2e.linux.probe.v30"
     bookmarking = removing or policy.get("schema") == "a2e.linux.probe.v29"
@@ -298,7 +300,9 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
                 "wrong signed bookmark removal scope")
     else:
         require("history_unpin" not in signed, "unexpected bookmark removal scope")
-    current = (MULTILINE_HISTORY, MULTILINE_PAYLOAD) if multiline else (FRESH_HISTORY, FRESH_PAYLOAD)
+    current = (FRESH_HISTORY, FRESH_PAYLOAD)
+    if multiline:
+        current = (MULTILINE_HISTORY, UNICODE_ESCAPES_PAYLOAD if escaped else MULTILINE_PAYLOAD)
     for phase, revision, snapshot, request in (("history_newer", 3, NEWER_HISTORY, NEWER_PAYLOAD),
                                                ("history_fresh", 4, *current)):
         if revising:
@@ -454,7 +458,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
 
 
 def check_restart(first, second, *, preserve_clear=False, message_bookmark=False, remove_bookmark=False,
-                  draft_revisions=False, multiline_draft=False):
+                  draft_revisions=False, multiline_draft=False, unicode_escapes=False):
     """Bind the windows and optional edit to sequential launches on one private profile."""
     def directory(run):
         rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
@@ -481,6 +485,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     replaying = "history_stale" in first
     require(not drafting or editing_history, "missing edit before draft")
     require(not clearing or drafting, "missing draft before clear")
+    multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     message_bookmark = message_bookmark or remove_bookmark
     history_phases = (REVISIONS_PHASES if draft_revisions else UNPIN_PHASES if remove_bookmark
@@ -615,14 +620,15 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
 def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
           setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
           conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
-          remove_bookmark=False, draft_revisions=False, multiline_draft=False):
+          remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    multiline = policy.get("schema") == "a2e.linux.probe.v32"
+    escaped = policy.get("schema") == "a2e.linux.probe.v33"
+    multiline = escaped or policy.get("schema") == "a2e.linux.probe.v32"
     revising = multiline or policy.get("schema") == "a2e.linux.probe.v31"
     removing = policy.get("schema") == "a2e.linux.probe.v30"
     bookmarking = removing or policy.get("schema") == "a2e.linux.probe.v29"
@@ -653,7 +659,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(not message_bookmark or (bookmarking and not removing), "package with --message-bookmark first")
     require(not remove_bookmark or removing, "package with --remove-bookmark first")
     require(not draft_revisions or (revising and not multiline), "package with --draft-revisions first")
-    require(not multiline_draft or multiline, "package with --multiline-draft first")
+    require(not multiline_draft or (multiline and not escaped), "package with --multiline-draft first")
+    require(not unicode_escapes or escaped, "package with --unicode-escapes first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -708,7 +715,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         launches["restart"] = guest["reopen"]
         restored = edited_layout(initial) if editing else initial
         check_restart(guest, guest["reopen"], preserve_clear=preserving, message_bookmark=bookmarking,
-                      remove_bookmark=removing, draft_revisions=revising, multiline_draft=multiline)
+                      remove_bookmark=removing, draft_revisions=revising, multiline_draft=multiline,
+                      unicode_escapes=escaped)
     else:
         require("reopen" not in guest, "unexpected second live desktop")
 
@@ -751,7 +759,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                            conversation_restart=history, conversation_edit=editing_history, renderer_checkpoint=checkpoint,
                            conversation_draft=drafting, clear_draft=clearing, stale_draft=replaying,
                            preserve_clear=preserving, message_bookmark=bookmarking, remove_bookmark=removing,
-                           draft_revisions=revising, multiline_draft=multiline,
+                           draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
                            reopen_members=list(orders["restart"]) if persist else None)
     previous_history = None
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
@@ -771,7 +779,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         draft = revised or bookmarked or cleared or drafting and phase in ("history_draft", "history_read", "restart")
         edited = draft or editing_history and phase in ("history_edit", "history_read", "restart")
         state = dict(draft=draft, cleared=cleared, stale_draft=replay, preserve_clear=preserving and replay,
-                     message_bookmark=bookmarked, draft_revisions=revised, multiline_draft=multiline and revised)
+                     message_bookmark=bookmarked, draft_revisions=revised, multiline_draft=multiline and revised,
+                     unicode_escapes=escaped and revised)
         if history and phase in (*history_phases, "restart"):
             check_history(control.get("history"), edited=edited, **state,
                           remove_bookmark=removing and bookmarked and phase != "history_bookmark",
@@ -835,6 +844,9 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     if multiline:
                         result["multiline_draft_preserved"] = True
                         scope += ", including the exact multiline UTF-8 draft"
+                    if escaped:
+                        result["unicode_escapes_preserved"] = True
+                        scope += " submitted with JSON Unicode escapes"
                 elif bookmarking:
                     outcome = "message_bookmark_removed" if removing else "message_bookmark_preserved"
                     publication = "history_unpin" if removing else "history_bookmark"
@@ -904,6 +916,7 @@ if __name__ == "__main__":
     variants.add_argument("--remove-bookmark", action="store_true", help="require signed v30 bookmark removal replay")
     variants.add_argument("--draft-revisions", action="store_true", help="require v31 stale and fresh draft saves")
     variants.add_argument("--multiline-draft", action="store_true", help="require v32 multiline UTF-8 draft restoration")
+    variants.add_argument("--unicode-escapes", action="store_true", help="require v33 JSON Unicode escape decoding")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
@@ -913,4 +926,4 @@ if __name__ == "__main__":
                            clear_draft=args.clear_draft, stale_draft=args.stale_draft,
                            preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark,
                            remove_bookmark=args.remove_bookmark, draft_revisions=args.draft_revisions,
-                           multiline_draft=args.multiline_draft), indent=2))
+                           multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes), indent=2))

@@ -212,12 +212,13 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline
     return history_json(snapshot)
 
 
-def _receipt_request(stored, drafts):
+def _receipt_request(stored, drafts, *, unicode_escapes=False):
     patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned")}
     patch["drafts"] = drafts
-    # JSON.stringify emits UTF-8 scalar values and escapes control characters.
-    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]}, ensure_ascii=False,
-                      separators=(",", ":")).encode()
+    # Only the v33 scripted edit uses ASCII JSON. The browser always
+    # checkpoints with UTF-8, even when that edit used a surrogate pair.
+    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
+                      ensure_ascii=unicode_escapes, separators=(",", ":")).encode()
 
 
 def clear_request():
@@ -237,13 +238,16 @@ def unpin_request():
     return _receipt_request(stored, _drafts())
 
 
-def revised_draft_request(base, *, multiline_draft=False):
+def revised_draft_request(base, *, multiline_draft=False, unicode_escapes=False):
     if type(multiline_draft) is not bool:
         raise ValueError("invalid multiline draft flag")
     if type(base) is not int or base not in (3, 4):
         raise ValueError("unexpected draft base revision")
+    if type(unicode_escapes) is not bool or (unicode_escapes and (base != 4 or not multiline_draft)):
+        raise ValueError("Unicode escapes require the fresh multiline edit")
     stored = json.loads(_history_bytes(base, draft_revisions=True))
-    return _receipt_request(stored, _drafts(_revised_text(base + 1, multiline_draft)))
+    return _receipt_request(stored, _drafts(_revised_text(base + 1, multiline_draft)),
+                            unicode_escapes=unicode_escapes)
 
 
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,

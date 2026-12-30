@@ -220,7 +220,8 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-                 message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False):
+                 message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
+                 unicode_escapes=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -261,7 +262,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "draft revisions require a signed draft without a clear or bookmark")
     require(type(multiline_draft) is bool and (not multiline_draft or draft_revisions),
             "multiline draft requires signed draft revisions")
-    version = (32 if multiline_draft else 31 if draft_revisions else
+    require(type(unicode_escapes) is bool and (not unicode_escapes or multiline_draft),
+            "Unicode escapes require a signed multiline draft")
+    version = (33 if unicode_escapes else 32 if multiline_draft else 31 if draft_revisions else
                30 if remove_bookmark else 29 if message_bookmark else
                28 if preserve_clear else 27 if stale_draft else
                26 if clear_draft else 25 if conversation_draft else
@@ -458,7 +461,9 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 # Preserve both precomposed and decomposed accents in the signed text.
                 policy["live"]["history_fresh"].update(
                     draft={"text": "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes", "attachments": []},
-                    body_sha256="53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930",
+                    body_sha256=("0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192"
+                                 if unicode_escapes else
+                                 "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930"),
                 )
         if stale_draft or message_bookmark or draft_revisions:
             # v30 delays the pinned v29 checkpoint. The others delay the v25 draft.
@@ -571,14 +576,15 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
                  "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30", "a2e.linux.probe.v31",
-                 "a2e.linux.probe.v32"),
+                 "a2e.linux.probe.v32", "a2e.linux.probe.v33"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
-            multiline_draft = probe["schema"] == "a2e.linux.probe.v32"
+            unicode_escapes = probe["schema"] == "a2e.linux.probe.v33"
+            multiline_draft = unicode_escapes or probe["schema"] == "a2e.linux.probe.v32"
             draft_revisions = multiline_draft or probe["schema"] == "a2e.linux.probe.v31"
             remove_bookmark = probe["schema"] == "a2e.linux.probe.v30"
             message_bookmark = remove_bookmark or probe["schema"] == "a2e.linux.probe.v29"
@@ -641,7 +647,8 @@ def check_roles(report, spans):
                                   renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
                                   clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
                                   message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
-                                  draft_revisions=draft_revisions, multiline_draft=multiline_draft)
+                                  draft_revisions=draft_revisions, multiline_draft=multiline_draft,
+                                  unicode_escapes=unicode_escapes)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

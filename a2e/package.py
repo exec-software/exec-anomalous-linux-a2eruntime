@@ -174,9 +174,11 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                   conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                   conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-                  message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False):
-    if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
+                  message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
+                  unicode_escapes=False):
+    if any(type(flag) is not bool for flag in (draft_revisions, multiline_draft, unicode_escapes)):
         raise ValueError("invalid draft revision flags")
+    multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     message_bookmark = message_bookmark or remove_bookmark
     stale_draft = stale_draft or preserve_clear
@@ -252,7 +254,7 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
         conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft,
         preserve_clear=preserve_clear, message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
-        draft_revisions=draft_revisions, multiline_draft=multiline_draft)
+        draft_revisions=draft_revisions, multiline_draft=multiline_draft, unicode_escapes=unicode_escapes)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -322,7 +324,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
             conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
             conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-            message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False):
+            message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
+            unicode_escapes=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -394,7 +397,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
                       clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
                       message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
-                      draft_revisions=draft_revisions, multiline_draft=multiline_draft)
+                      draft_revisions=draft_revisions, multiline_draft=multiline_draft, unicode_escapes=unicode_escapes)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -450,6 +453,8 @@ if __name__ == "__main__":
                           help="sign v31 to preserve a newer draft through delayed saves and accept a fresh edit")
     variants.add_argument("--multiline-draft", action="store_true",
                           help="sign v32 to verify UTF-8 and JSON escapes in the edited draft across restart")
+    variants.add_argument("--unicode-escapes", action="store_true",
+                          help="sign v33 to check escaped Unicode input and a raw UTF-8 browser checkpoint")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
@@ -461,4 +466,4 @@ if __name__ == "__main__":
             conversation_draft=args.conversation_draft, clear_draft=args.clear_draft, stale_draft=args.stale_draft,
             preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark,
             remove_bookmark=args.remove_bookmark, draft_revisions=args.draft_revisions,
-            multiline_draft=args.multiline_draft)
+            multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes)

@@ -619,12 +619,14 @@ class LinuxRendererTests(unittest.TestCase):
             "history_fresh", "history_read",
         ])
         for mode in ("clear_draft", "stale_draft", "preserve_clear", "message_bookmark", "remove_bookmark"):
-            for flag in ("draft_revisions", "multiline_draft"):
+            for flag in ("draft_revisions", "multiline_draft", "unicode_escapes"):
                 with self.subTest(mode=mode, flag=flag):
                     with self.assertRaisesRegex(ValueError, "different conversation histories"):
                         linux.check_linux(self.root, **{flag: True, mode: True})
         with self.assertRaisesRegex(ValueError, "boolean multiline"):
             linux.check_linux(self.root, multiline_draft=1)
+        with self.assertRaisesRegex(ValueError, "boolean Unicode"):
+            linux.check_linux(self.root, unicode_escapes=1)
 
     def test_multiline_draft_keeps_utf8_and_distinguishes_browser_and_stored_lf(self):
         data = linux.preference_bytes(linux.MULTILINE_HISTORY)
@@ -663,10 +665,21 @@ class LinuxRendererTests(unittest.TestCase):
     def test_multiline_edit_survives_replay_readback_and_final_checkpoint(self):
         self.check_revision_saves(multiline=True)
 
-    def check_revision_saves(self, *, multiline):
+    def test_unicode_escapes_change_only_the_fresh_edit_before_webview_reopens(self):
+        request = linux.UNICODE_ESCAPES_PAYLOAD
+        self.assertEqual((len(request), sha256(request).hexdigest()),
+                         (422, "0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192"))
+        self.assertTrue(request.isascii())
+        self.assertIn(rb'Caf\u00e9 \u6771\u4eac \ud83d\udcdd\nSave \"cafe\u0301\" in C:\\notes', request)
+        self.assertEqual(json.loads(request), json.loads(linux.MULTILINE_PAYLOAD))
+        self.check_revision_saves(unicode_escapes=True)
+
+    def check_revision_saves(self, *, multiline=False, unicode_escapes=False):
+        multiline = multiline or unicode_escapes
         mode = dict(multiline_draft=True) if multiline else dict(draft_revisions=True)
         current = linux.MULTILINE_HISTORY if multiline else linux.FRESH_HISTORY
-        edit = linux.MULTILINE_PAYLOAD if multiline else linux.FRESH_PAYLOAD
+        edit = (linux.UNICODE_ESCAPES_PAYLOAD if unicode_escapes else
+                linux.MULTILINE_PAYLOAD if multiline else linux.FRESH_PAYLOAD)
         body = linux.MULTILINE_CHECKPOINT_PAYLOAD if multiline else linux.FRESH_CHECKPOINT_PAYLOAD
         path = self.root / "state/conversations.json"
         path.parent.mkdir()
@@ -699,6 +712,7 @@ class LinuxRendererTests(unittest.TestCase):
             def respond(port, route, request, limit):
                 self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
                 payload, reply, write = next(expected)
+                self.assertIn(f"Content-Length: {len(payload)}\r\n".encode(), request.partition(b"\r\n\r\n")[0])
                 self.assertEqual(request.partition(b"\r\n\r\n")[2], payload)
                 if write is not None:
                     staged = path.with_suffix(".new")
@@ -716,7 +730,7 @@ class LinuxRendererTests(unittest.TestCase):
                 else:
                     linux._history_turns(self.root, 45678, os.getpid(), phase, edited=True, draft=True,
                                          message_bookmark=False, cleared=False, stale_draft=False, preserve_clear=False,
-                                         **mode)
+                                         **(dict(unicode_escapes=True) if unicode_escapes else mode))
             self.assertIsNone(next(expected, None))
 
         with self.assertRaises(ValueError):
@@ -1297,7 +1311,7 @@ class RendererSessionTests(unittest.TestCase):
         restore = (b'{"channel":"surface:open-layout","args":[]}', linux.reopened_body(layout))
         checkpoint = (linux.BOOKMARK_CHECKPOINT_PAYLOAD, linux.CLEAR_REPLY)
 
-        def compare(phase, *messages, removing=False, revising=False, multiline=False):
+        def compare(phase, *messages, removing=False, revising=False, multiline=False, escaped=False):
             reopened = phase == "restart"
             expected_reply = linux.UNPIN_REPLY if removing or revising else checkpoint[1]
             assets = ({linux.OPEN_LAYOUT: restore[1], linux.CHECKPOINT: expected_reply} if reopened
@@ -1309,7 +1323,8 @@ class RendererSessionTests(unittest.TestCase):
                     request = f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nConnection: close\r\n\r\n".encode()
                 else:
                     query = json.loads(target)
-                    request = linux._post(34567, query["channel"], query["args"])
+                    request = linux._post(34567, query["channel"], query["args"], ensure_ascii=target.isascii())
+                    self.assertEqual(request.partition(b"\r\n\r\n")[2], target)
                 response = b"headers" + body
                 ref = linux._wire_receipt(45678 + i, request, response, body)
                 if isinstance(target, bytes):
@@ -1336,7 +1351,7 @@ class RendererSessionTests(unittest.TestCase):
             check_repeat.compare_sockets(rows, dict(port=34567, exchanges=exchanges), index=self.index, assets=assets,
                                          reopen=True, completion=phase, edited_history=True, draft=True,
                                          message_bookmark=not revising, remove_bookmark=removing,
-                                         draft_revisions=revising, multiline_draft=multiline,
+                                         draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
                                          renderer_checkpoint=reopened, layout=layout)
 
         compare("history_bookmark", post, replay)
@@ -1406,6 +1421,20 @@ class RendererSessionTests(unittest.TestCase):
                 compare(phase, *messages, revising=True, multiline=True)
         with self.assertRaises(ValueError):
             compare("restart", restore, multiline_checkpoint, revising=True)
+
+        # The two fresh requests decode to the same text but are not interchangeable.
+        escaped = (linux.UNICODE_ESCAPES_PAYLOAD, linux.UNPIN_REPLY)
+        escaped_checkpoint = (json.dumps(json.loads(multiline_checkpoint[0]), ensure_ascii=True,
+                                         separators=(",", ":")).encode(), linux.UNPIN_REPLY)
+        compare("history_fresh", escaped, multiline_read, revising=True, escaped=True)
+        compare("history_read", multiline_read, revising=True, escaped=True)
+        compare("restart", restore, multiline_checkpoint, revising=True, escaped=True)
+        with self.assertRaises(ValueError):
+            compare("history_fresh", escaped, multiline_read, revising=True, multiline=True)
+        with self.assertRaises(ValueError):
+            compare("history_fresh", multiline, multiline_read, revising=True, escaped=True)
+        with self.assertRaises(ValueError):
+            compare("restart", restore, escaped_checkpoint, revising=True, escaped=True)
 
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}

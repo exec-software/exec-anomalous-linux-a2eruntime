@@ -397,8 +397,61 @@ class NilDataTests(unittest.TestCase):
                 self.assertIsNone(self.reply("get", "{}", bad))
                 self.assertIsNone(self.reply("get", b'{"ok":1,"other":"' + bad + b'"}', "ok"))
                 self.assertIsNone(self.reply("set_fields", "{}", b'{"' + bad + b'":1}'))
-        for escape in (r"\u0000", r"\u0080", r"\u00e9", r"\u00c3\u00a9", r"\ud83d\udcdd", r"\udfff"):
-            self.assertIsNone(self.reply("text", '"' + escape + '"'), escape)
+
+    def test_unicode_escapes_decode_to_the_same_nonzero_scalars_as_raw_utf8(self):
+        for cp in (1, 9, 31, 32, 34, 47, 92, 127, 128, 255, 0x7ff, 0x800, 0xd7ff, 0xe000,
+                   0xffff, 0x10000, 0x103ff, 0x10400, 0x1f4dd, 0x10fc00, 0x10ffff):
+            with self.subTest(cp=cp):
+                text = chr(cp)
+                escape = (f'"\\u{cp:04X}"' if cp < 0x10000 else json.dumps(text))
+                expected = self.reply("string", "", text)
+                self.assertEqual(self.reply("text", escape), ["", text])
+                self.assertEqual(self.reply("from_json", escape), expected)
+                self.assertEqual(self.reply("append", "[]", escape), ["", "[" + expected[1] + "]"])
+        mixed = r'"\u00E9東\u4eAC\uD83d\uDcDd\n\"e\u0301\" C:\\notes"'
+        self.assertEqual(self.reply("text", mixed), ["", 'é東京📝\n"e\u0301" C:\\notes'])
+        self.assertEqual(self.reply("text", r'"\u00c3\u00a9"'), ["", "\u00c3\u00a9"])
+        self.assertEqual(self.reply("text", r'"\\ud83d\\udcdd"'), ["", r"\ud83d\udcdd"])
+
+    def test_unicode_key_lookup_sort_and_edit_use_decoded_bytes(self):
+        source = r'{"\ud83d\udcdd":0,"é":1,"e\u0301":2,"\ue000":3}'
+        self.assertEqual(self.reply("from_json", source), ["", '{"e\u0301":2,"é":1,"\ue000":3,"📝":0}'])
+        self.assertEqual(self.reply("key", source, index=3), ["", "📝"])
+        self.assertEqual(self.reply("get", source, "📝"), ["", "0"])
+        self.assertEqual(self.reply("set_fields", r'{"\u00e9":0}', '{"é":"📝"}'), ["", '{"é":"📝"}'])
+        self.assertEqual(self.reply("set", '{"📝":0}', r'["\ud83d\udcdd","\u00e9"]'), ["", '{"📝":"é"}'])
+        self.assertEqual(self.reply("erase_key", r'{"\u00e9":0}', "é"), ["", "{}"])
+        for dup in (r'{"é":1,"\u00e9":2}', r'{"\ud83d\uDCDD":1,"📝":2}', r'{"\u00e9":1,"\u00E9":2}'):
+            self.assertIsNone(self.reply("from_json", dup))
+            self.assertIsNone(self.reply("set_fields", "{}", dup))
+
+    def test_unicode_escapes_respect_encoded_input_and_decoded_output_budgets(self):
+        escape = r'"\uD83D\uDCDD"'
+        self.assertEqual(self.reply("bounded_json:13:from_json", escape),
+                         ["source exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:13:append", "[]", escape),
+                         ["argument exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:14:from_json", escape, capacity=6), ["", '"📝"'])
+        self.assertEqual(self.reply("text", escape, capacity=4), ["", "📝"])
+        for op, size in (("text", 4), ("from_json", 6)):
+            for capacity in range(size):
+                self.assertIsNone(self.reply(op, escape, capacity=capacity))
+        # Surrogates are four-byte scalars. Splitting an escape at an input
+        # boundary cannot borrow bytes from the next reply or argument.
+        for i in range(1, len(escape)):
+            self.assertIsNone(self.reply("from_json", escape[:i]))
+
+    def test_bad_surrogates_and_hex_digits_refuse_the_whole_request(self):
+        for bad in (r"\u0000", r"\uDBFF", r"\udc00", r"\uDfff", r"\uDC00\uD800",
+                    r"\uD800\uD800", r"\uDBFF\uE000", r"\ud83d\u0000", r"\ud800\uDBff",
+                    r"\ud83d\udcdg", r"\ud83d\udcd", r"\ud83d\\udcdd", r"\uD800\n\uDC00",
+                    r"\ud83d \udcdd", r"\ud83d📝", r"\u000G", r"\u0x80", r"\u4e京", r"\u+041"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.reply("text", '"' + bad + '"'))
+                self.assertIsNone(self.reply("optional_at", '[0,"' + bad + '"]'))
+                self.assertIsNone(self.reply("get", '{"ok":1,"' + bad + '":0}', "ok"))
+                self.assertIsNone(self.reply("append", "[]", '"' + bad + '"'))
+                self.assertIsNone(self.reply("set_fields", "{}", '{"x":"' + bad + '"}'))
 
     def test_refusals(self):
         for source in ('{"x":1,"x":2}', '{"x":1,"z":}', '{"x":1} trailing',
