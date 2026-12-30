@@ -77,7 +77,7 @@ def exchange(listener, name, *, bad=None, commit=None, restored=None, result=b'1
         expected = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
         body = FILES[name]
         mime = {SCRIPT: "text/javascript; charset=utf-8", FONT: "font/ttf"}.get(name, "text/html; charset=utf-8")
-    if wire != expected or len(wire) != length or listener.names[listener.slot] != name:
+    if wire != expected or len(wire.encode()) != length or listener.names[listener.slot] != name:
         raise AssertionError("wrong browser request")
     net("next_ready")
     payload = (f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nContent-Type: {mime}\r\n"
@@ -123,7 +123,7 @@ class LiveTests(unittest.TestCase):
 
         for phase in ("save", "read"):
             for changed in (None, *plan[phase]):
-                state = Mock(setup_phase=phase, readback={}, preference_response=expected)
+                state = Mock(setup_phase=phase, readback={}, multiline_draft=False, preference_response=expected)
                 with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
                     reservation.bind(("127.0.0.1", 0))
                     client = SetupListener(reservation, FILES, state, plan)
@@ -157,7 +157,8 @@ class LiveTests(unittest.TestCase):
                 return b'{"ok":true,"result":' + results[channel] + b'}'
             results = {load: b'{"revision":0}' if phase == "save" else b'{"revision":1}', save: b'{"revision":1}'}
             for changed in (None, *plan[phase]):
-                state = Mock(setup_phase="history_" + phase, readback={}, history_response=expected)
+                state = Mock(setup_phase="history_" + phase, readback={}, multiline_draft=False,
+                             history_response=expected)
                 with self.subTest(phase=phase, changed=changed), socket.socket() as reservation:
                     reservation.bind(("127.0.0.1", 0))
                     client = SetupListener(reservation, FILES, state, plan)
@@ -184,7 +185,7 @@ class LiveTests(unittest.TestCase):
         plan = dict(member=SCRIPT, save=[channel, channel])
         saved = b'{"revision":2}'
         for wrong in (None, 0, 1):
-            state = Mock(setup_phase="history_edit", readback={})
+            state = Mock(setup_phase="history_edit", readback={}, multiline_draft=False)
             state.history_response.return_value = b'{"ok":true,"result":' + saved + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -225,7 +226,7 @@ class LiveTests(unittest.TestCase):
         receipt = b'{"revision":3,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
         results = {save: receipt, load: data}
         for wrong in (None, save, load):
-            state = Mock(setup_phase="history_draft", readback={})
+            state = Mock(setup_phase="history_draft", readback={}, multiline_draft=False)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -280,11 +281,13 @@ class LiveTests(unittest.TestCase):
         newer = revised_draft_request(3)
         self.assertEqual(newer, old.replace(b"Keep this draft.", b"This is a newer unsent message."))
         self.check_two_saves("history_newer", newer, old)
+        self.assertEqual(revised_draft_request(3, multiline_draft=True), newer)
+        self.check_two_saves("history_newer", newer, old, multiline=True)
         for base in (2, 3.0, 5, True):
             with self.assertRaises(ValueError):
                 revised_draft_request(base)
 
-    def check_two_saves(self, phase, first, second):
+    def check_two_saves(self, phase, first, second, *, multiline=False):
         save = "conversations:save"
         plan = dict(member=SCRIPT, save=[save, save])
         receipt = b'{"revision":4,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
@@ -292,7 +295,7 @@ class LiveTests(unittest.TestCase):
         if removing:
             receipt = receipt.replace(b'"revision":4', b'"revision":5')
         for wrong in (None, 0, 1):
-            state = Mock(setup_phase=phase, readback={}, remove_bookmark=removing)
+            state = Mock(setup_phase=phase, readback={}, remove_bookmark=removing, multiline_draft=multiline)
             state.history_response.return_value = b'{"ok":true,"result":' + receipt + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -330,12 +333,38 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(sha256(data).hexdigest(), "8b719e0573075997ca2f3867e67efadc54f660a8808675e21b428720b75e27ba")
         self.check_save_then_load("history_fresh", body, reply[len(b'{"ok":true,"result":'):-1], data)
 
-    def check_save_then_load(self, phase, body, receipt, data):
+    def test_multiline_edit_uses_utf8_wire_bytes_and_reloads_the_native_escape_spelling(self):
+        body = revised_draft_request(4, multiline_draft=True)
+        checkpoint, reply = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+        self.assertEqual(body, checkpoint.replace(b'"revision":5', b'"revision":4', 1))
+        self.assertEqual((len(body), len(body.decode())), (400, 391))
+        self.assertEqual(sha256(body).hexdigest(), "53f9fea8acb8248d1cdbd2c13dff6856e3e0e1bdab9c6ed307e7df9e90ef5930")
+        text = 'Café 東京 📝\nSave "cafe\u0301" in C:\\notes'
+        self.assertEqual(json.loads(body)["args"][0]["drafts"]["desk-1"], dict(text=text, attachments=[]))
+        self.assertIn(json.dumps(text, ensure_ascii=False).encode(), body)
+        data = self.stored_document(checkpoint)
+        self.assertEqual(len(data), 364)
+        self.assertEqual(sha256(data).hexdigest(), "98e6109f1559f14e313a2068015061beb1a5069f95188fae1d944a04612f65df")
+        self.check_save_then_load("history_fresh", body, reply[len(b'{"ok":true,"result":'):-1], data, multiline=True)
+
+    @staticmethod
+    def stored_document(checkpoint):
+        snapshot = dict(json.loads(checkpoint)["args"][0], version=1)
+        data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        # Only replace the actual line break, leaving the literal path intact.
+        return data.replace(rb"\nSave", rb"\u000aSave")
+
+    def check_save_then_load(self, phase, body, receipt, data, *, multiline=False):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
-        for wrong in (None, save, load):
-            state = Mock(setup_phase=phase, readback={}, remove_bookmark=False)
+        cases = [(None, None), (save, receipt.replace(b'"revision":5', b'"revision":3')),
+                 (load, data.replace(b'"revision":5', b'"revision":3'))]
+        if multiline:
+            cases.extend(((load, data.replace(rb"\u000a", rb"\n")),
+                          (load, data.replace("cafe\u0301".encode(), "café".encode()))))
+        for wrong, prior in cases:
+            state = Mock(setup_phase=phase, readback={}, remove_bookmark=False, multiline_draft=multiline)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -346,7 +375,6 @@ class LiveTests(unittest.TestCase):
                     exchange(client, name)
                 for channel, request_body in ((save, body), (load, query(load))):
                     if channel == wrong:
-                        prior = results[channel].replace(b'"revision":5', b'"revision":3')
                         with self.assertRaisesRegex(ValueError, "unexpected health response"):
                             exchange(client, channel, commit=request_body, result=prior)
                         self.assertFalse(client.complete)
@@ -682,12 +710,36 @@ class LiveTests(unittest.TestCase):
                 checkpoint_exchange(revision=rev, draft_revisions=flag)
         self.check_renderer_checkpoint(5, revised=True)
 
-    def check_renderer_checkpoint(self, revision, *, bookmark=False, revised=False):
+    def test_multiline_checkpoint_requires_revision_five_and_both_boolean_flags(self):
+        for flags in (dict(revision=5), dict(revision=4, message_bookmark=True),
+                      dict(revision=4, draft_revisions=True)):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                checkpoint_exchange(**flags, multiline_draft=True)
+        for flag in (0, 1, None, "false"):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                revised_draft_request(4, multiline_draft=flag)
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=flag)
+            for kwargs in (dict(multiline_draft=flag), dict(draft_revisions=flag)):
+                with self.subTest(flags=kwargs), self.assertRaises(ValueError):
+                    LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, **kwargs)
+        with self.assertRaisesRegex(ValueError, "multiline draft requires draft revisions"):
+            LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, multiline_draft=True)
+
+    def test_reopened_multiline_checkpoint_requires_unmodified_webview_bytes(self):
+        self.check_renderer_checkpoint(5, revised=True, multiline=True)
+
+    def check_renderer_checkpoint(self, revision, *, bookmark=False, revised=False, multiline=False):
         name = "conversations:save"
-        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark, draft_revisions=revised)
-        size = 378 if revised else 516 if bookmark else 369 if revision in (3, 5) else 316
+        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark, draft_revisions=revised,
+                                          multiline_draft=multiline)
+        size = 400 if multiline else 378 if revised else 516 if bookmark else 369 if revision in (3, 5) else 316
         self.assertEqual((len(body), len(reply)), (size, 99))
-        if revised:
+        if multiline:
+            self.assertEqual(sha256(body).hexdigest(),
+                             "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354")
+            self.assertEqual(reply, checkpoint_exchange(revision=5, draft_revisions=True)[1])
+        elif revised:
             self.assertEqual(sha256(body).hexdigest(), "a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f")
             self.assertEqual(reply, checkpoint_exchange(revision=5)[1])
         elif bookmark:
@@ -708,8 +760,8 @@ class LiveTests(unittest.TestCase):
         else:
             self.assertEqual(sha256(body).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
             self.assertEqual(sha256(reply).hexdigest(), "5def99c07e990a054c68bd2da389a3c0beea65c443bdf20a0385d1c9919afdda")
-        stored = dict(json.loads(body)["args"][0], version=1)
-        data = json.dumps(stored, sort_keys=True, separators=(",", ":")).encode()
+        data = self.stored_document(body)
+        stored = json.loads(data)
         layout = b'{"antimatter.lambda.views":"desk"}'
         user = b'{"name":"Ada","updatedAt":123}'
         setup = b'{"completedAt":124,"showOnStartup":false}'
@@ -734,10 +786,22 @@ class LiveTests(unittest.TestCase):
         def renderer(loaded):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
                                 restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded,
-                                message_bookmark=bookmark, draft_revisions=revised)
+                                message_bookmark=bookmark, draft_revisions=revised, multiline_draft=multiline)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
+
+        if revised:
+            other_body, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=not multiline)
+            other_load = b'{"ok":true,"result":' + self.stored_document(other_body) + b'}'
+            with self.assertRaisesRegex(ValueError, "requires the verified revision"):
+                renderer({**readback, "conversations:load": other_load})
+        if multiline:
+            load = readback["conversations:load"]
+            for altered in (load.replace(rb"\u000a", rb"\n"), load.replace(rb"\u000a", rb"\u000A"),
+                            load.replace("é".encode(), rb"\u00e9"), load.replace(rb"\\notes", rb"\notes")):
+                with self.assertRaisesRegex(ValueError, "requires the verified revision"):
+                    renderer({**readback, "conversations:load": altered})
 
         def navigate(server):
             for path in ("/", "/" + SCRIPT):
@@ -765,9 +829,17 @@ class LiveTests(unittest.TestCase):
                                 body.replace(b"Ada", b"Eve"), body.replace(b"this draft.", b"that draft.")):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
             if revised:
-                for invalid in (checkpoint_exchange(revision=5)[0], revised_draft_request(4),
-                                body.replace(b"Fresh edit", b"Older edit"), body.replace(b'[]}}', b'[1]}}')):
+                for invalid in (checkpoint_exchange(revision=5)[0], other_body, body.replace(b'[]}}', b'[1]}}'),
+                                revised_draft_request(4, multiline_draft=multiline)):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
+                if multiline:
+                    for invalid in (body.replace(rb"\nSave", rb"\u000aSave"), body.replace(rb"\nSave", b"\nSave"),
+                                    body.replace("cafe\u0301".encode(), "café".encode()),
+                                    body.replace("é".encode(), rb"\u00e9"), body.replace(rb"\\notes", rb"\notes"),
+                                    body.replace("📝".encode(), b"\xf0\x9f\x93"), body.replace(rb'\"', b'"')):
+                        self.assertEqual(setup_request(server, invalid)[0], 403)
+                else:
+                    self.assertEqual(setup_request(server, body.replace(b"Fresh edit", b"Older edit"))[0], 403)
             elif revision in (3, 5):
                 for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
                                 body.replace(f'"revision":{revision}'.encode(), b'"revision":2')):

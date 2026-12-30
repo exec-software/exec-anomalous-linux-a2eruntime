@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 32)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 33)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,7 +244,7 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
-                        change = "newer" if revision == 31 else "bookmark" if revision in (29, 30) else "clear"
+                        change = "newer" if revision in (31, 32) else "bookmark" if revision in (29, 30) else "clear"
                         replay_base = 4 if revision == 30 else 3
                         confirm = "conversations:load" if revision == 30 else "conversations:save"
                         for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
@@ -270,6 +270,8 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong message bookmark target or sequence")
                             if name in ("newer", "fresh"):
                                 text = "This is a newer unsent message." if name == "newer" else "Fresh edit after restart."
+                                if name == "fresh" and revision == 32:
+                                    text = "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes"
                                 if turn["draft"] != {"text": text, "attachments": []}:
                                     raise ValueError("wrong draft contents")
                             if name in ("unpin", "newer") or (name == "bookmark" and revision == 29):
@@ -294,7 +296,7 @@ for role in ("server", "desktop"):
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5, 31: 5}[revision] or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5, 31: 5, 32: 5}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")

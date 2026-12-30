@@ -15,6 +15,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 if __package__:
@@ -156,6 +157,11 @@ def history_edit_patch(stale):
 
 
 _REVISED_DRAFTS = {4: "This is a newer unsent message.", 5: "Fresh edit after restart."}
+_MULTILINE_DRAFT = "Café 東京 📝\nSave \"cafe\u0301\" in C:\\notes"
+
+
+def _revised_text(revision, multiline_draft):
+    return _MULTILINE_DRAFT if multiline_draft and revision == 5 else _REVISED_DRAFTS[revision]
 
 
 def _drafts(text="Keep this draft."):
@@ -179,14 +185,23 @@ def message_bookmark():
                 snippet="Keep this note after restart.", sourceName="Ada")
 
 
-def _history_bytes(revision, *, bookmark=False, draft_revisions=False):
+def history_json(value):
+    # NILData encodes control characters as lowercase \u00xx. Match whole
+    # JSON escape pairs so that a literal backslash followed by n stays intact.
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    controls = {rb"\b": rb"\u0008", rb"\t": rb"\u0009", rb"\n": rb"\u000a",
+                rb"\f": rb"\u000c", rb"\r": rb"\u000d"}
+    return re.sub(rb"\\.", lambda m: controls.get(m[0], m[0]), data)
+
+
+def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False):
     if revision:
         snapshot = history_patch()
         snapshot.update(version=1, revision=revision)
         if revision in (2, 3, 4, 5):
             snapshot["threads"] = history_edit_patch(False)["threads"]
         if draft_revisions and revision in _REVISED_DRAFTS:
-            snapshot["drafts"] = _drafts(_REVISED_DRAFTS[revision])
+            snapshot["drafts"] = _drafts(_revised_text(revision, multiline_draft))
         elif revision in (3, 5) or (bookmark and revision == 4):
             snapshot["drafts"] = _drafts()
         if bookmark and revision == 4:
@@ -194,13 +209,14 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False):
         snapshot["threads"][0]["revision"] = 2 if revision in (3, 4, 5) else revision
     else:
         snapshot = dict(version=1, revision=0, activeThreadId=None, threads=[], pinned=[], drafts={})
-    return json.dumps(snapshot, separators=(",", ":"), sort_keys=True).encode()
+    return history_json(snapshot)
 
 
 def _receipt_request(stored, drafts):
     patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned")}
     patch["drafts"] = drafts
-    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
+    # JSON.stringify emits UTF-8 scalar values and escapes control characters.
+    return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]}, ensure_ascii=False,
                       separators=(",", ":")).encode()
 
 
@@ -221,14 +237,17 @@ def unpin_request():
     return _receipt_request(stored, _drafts())
 
 
-def revised_draft_request(base):
+def revised_draft_request(base, *, multiline_draft=False):
+    if type(multiline_draft) is not bool:
+        raise ValueError("invalid multiline draft flag")
     if type(base) is not int or base not in (3, 4):
         raise ValueError("unexpected draft base revision")
     stored = json.loads(_history_bytes(base, draft_revisions=True))
-    return _receipt_request(stored, _drafts(_REVISED_DRAFTS[base + 1]))
+    return _receipt_request(stored, _drafts(_revised_text(base + 1, multiline_draft)))
 
 
-def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False):
+def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
+                        multiline_draft=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
     if type(revision) is not int or revision not in (2, 3, 4, 5):
         raise ValueError("unsupported checkpoint revision")
@@ -236,7 +255,10 @@ def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, dra
         raise ValueError("bookmark checkpoint requires revision 4")
     if type(draft_revisions) is not bool or (draft_revisions and revision != 5):
         raise ValueError("fresh draft checkpoint requires revision 5")
-    snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions)
+    if type(multiline_draft) is not bool or (multiline_draft and not draft_revisions):
+        raise ValueError("multiline checkpoint requires draft revisions")
+    snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
+                              multiline_draft=multiline_draft)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
@@ -459,11 +481,15 @@ def _acquire(directory, create, name=_LOCK):
 class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
-                 preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False):
-        if type(draft_revisions) is not bool or (draft_revisions and
+                 preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
+                 multiline_draft=False):
+        if type(multiline_draft) is not bool:
+            raise ValueError("invalid multiline draft flag")
+        if type(draft_revisions) is not bool or ((draft_revisions or multiline_draft) and
                 (message_bookmark or clear_draft or stale_draft or preserve_clear)):
             raise ValueError("invalid draft revisions scope")
-        self.draft_revisions = draft_revisions
+        self.multiline_draft = multiline_draft
+        self.draft_revisions = draft_revisions = draft_revisions or multiline_draft
         if type(remove_bookmark) is not bool or (remove_bookmark and not message_bookmark):
             raise ValueError("bookmark removal requires a bookmark")
         self.remove_bookmark = remove_bookmark
@@ -596,7 +622,8 @@ class StateGrant:
                            renderer_checkpoint=self._renderer_checkpoint, conversation_draft=self.conversation_draft,
                            clear_draft=self.clear_draft, stale_draft=self.stale_draft,
                            preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
-                           remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions)
+                           remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
+                           multiline_draft=self.multiline_draft)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -1356,7 +1383,8 @@ class StateGrant:
     def _expected_history(self, revision=None):
         if revision is None:
             revision = self.history_revision
-        return _history_bytes(revision, bookmark=self.message_bookmark, draft_revisions=self.draft_revisions)
+        return _history_bytes(revision, bookmark=self.message_bookmark, draft_revisions=self.draft_revisions,
+                              multiline_draft=self.multiline_draft)
 
     def _expected_history_reply(self):
         return b'{"ok":true,"result":' + self._expected_history() + b'}'

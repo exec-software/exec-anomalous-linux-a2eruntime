@@ -1,7 +1,7 @@
 /* Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
  * SPDX-License-Identifier: MIT
  * Freestanding subset of nil::data::request for guest initialization.
- * Accept ASCII strings and member names with simple JSON escapes.
+ * Accept UTF-8 strings and member names with simple JSON escapes.
  * Refuse unsupported input, malformed documents and exhausted budgets. */
 #include "nil_data.h"
 
@@ -57,13 +57,46 @@ static int literal(Parser *p, const char *s) {
 static int copy(Parser *p, int c) {
     return take(p, c) && put(p, (uint8_t)c);
 }
+/* Complete raw UTF-8 scalars only. Each row gives the next state for
+ * one byte class. Unspecified transitions stay in the rejecting state.
+ * The split continuation ranges exclude overlong, surrogate and >U+10FFFF
+ * sequences, even in object members that the caller does not request. */
+static int valid_text(Span text) {
+    enum { BAD, START, ONE, TWO, THREE, E0, ED, F0, F4 };
+    enum { ASCII, LO, MID, HI, LEAD2, LEAD3, LEAD4, LE0, LED, LF0, LF4, INVALID };
+    static const uint8_t kind[256] = {
+        [0] = INVALID,  /* NILData text cannot contain raw NUL. */
+        [0x80 ... 0x8f] = LO, [0x90 ... 0x9f] = MID, [0xa0 ... 0xbf] = HI,
+        [0xc0 ... 0xc1] = INVALID, [0xc2 ... 0xdf] = LEAD2,
+        [0xe0] = LE0, [0xe1 ... 0xec] = LEAD3, [0xed] = LED, [0xee ... 0xef] = LEAD3,
+        [0xf0] = LF0, [0xf1 ... 0xf3] = LEAD4, [0xf4] = LF4, [0xf5 ... 0xff] = INVALID,
+    };
+    static const uint8_t next[][INVALID + 1] = {
+        [START] = {[ASCII]=START, [LEAD2]=ONE, [LEAD3]=TWO, [LEAD4]=THREE,
+                   [LE0]=E0, [LED]=ED, [LF0]=F0, [LF4]=F4},
+        [ONE] = {[LO]=START, [MID]=START, [HI]=START},
+        [TWO] = {[LO]=ONE, [MID]=ONE, [HI]=ONE},
+        [THREE] = {[LO]=TWO, [MID]=TWO, [HI]=TWO},
+        [E0] = {[HI]=ONE}, [ED] = {[LO]=ONE, [MID]=ONE},
+        [F0] = {[MID]=TWO, [HI]=TWO}, [F4] = {[LO]=TWO},
+    };
+    unsigned state = START;
+    for (uint32_t i = 0; i < text.n; ++i)
+        state = next[state][kind[text.p[i]]];
+    return state == START;
+}
 static int quoted_byte(Parser *p, uint8_t c) {
     static const char hex[] = "0123456789abcdef";
-    if (c >= 128 || !c) return 0;
     if (c < 32)
         return literal(p, "\\u00") && put(p, hex[c >> 4]) && put(p, hex[c & 15]);
     if ((c == '"' || c == '\\') && !put(p, '\\')) return 0;
     return put(p, c);
+}
+static int quote_text(Parser *p, Span text) {
+    if (!put(p, '"')) return 0;
+    for (uint32_t i = 0; i < text.n; ++i)
+        if (!quoted_byte(p, text.p[i])) return 0;
+    return put(p, '"');
 }
 static int hex_digit(Parser *p) {
     int c = peek(p);
@@ -81,23 +114,21 @@ static int quoted(Parser *p, int key) {
         if (c == '\\') {
             c = peek(p);
             if (!take(p, c)) return 0;
-            switch (c) {
-                case 'b': c = '\b'; break;
-                case 'f': c = '\f'; break;
-                case 'n': c = '\n'; break;
-                case 'r': c = '\r'; break;
-                case 't': c = '\t'; break;
-                case 'u': { /* SDK re-encodes control bytes as \u00xx. */
-                    if (!take(p, '0') || !take(p, '0')) return 0;
-                    int high = hex_digit(p), low = hex_digit(p);
-                    if (high < 0 || low < 0 || !(c = high * 16 + low)) return 0;
-                    break;
-                }
-                case '"': case '/': case '\\': break;
-                default: return 0;
+            if (c == 'u') {
+                /* Only ASCII escapes are supported. A high byte here would
+                 * bypass validation of the original UTF-8 input. */
+                if (!take(p, '0') || !take(p, '0')) return 0;
+                int high = hex_digit(p), low = hex_digit(p);
+                if ((unsigned)high >= 8 || low < 0 || !(c = high * 16 + low)) return 0;
+            } else {
+                static const uint8_t escape[256] = {
+                    ['"']='"', ['/']='/', ['\\']='\\', ['b']='\b', ['f']='\f',
+                    ['n']='\n', ['r']='\r', ['t']='\t',
+                };
+                if (!(c = escape[c])) return 0;
             }
         }
-        if (c >= 128 || !(key < 0 ? put(p, c) : quoted_byte(p, c))) return 0;
+        if (!(key < 0 ? put(p, c) : quoted_byte(p, c))) return 0;
     }
     return take(p, '"') && (key < 0 || put(p, '"'));
 }
@@ -380,7 +411,8 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
     if (failure) {
         if (!literal(&p, failure)) return 0;
         items[0].n = p.pos;
-    } else if (constant) {
+    } else if (!valid_text(source) || !valid_text(argument)) return 0;
+    else if (constant) {
         if (source.n || argument.n || !literal(&p, constant)) return 0;
     } else if (action == FLAG) {
         if (source.n) return 0;
@@ -399,10 +431,7 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         p.input = argument;
         if (source.n || !number(&p) || p.input.n || decimal(&p)) return 0;
     } else if (action == STRING) {
-        if (source.n || !put(&p, '"')) return 0;
-        for (uint32_t i = 0; i < argument.n; ++i)
-            if (!quoted_byte(&p, argument.p[i])) return 0;
-        if (!put(&p, '"')) return 0;
+        if (source.n || !quote_text(&p, argument)) return 0;
     } else {
         int has = action == HAS, get = action == GET;
         int lookup = has || get || action == OPTIONAL_GET || action == ERASE;
@@ -411,8 +440,6 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (lookup) {
             /* Bound escaped missing-key diagnostics below the SDK's 4096-byte cutoff. */
             if (argument.n > 512) return 0;
-            for (uint32_t i = 0; i < argument.n; ++i)
-                if (!argument.p[i] || argument.p[i] >= 127) return 0;
             p.member = &argument;
         } else if (action == SET || action == SET_FIELDS) p.assignment = &argument;
         else if (action != APPEND && argument.n) return 0;
@@ -445,12 +472,8 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
                             boolean && first != 't' && first != 'f' ? "expected boolean" : p.error;
         if (error || (get && !p.pos)) {
             p.pos = 0;
-            if (!literal(&p, error ? error : "missing object member \"")) return 0;
-            if (!error) {
-                for (uint32_t i = 0; i < argument.n; ++i)
-                    if (!quoted_byte(&p, argument.p[i])) return 0;
-                if (!put(&p, '"')) return 0;
-            }
+            if (!literal(&p, error ? error : "missing object member ")) return 0;
+            if (!error && !quote_text(&p, argument)) return 0;
             items[0].n = p.pos;
         } else if (size) {
             /* Reuse the array_items length encoder without publishing entries. */
