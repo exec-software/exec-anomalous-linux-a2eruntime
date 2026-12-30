@@ -35,7 +35,8 @@ experimental ANPG loader and the exact boundary of hosted execution.
 `antimatter-next.re` and its separate A2E verifier. The direct
 [upstream client check](docs/native-program.md) compares Linux execution with
 the booted kernel's program gate receipts. The packaging and loader are in
-this repository. Djinn and the end-to-end comparison live with the app.
+this repository. The app drives the end-to-end comparison with Djinn.
+The [standalone source package](docs/djinn.md) uses a pinned external kit.
 
 [ADR 0004](docs/adr/0004-native-nil-calls.md) covers direct calls in the
 guest interpreter. The desktop address decision is enforced on hosted
@@ -76,13 +77,89 @@ the signed v10 `health` and `health-reopen` probes. Each answers one
 fixed HTTP request and stops at the third wait.
 [ADR 0017](docs/adr/0017-particle-server-locals.md) covers the v11
 local-variable budget needed to finish the same probes with Particle.
-[ADR 0018](docs/adr/0018-dimension-delivery-guest.md) adds an optional
+[ADR 0019](docs/adr/0019-repeat-health.md) covers the opt-in v12
+`repeat` and `repeat-reopen` probes. One guest listener accepts two
+successive clients across four waits. On first launch and restart,
+the complete HTTP responses matched the paired Linux interpreter.
+[ADR 0020](docs/adr/0020-signed-renderer-index.md) covers the v13
+`index` and `index-reopen` probes. With a private setup file seeded by
+the signed server, the complete response to `GET /` matched Linux on
+both launches. [ADR 0022](docs/adr/0022-signed-renderer-assets.md) adds
+the v14 `asset` and `asset-reopen` probes. Each direct script and
+stylesheet gets its own comparison with Linux.
+[ADR 0023](docs/adr/0023-renderer-session.md) covers the v15
+`session` and `session-reopen` probes. One guest listener serves the
+index and all its direct dependencies with one setup decision per
+launch. The desktop also reaches ready when the setup controller replays
+those captured bodies.
+[ADR 0024](docs/adr/0024-live-renderer.md) covers v16 `desktop live`.
+The WebView requests all 19 signed static files, including the CSS font,
+from one running guest server. Both roles run without the Linux NIL
+interpreter. All complete HTTP responses matched the Linux reference.
+The v16 setup-only controller still refuses `user:get`.
+[ADR 0025](docs/adr/0025-first-run-profile.md) adds the v17 opt-in for
+a server edition with a callable empty profile. Both first-run reads
+matched fresh Linux, and the About you form loaded. The surrounding
+desktop still takes its fallback path in v17.
+[ADR 0026](docs/adr/0026-lambda-desktop.md) adds the v18 Lambda desktop.
+The running guest handles both surface reads. All 21 complete HTTP
+responses matched a fresh Linux server. The automatic layout save still
+produces a refusal in v18.
+[ADR 0027](docs/adr/0027-lambda-persistence.md) covers v19. The first
+guest publishes the generated desk and its Dimension settings reference.
+A new server and WebView reopen version 1 without replacing either file.
+All 43 HTTP responses matched the same two launches on Linux.
+[ADR 0028](docs/adr/0028-lambda-edit.md) covers v20. A scripted client
+renames that desk and submits a stale alternative. The server retires
+the obsolete file after publishing version 2. A new guest WebView
+loads the accepted edit. All 49 HTTP responses matched Linux.
+[ADR 0029](docs/adr/0029-setup-completion.md) covers v21. The guest
+saves Ada, marks setup complete and reads both records under new locks.
+The reopened WebView receives those responses and skips the wizard.
+Of 51 responses, 47 matched Linux exactly and four matched after
+checking and normalizing the two application timestamps.
+[ADR 0030](docs/adr/0030-conversation-restart.md) covers v22. The guest
+publishes a pinned conversation, reopens it under the server lock and
+serves the same bytes after restart. The reopened WebView requests the
+saved list and displays A2E notebook. Linux matched 54 of 58 responses
+exactly and the remaining four passed the setup timestamp checks.
+[ADR 0031](docs/adr/0031-conversation-edit.md) covers v23. The guest
+saves a message to the original thread. A stale edit returns the same
+accepted message without a second write. The reopened WebView reads
+revision 2. Linux matched 58 of 62 responses exactly and the remaining
+four passed the setup timestamp checks.
+[ADR 0032](docs/adr/0032-renderer-checkpoint.md) covers v24. The reopened
+WebView sends one unchanged autosave to the guest. The application reads
+revision 2 and responds with a compact receipt without rewriting the file.
+Linux matched 59 of 63 replies exactly. The same four timestamp checks
+passed.
+[ADR 0033](docs/adr/0033-conversation-draft.md) covers v25. A scripted
+client saves an unsent draft using the application API. The reopened
+WebView displays it and sends an unchanged checkpoint. The store reaches
+revision 3 while the thread stays at revision 2. Linux matched 63 of 67
+responses exactly and the four setup and profile timestamp checks passed.
+[ADR 0034](docs/adr/0034-clear-draft.md) covers v26. A scripted client
+clears the saved draft and retries the same request. The store reaches
+revision 4 exactly once. The original note remains at thread revision 2
+and the reopened WebView checkpoints the cleared state. Linux matched 67
+of 71 responses exactly and four passed the existing timestamp checks.
+[ADR 0035](docs/adr/0035-stale-draft.md) covers the v27 diagnostic.
+A delayed revision 3 save restores the cleared draft at revision 5 on
+both paths. Both preserve the note at thread revision 2. Linux matched
+71 of 75 responses exactly and four passed the existing timestamp checks.
+The flag `stale_draft_restored` records an application bug.
+
+Next, compare a corrected build with this reference. Check that a stale
+save preserves both an empty draft map and newer unsent text. Require an
+unchanged file through restart in both cases and verify that a fresh edit
+can still succeed. Keep v27 reproducible on the affected build. The
+model-free profile disables typing. Keep model requests, event streaming
+and personal profiles separate.
+Retain the smoke test, mixed run and hosted workflow.
+
+[ADR 0036](docs/adr/0036-dimension-delivery-guest.md) adds an optional
 Dimension build of the C delivery guest. The host and interpreter still
 use the Linux toolchain.
-The next step is to
-compare repeated requests and the renderer's actual startup traffic
-before connecting the guest desktop to the guest server. Keep the
-standalone smoke test, mixed run and fully hosted workflow separate.
 
 ## What remains
 

@@ -11,12 +11,10 @@
 #include "nil_probe.h"
 #include <stddef.h>
 
-enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, LOCALS = 192, MOVIE_LOCALS = 256, WIDE_LOCALS = 288,
-       STACK = 128, FUEL = 250000, CALL_LIMIT = 4096 };
+enum { DEPTH = 16, CODE = 16384, GLOBALS = 3072, STACK = 128, CONFIG = 4, REPLY = 128 };
 /* Preserve decimal literals as spans until use. Only the exact integer
  * subset has arithmetic, comparison and conversion support. */
-enum { DECIMAL_LITERAL = NIL_NONE + 1, RECORD, VARIANT, ARRAY };
-enum { CELLS = 8192, CONFIG = 4, REPLY = 128 };
+enum { DECIMAL_LITERAL = NIL_NONE + 1, RECORD, VARIANT, ARRAY, SNAPSHOT_BYTES };
 /* A value fits in two machine words. Aggregates need a cell index and a
  * type span. Scalars use the same storage for their 64-bit number. */
 typedef struct {
@@ -25,7 +23,7 @@ typedef struct {
     uint32_t length;
     union { int64_t num; const uint8_t *bytes; };
 } Value;
-_Static_assert(ARRAY <= UINT8_MAX && CELLS <= UINT16_MAX && sizeof(Value) == 16, "guest value layout");
+_Static_assert(SNAPSHOT_BYTES <= UINT8_MAX && SESSION_CELLS <= UINT16_MAX && sizeof(Value) == 16, "guest value layout");
 
 static Span span(Value v) { return (Span){v.bytes,v.length}; }
 static Value named(uint8_t kind, uint16_t id, Span s) {
@@ -40,23 +38,28 @@ typedef struct {
 } Frame;
 typedef struct {
     uint32_t depth, sp, used;
-    uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received;
-    int64_t listener, peer;
-    uint32_t global_count, cells_used;
+    uint32_t argc, entry, requests, ticks, desktop, hex_draws, network_step, received, slot;
+    int64_t listener, removal;
+    uint32_t global_count, cells_used, cell_limit, send_state, turn, clients;
+    /* Keep hot stack and text arena fields together for short x86 offsets. */
+    uint8_t *strings;
+    uint32_t text_limit, served, history_recovered;
+    Value stack[STACK];
     Span current;
     Instruction *last;
-    Value stack[STACK];
     Span instance, config[CONFIG], argv[STACK];
     Index db;
     Frame frames[DEPTH];
     /* Split a single instruction pool between the active functions. */
     Instruction code[CODE];
     struct { Span name; Value value; } globals[GLOBALS];
-    uint8_t strings[1 << 20];
-    /* Aggregate values index the task's append-only pool. No host pointers. */
-    struct { Span name; Value value; uint32_t first, capacity; } cells[CELLS];
+    const uint8_t *setup_witness;
+    Span setup_identity;
     Span reply[REPLY];
+    int64_t peers[SESSION_CLIENTS + SURFACE_POSTS];
     _Alignas(16) uint8_t scratch[NIL_PATTERN_SCRATCH];
+    /* Append the bounded text pool after the variable-size aggregate pool. */
+    struct { Span name; Value value; uint32_t first, capacity; } cells[];
 } Machine;
 
 static int same(Span a, Span b) {
@@ -69,19 +72,33 @@ static Value integer(int64_t n) { return (Value){.kind=NIL_INT, .num=n}; }
 static Value boolean(int n) { return (Value){.kind=NIL_BOOL, .num=!!n}; }
 static Value string(Span s) { return named(NIL_TEXT,0,s); }
 static int numeric(Value v) { return v.kind == NIL_INT || v.kind == NIL_BOOL; }
-static int decimal(Span s, int64_t *value) {
-    if (!s.n || s.n > 20) return 0;
+/* Only PUSH_CONST admits a hexadecimal prefix. Counts and ports remain
+ * decimal. Accumulate with the sign so INT64_MIN is representable. */
+static int parse_integer(Span s, int64_t *out, int literal) {
+    if (!s.n) return 0;
     int negative = s.p[0] == '-';
-    if (s.n == (uint32_t)negative) return 0;
+    uint32_t i = negative || s.p[0] == '+';
+    unsigned base = 10;
+    if (literal && s.n >= i + 2 && s.p[i] == '0' && (s.p[i+1] | 32) == 'x') {
+        base = 16;
+        i += 2;
+    } else if (s.n > 20 || s.p[0] == '+') return 0;
+    if (i == s.n) return 0;
     int64_t n = 0;
-    for (uint32_t i = negative; i < s.n; ++i) {
-        int d = s.p[i] - '0';
-        if (d < 0 || d > 9 || __builtin_mul_overflow(n, 10, &n) ||
-            __builtin_add_overflow(n, negative ? -d : d, &n)) return 0;
+    for (; i < s.n; ++i) {
+        unsigned c = s.p[i], d = c - '0';
+        if (d > 9) {
+            c |= 32;
+            if (base != 16 || c < 'a' || c > 'f') return 0;
+            d = c - 'a' + 10;
+        }
+        if (__builtin_mul_overflow(n,base,&n) ||
+            __builtin_add_overflow(n,negative ? -(int)d : (int)d,&n)) return 0;
     }
-    *value = n;
+    *out = n;
     return 1;
 }
+static int decimal(Span s, int64_t *out) { return parse_integer(s,out,0); }
 static int fractional(Span s) {
     if (!s.n || s.n > 32) return 0;
     uint32_t start = s.p[0] == '-', point = 0;
@@ -101,13 +118,12 @@ static int push_boolean(Machine *m, int n) { return push(m, boolean(n)); }
 static int push_string(Machine *m, Span s) { return push(m, string(s)); }
 static int enter(Machine *m, Span name, uint32_t argc) {
     Function fn;
-    uint32_t call_limit = PROBE_ACTIVE >= PROBE_MOVIE ? 8192 : CALL_LIMIT;
-    if (m->depth >= DEPTH || m->sp < argc || NIL_RESULT->calls >= call_limit ||
+    if (m->depth >= DEPTH || m->sp < argc || NIL_RESULT->calls >= PROBE_LIMITS->calls ||
         !nil_function(&m->db, name, &fn) || fn.params != argc || !fn.count || fn.count > CODE) return 0;
     Frame *f = &m->frames[m->depth];
     f->code = m->depth ? f[-1].code + f[-1].count : m->code;
     if (fn.count > (uint32_t)(m->code + CODE - f->code) ||
-        !nil_decode(fn, f->code, NIL_MAX_FRAME_OPS)) return 0;
+        !nil_decode(fn, f->code, PROBE_LIMITS->frame_ops)) return 0;
     f->name = fn.name;
     f->returns_void = IS(fn.result,"void");
     ++m->depth;
@@ -117,6 +133,7 @@ static int enter(Machine *m, Span name, uint32_t argc) {
     ++NIL_RESULT->calls;
     return 1;
 }
+static int payload_type(Value v, Span type);
 static int global(Machine *m, Instruction *ins, uint32_t available) {
     Span name = ins->args[0];
     uint32_t i = 0;
@@ -126,10 +143,7 @@ static int global(Machine *m, Instruction *ins, uint32_t available) {
     Value v = store ? m->stack[m->sp - 1] : m->globals[i].value;
     if (ins->argc == 2) {
         Span type = ins->args[1];
-        if (!((IS(type,"text") && v.kind == NIL_TEXT) ||
-              (IS(type,"i64") && v.kind == NIL_INT) ||
-              (IS(type,"i32") && v.kind == NIL_INT && v.num >= INT32_MIN && v.num <= INT32_MAX) ||
-              (IS(type,"f64") && v.kind == DECIMAL_LITERAL))) return 0;
+        if (!payload_type(v,type) || (IS(type,"i32") && (v.num < INT32_MIN || v.num > INT32_MAX))) return 0;
     }
     if (!store) return push(m, v);
     if (i == m->global_count) m->globals[m->global_count++].name = name;
@@ -159,7 +173,7 @@ static int jump(Frame *f, Span target) {
     X(NEW_ARRAY_LITERAL) X(NEW_STRUCT) X(SET_FIELD) X(GET_FIELD) X(SET_INDEX) \
     X(GET_INDEX) X(LEN) X(NEW_VARIANT) X(IS_VARIANT) X(UNWRAP_VARIANT) \
     X(NEG) X(JMP) X(JMP_IF) X(JMP_IF_NOT) X(CALL) \
-    X(INTEROP_CALL) X(TIME_SLEEP) X(STRLEN) X(CAST) X(NOT) X(MATH_FLOOR) X(TIME_NOW)
+    X(INTEROP_CALL) X(TIME_SLEEP) X(STRLEN) X(CAST) X(NOT) X(MATH_FLOOR) X(TIME_NOW) X(TO_STRING)
 #define ENUM(name) OP_##name,
 enum { OPCODES(ENUM) OP_UNKNOWN };
 #undef ENUM
@@ -191,15 +205,25 @@ static int exact(Value *v) {
     *v=integer(i);
     return 1;
 }
+/* Every borrowed span that survives the current turn is copied once
+ * into the private, append-only text pool. */
+static int append_text(Machine *m, Span text) {
+    if (text.n > m->text_limit - m->used) return 0;
+    for (uint32_t i = 0; i < text.n; ++i) m->strings[m->used++] = text.p[i];
+    return 1;
+}
+static int lower_hex(Span text) {
+    for (uint32_t i = 0; i < text.n; ++i) {
+        uint8_t c = text.p[i];
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return 0;
+    }
+    return 1;
+}
 static int binary(Machine *m, Instruction *ins, uint32_t op, Value a, Value b) {
     if ((op == OP_STR_CONCAT) && !ins->argc) {
-        if (a.kind != NIL_TEXT || b.kind != NIL_TEXT ||
-            a.length > sizeof m->strings - m->used ||
-            b.length > sizeof m->strings - m->used - a.length) return 0;
         Span joined = {m->strings + m->used, a.length + b.length};
-        for (uint32_t i = 0; i < a.length; ++i) m->strings[m->used++] = a.bytes[i];
-        for (uint32_t i = 0; i < b.length; ++i) m->strings[m->used++] = b.bytes[i];
-        return push_string(m, joined);
+        return a.kind == NIL_TEXT && b.kind == NIL_TEXT && append_text(m,span(a)) &&
+               append_text(m,span(b)) && push_string(m, joined);
     }
     if (a.kind == DECIMAL_LITERAL && b.kind == DECIMAL_LITERAL) {
         if (!exact(&a) || !exact(&b)) return 0;
@@ -226,13 +250,17 @@ static int binary(Machine *m, Instruction *ins, uint32_t op, Value a, Value b) {
     }
     if (!numeric(a) || !numeric(b)) return 0;
     int narrow = ins->argc == 1 && IS(ins->args[0],"i32");
+    int wide = ins->argc == 1 && IS(ins->args[0],"i64");
     if (narrow && (a.num < INT32_MIN || a.num > INT32_MAX || b.num < INT32_MIN || b.num > INT32_MAX)) return 0;
-    if (((op == OP_DIV) || (op == OP_MOD)) && ins->argc == 1 && (narrow || IS(ins->args[0],"i64"))) {
+    if (((op == OP_DIV) || (op == OP_MOD)) && (narrow || wide)) {
         if (!b.num || (a.num == (narrow ? INT32_MIN : INT64_MIN) && b.num == -1)) return 0;
         return push_integer(m, (op == OP_DIV) ? a.num / b.num : a.num % b.num);
     }
-    if (op == OP_BIT_AND && ins->argc == 1 && IS(ins->args[0],"i64") &&
-        a.kind == NIL_INT && b.kind == NIL_INT) return push_integer(m, a.num & b.num);
+    if (wide && a.kind == NIL_INT && b.kind == NIL_INT) {
+        if (op == OP_BIT_AND) return push_integer(m, a.num & b.num);
+        int64_t product;
+        if (op == OP_MUL) return !__builtin_mul_overflow(a.num,b.num,&product) && push_integer(m,product);
+    }
     if (narrow) {
         if (op == OP_BIT_AND) return push_integer(m,a.num & b.num);
         if (op == OP_BIT_OR) return push_integer(m,a.num | b.num);
@@ -246,11 +274,11 @@ static int binary(Machine *m, Instruction *ins, uint32_t op, Value a, Value b) {
         }
     }
     if ((op == OP_ADD) || (op == OP_SUB)) {
-        if (ins->argc > 1 || (ins->argc && !IS(ins->args[0],"i64") && !IS(ins->args[0],"i32"))) return 0;
+        if (ins->argc && !wide && !narrow) return 0;
         int64_t n;
         if ((op == OP_ADD) ? __builtin_add_overflow(a.num, b.num, &n)
                           : __builtin_sub_overflow(a.num, b.num, &n)) return 0;
-        if (ins->argc && IS(ins->args[0],"i32") && (n < INT32_MIN || n > INT32_MAX)) return 0;
+        if (narrow && (n < INT32_MIN || n > INT32_MAX)) return 0;
         return push_integer(m, n);
     }
     if (ins->argc) return 0;
@@ -265,7 +293,7 @@ order:
 /* Array and record headers contain an element count. Elements are added in
  * declaration order. Only the record currently being constructed can grow. */
 static int aggregate(Machine *m, int kind, Span type, uint32_t size) {
-    if (size >= CELLS - m->cells_used || size > m->sp) return 0;
+    if (size >= m->cell_limit - m->cells_used || size > m->sp) return 0;
     uint32_t id = m->cells_used++;
     m->cells[id].value = integer(size);
     m->cells[id].first = id + 1;
@@ -298,7 +326,7 @@ static int member(Machine *m, Span field_name, int store, uint32_t available) {
         m->stack[m->sp-1] = m->cells[i].value;
         return 1;
     }
-    if (!store || end != m->cells_used || end == CELLS) return 0;
+    if (!store || end != m->cells_used || end == m->cell_limit) return 0;
     m->cells[end].name = field_name;
     m->cells[end].value = m->stack[--m->sp];
     ++m->cells_used;
@@ -306,7 +334,7 @@ static int member(Machine *m, Span field_name, int store, uint32_t available) {
     return 1;
 }
 static int variant(Machine *m, Span type, Span name, Value payload) {
-    if (m->cells_used >= CELLS) return 0;
+    if (m->cells_used >= m->cell_limit) return 0;
     uint32_t id = m->cells_used++;
     m->cells[id].name = name;
     m->cells[id].value = payload;
@@ -336,7 +364,7 @@ static int array_push(Machine *m, Value v, Value item) {
     uint32_t first = m->cells[id].first;
     if (size == m->cells[id].capacity) {
         uint32_t cap = size ? 2 * size : 4;
-        if (cap > CELLS - m->cells_used) return 0;
+        if (cap > m->cell_limit - m->cells_used) return 0;
         uint32_t next = m->cells_used;
         m->cells_used += cap;
         for (uint32_t i = 0; i < size; ++i)
@@ -378,9 +406,13 @@ static int request(Machine *m) {
     Value source = m->stack[--m->sp], op = m->stack[--m->sp];
     if (index.kind != NIL_INT || arg.kind != NIL_TEXT || source.kind != NIL_TEXT || op.kind != NIL_TEXT)
         return 0;
-    uint32_t used = 0, count = 0, left = sizeof m->strings - m->used;
+    uint32_t used = 0, count = 0, left = m->text_limit - m->used;
+    /* The larger asset text pool does not raise the NILData output budget. */
+    if (left > (1u << 20)) left = 1u << 20;
     if (!nil_data_request(span(op), span(source), span(arg), index.num, m->strings + m->used,
-                          left, &used, m->reply, REPLY, &count) || used > left || count > REPLY) return 0;
+                          left, &used, m->reply, REPLY, &count,
+                          PROBE_LIVE == PROBE_HISTORY_EDIT || PROBE_LIVE == PROBE_CHECKPOINT) ||
+        used > left || count > REPLY) return 0;
     m->used += used;
     for (uint32_t i = 0; i < count; ++i)
         if (!push_string(m, m->reply[i])) return 0;
@@ -438,7 +470,9 @@ static const SocketStep health_steps[] = {
     {PROBE_UNWATCH, PEER, 1}, {PROBE_NET_CLOSE, PEER, 1}
 };
 
-static int health_reply(Machine *m, const SocketStep *step, const ProbePage *page, uint32_t sent) {
+/* Keep the packet checks separate from file decoding. Inlining these
+ * paths together exceeds the eight executable pages on GCC. */
+static __attribute__((noinline)) int health_reply(Machine *m, const SocketStep *step, const ProbePage *page, const uint8_t *reply, uint32_t sent) {
     int64_t value = page->first, expected = step->reply;
     uint32_t n = page->length;
     switch (step->reply) {
@@ -446,20 +480,46 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
         /* The SDK encodes readable handles as 8 * token + 1. */
         if (n || value <= 0 || value > INT64_MAX / 8 || value == m->listener) return 0;
         if (step->op == PROBE_LISTEN) m->listener = value;
-        else m->peer = value;
+        else {
+            /* A descriptor may be recycled. Its old token stays retired. */
+            for (uint32_t i = 0; i < m->turn; ++i)
+                if (value == m->peers[i]) return 0;
+            m->peers[m->turn] = value;
+        }
         return 1;
     case LISTENER_READY: expected = m->listener * 8 + 1; break;
-    case PEER_READY: expected = m->peer * 8 + 1; break;
+    case PEER_READY: expected = m->peers[m->turn] * 8 + 1; break;
     case ADDRESS: {
         int64_t port;
         return !value && n > 10 && n <= 15 && IS(((Span){page->text,10}),"127.0.0.1:") &&
                decimal((Span){page->text+10,n-10},&port) && port > 0 && port <= 65535;
     }
     case RECEIVE_COUNT:
-        if (n || value <= 0 || value > 128) return 0;
+        if (n || value <= 0 || value > PROBE_NETWORK->receive_limit) return 0;
         m->received = (uint32_t)value;
         return 1;
-    case RECEIVED_TEXT: return !value && n == m->received;
+    case RECEIVED_TEXT: {
+        if (value || n != m->received) return 0;
+        /* Only a live browser may reorder the assets. Pin the selection
+         * here so later controller messages cannot switch the snapshot. */
+        m->slot = PROBE_LIVE ? page->session.slot : m->turn;
+        if (m->slot >= m->clients || (!m->turn && m->slot) ||
+            (PROBE_LIVE >= PROBE_EDIT && PROBE_LIVE != PROBE_CHECKPOINT && m->slot != m->turn)) return 0;
+        uint32_t bit = 1u << m->slot;
+        if (m->served & bit) return 0;
+        /* Each POST requires every preceding POST slot. Static files
+         * remain independent. Only signed save slots can carry a body
+         * that exceeds the read requests' limit. */
+        if (bit & PROBE_NETWORK->post_mask) {
+            if ((PROBE_NETWORK->post_mask & (bit - 1) & ~m->served) ||
+                (n > 256 && !(bit & PROBE_NETWORK->long_posts)) ||
+                n < 17 || !IS(((Span){reply,17}),"POST /api/bridge ")) return 0;
+            m->send_state = PROBE_NETWORK->initial[m->slot - PROBE_BINDINGS->clients];
+        } else if (n > 128 || (PROBE_LIVE >= PROBE_LAMBDA &&
+                   (n < 5 || !IS(((Span){page->text,5}),"GET /")))) return 0;
+        m->served |= bit;
+        return 1;
+    }
     case SEND_COUNT: expected = sent; break;
     }
     return !n && value == expected;
@@ -470,9 +530,9 @@ static int health_reply(Machine *m, const SocketStep *step, const ProbePage *pag
  * resource and sequence separately before performing any action. */
 static int bytes_text(Machine *m, Value v, Span *out);
 static int bytes_array(Machine *m, const uint8_t *data, int64_t count, int64_t fill);
-static int probe(Machine *m, Span *a, uint32_t available) {
+static int probe(Machine *m, const Span *a, uint32_t available) {
     int loopback = PROBE_ACTIVE >= PROBE_LOOPBACK;
-    if (!PROBE_ACTIVE || !m->entry || m->requests >= (loopback ? 256u : 32u)) return 0;
+    if (!PROBE_ACTIVE || !m->entry || m->requests >= PROBE_LIMITS->requests) return 0;
     uint32_t op, count = 1;
     if (!a) {
         if (!loopback || !m->desktop || !available) return 0;
@@ -527,7 +587,14 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     X("net.received", PROBE_GOT, 0, PROBE_HEALTH, 0) \
     X("net.send_some", PROBE_SEND, 3, PROBE_HEALTH, 0) \
     X("net.unwatch", PROBE_UNWATCH, 1, PROBE_HEALTH, 0) \
-    X("net.close", PROBE_NET_CLOSE, 1, PROBE_HEALTH, 0)
+    X("net.close", PROBE_NET_CLOSE, 1, PROBE_HEALTH, 0) \
+    X("file.read_rooted_snapshot", PROBE_INDEX_SNAPSHOT, 3, PROBE_INDEX, 0) \
+    X("file.create_verified_rooted_file", PROBE_CREATE, 5, PROBE_SESSION, 0) \
+    X("file.read_verified_rooted_snapshot_with_permissions", PROBE_RESTORE, 4, PROBE_SESSION, 0) \
+    X("file.rooted_stage_removal_open", PROBE_REMOVE, 4, PROBE_SESSION, 0) \
+    X("file.rooted_stage_unlink_file", PROBE_UNLINK, 1, PROBE_SESSION, 0) \
+    X("file.read_versioned_rooted_snapshot", PROBE_VERSIONED, 4, PROBE_SESSION, 0) \
+    X("file.replace_versioned_owned_rooted_file", PROBE_REPLACE, 7, PROBE_SESSION, 0)
 #define SERVICE_NAME(name, op, count, mode, desktop) name "\0"
         static const char names[] __attribute__((aligned(1))) = SERVICES(SERVICE_NAME);
 #undef SERVICE_NAME
@@ -551,32 +618,56 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         if (!op || (op == PROBE_LISTEN && !m->config[0].n)) return 0;
     }
     if (count > available || (a && (a[2].n != 1 || a[2].p[0] != '0' + count))) return 0;
-    int flag = op == PROBE_MKDIR || op == PROBE_PRIVATE || op == PROBE_WRITE || op == PROBE_REGULAR || op == PROBE_HELD;
-    int scalar = op == PROBE_EXISTS || op == PROBE_EXECUTABLE || op == PROBE_NOW;
-    int text_result = op == PROBE_PEER || op == PROBE_GOT ||
-                      op == PROBE_TEXT || op == PROBE_RANDOM || op == PROBE_PATH ||
-                      op == PROBE_BYTES || op == PROBE_DIGEST;
-    int directory = op == PROBE_ROOT || op == PROBE_CHILD || op == PROBE_INSPECT;
-    if (a && (scalar ? !IS(a[3],"i64") :
-        op == PROBE_SEARCH ? !IS(a[3],"array<i64>") :
-        op == PROBE_READ ? !IS(a[3],"nil::std::core::Result<array<u8>,text>") :
-        op == PROBE_LIST ? !IS(a[3],"nil::std::core::Result<array<nil::std::io::RootedDirectoryEntry>,text>") :
-        op == PROBE_SNAPSHOT ? !IS(a[3],"nil::std::core::Result<nil::std::io::FileSnapshot,text>") :
-        directory ? !IS(a[3],"nil::std::core::Result<nil::std::io::RootedDirectory,text>") :
-        text_result ? !IS(a[3],"nil::std::core::Result<text,text>") :
-        flag ? !IS(a[3],"nil::std::core::Result<bool,text>") :
-               !IS(a[3],"nil::std::core::Result<i64,text>"))) return 0;
+    enum { NUMBER, FLAG, SCALAR, TEXT, DIRECTORY, SEARCH, BYTES, LIST, SNAPSHOT, RESTORE, VERSIONED };
+    static const uint8_t results[] = {
+        [PROBE_MKDIR] = FLAG, [PROBE_PRIVATE] = FLAG, [PROBE_WRITE] = FLAG, [PROBE_REGULAR] = FLAG,
+        [PROBE_HELD] = FLAG, [PROBE_CREATE] = FLAG, [PROBE_UNLINK] = FLAG,
+        [PROBE_EXISTS] = SCALAR, [PROBE_EXECUTABLE] = SCALAR, [PROBE_NOW] = SCALAR,
+        [PROBE_PEER] = TEXT, [PROBE_GOT] = TEXT, [PROBE_TEXT] = TEXT, [PROBE_RANDOM] = TEXT,
+        [PROBE_PATH] = TEXT, [PROBE_BYTES] = TEXT, [PROBE_DIGEST] = TEXT,
+        [PROBE_ROOT] = DIRECTORY, [PROBE_CHILD] = DIRECTORY, [PROBE_INSPECT] = DIRECTORY,
+        [PROBE_SEARCH] = SEARCH, [PROBE_READ] = BYTES, [PROBE_LIST] = LIST,
+        [PROBE_SNAPSHOT] = SNAPSHOT, [PROBE_INDEX_SNAPSHOT] = SNAPSHOT, [PROBE_RESTORE] = RESTORE,
+        [PROBE_VERSIONED] = VERSIONED, [PROBE_REPLACE] = TEXT
+    };
+    static const char *const types[] = {
+        [NUMBER] = "nil::std::core::Result<i64,text>", [FLAG] = "nil::std::core::Result<bool,text>",
+        [SCALAR] = "i64", [TEXT] = "nil::std::core::Result<text,text>",
+        [DIRECTORY] = "nil::std::core::Result<nil::std::io::RootedDirectory,text>",
+        [SEARCH] = "array<i64>", [BYTES] = "nil::std::core::Result<array<u8>,text>",
+        [LIST] = "nil::std::core::Result<array<nil::std::io::RootedDirectoryEntry>,text>",
+        [SNAPSHOT] = "nil::std::core::Result<nil::std::io::FileSnapshot,text>",
+        [RESTORE] = "nil::std::core::Result<nil::std::io::FileSnapshotWithPermissions,text>",
+        [VERSIONED] = "nil::std::core::Result<nil::std::io::VersionedFileSnapshot,text>"
+    };
+    uint8_t type = results[op];
+    if (a && !IS(a[3],types[type])) return 0;
+    int flag = type == FLAG, scalar = type == SCALAR, text_result = type == TEXT, directory = type == DIRECTORY;
     Value *args = m->stack + (m->sp - count);
     Span text = {0};
     int64_t first = 0, second = 0, third = 0;
     const SocketStep *step = NULL;
-    if (PROBE_ACTIVE == PROBE_HEALTH && (op >= PROBE_WAIT || op == PROBE_LISTEN ||
-                                        op == PROBE_BLOCKING || op == PROBE_WATCH)) {
-        if (m->network_step >= sizeof health_steps / sizeof *health_steps) return 0;
+    enum { SETUP_STEPS = 3, TOTAL_STEPS = sizeof health_steps / sizeof *health_steps };
+    int asset = PROBE_ACTIVE >= PROBE_ASSET;
+    int state_read = m->send_state == STATE_PENDING;
+    if (op == PROBE_INDEX_SNAPSHOT) {
+        if ((m->send_state && !state_read) || m->network_step != TOTAL_STEPS - 3) return 0;
+        const uint8_t *name = PROBE_BINDINGS->names[m->slot];
+        if (args[0].kind != NIL_TEXT || !IS(span(args[0]),state_read ? "/state" : "/renderer") ||
+            args[1].kind != NIL_TEXT ||
+            (asset ? (args[1].length > ASSET_NAME || name[args[1].length] ||
+                      !same(span(args[1]), (Span){name,args[1].length})) :
+                     !IS(span(args[1]),"index.html")) ||
+            args[2].kind != NIL_INT || args[2].num != (state_read ? 32768 : 2097152)) return 0;
+        text = span(args[1]);
+        first = args[2].num;
+    } else if (PROBE_ACTIVE >= PROBE_HEALTH &&
+        ((op >= PROBE_WAIT && op <= PROBE_NET_CLOSE) || op == PROBE_LISTEN || op == PROBE_BLOCKING || op == PROBE_WATCH)) {
+        if (m->network_step >= TOTAL_STEPS) return 0;
         step = &health_steps[m->network_step];
         if (op != step->op) return 0;
         if (step->token) {
-            first = step->token == LISTENER ? m->listener : m->peer;
+            first = step->token == LISTENER ? m->listener : m->peers[m->turn];
             if (args[0].kind != NIL_INT || args[0].num != first) return 0;
         }
         if (op == PROBE_LISTEN) {
@@ -590,6 +681,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             if (args[0].kind != NIL_INT || args[0].num != 100) return 0;
             first = 100;
         } else if (op == PROBE_SEND) {
+            if (PROBE_ACTIVE >= PROBE_INDEX && m->send_state < SNAPSHOT_READY) return 0;
             if (args[1].kind != NIL_TEXT || !args[1].length ||
                 args[2].kind != NIL_INT || args[2].num) return 0;
             text = span(args[1]);
@@ -600,21 +692,59 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         }
     } else if (op == PROBE_DIGEST) {
         if (!bytes_text(m,args[0],&text)) return 0;
-    } else if (op == PROBE_WRITE || op == PROBE_SEARCH || (op >= PROBE_PATH && op <= PROBE_SNAPSHOT)) {
+    } else if (op == PROBE_UNLINK) {
+        /* The editor must replace the settings before opening the old
+         * blob. Only that one positive removal token can be consumed. */
+        if (m->send_state != UNLINK_PENDING || args[0].kind != NIL_INT || args[0].num != m->removal) return 0;
+        first = m->removal;
+        m->send_state = POST_READY;
+    } else if (op >= PROBE_CREATE || op == PROBE_WRITE || op == PROBE_SEARCH || (op >= PROBE_PATH && op <= PROBE_SNAPSHOT)) {
         /* Join the text fields by byte length. A search carries pattern
          * and input, followed separately by the signed offset and flag. */
         uint32_t start = m->used;
-        int fields = op == PROBE_WRITE ? 1 : op == PROBE_SEARCH ? 2 : 3;
+        int fields = op == PROBE_WRITE ? 1 : op == PROBE_SEARCH ? 2 : op == PROBE_REPLACE ? 5 : 3;
+        if (op >= PROBE_CREATE && m->network_step != TOTAL_STEPS - 3) return 0;
         for (int i = 0; i < fields; ++i) {
-            if (args[i].kind != NIL_TEXT) return 0;
-            Span part = span(args[i]);
-            if (part.n > sizeof m->strings - m->used) return 0;
-            for (uint32_t j = 0; j < part.n; ++j) m->strings[m->used++] = part.p[j];
+            if (args[i].kind != NIL_TEXT || (op >= PROBE_CREATE && !args[i].length) ||
+                !append_text(m,span(args[i]))) return 0;
         }
         first = args[0].length;
-        if (op == PROBE_WRITE) {
+        if (op >= PROBE_VERSIONED) {
+            if (!IS(span(args[0]),"/state") || !IS(span(args[2]),"setup.json") ||
+                args[count-1].kind != NIL_INT || args[count-1].num != 32768) return 0;
+            second = args[1].length;
+            third = 32768;
+            if (op == PROBE_REPLACE) {
+                /* Bind the single replacement to this task's rooted read.
+                 * The last two text arguments are the adjacent 64-byte
+                 * digest and revision, copied into the private text pool. */
+                if (m->send_state != REPLACE_PENDING || !same(span(args[1]),m->setup_identity) ||
+                    args[3].length != 64 || args[4].length != 64 ||
+                    !same((Span){m->strings+m->used-128,128},(Span){m->setup_witness,128}) ||
+                    args[5].kind != ARRAY || !bytes_text(m,args[5],&text) || text.n - 1 >= STATE_BYTES) return 0;
+                m->send_state = POST_READY;
+            } else {
+                if (m->send_state != VERSION_PENDING) return 0;
+                m->setup_identity = span(args[1]);
+            }
+        } else if (op == PROBE_CREATE) {
+            if (m->send_state != COMMIT_PENDING ||
+                args[4].kind != NIL_BOOL || args[4].num || args[3].kind != ARRAY ||
+                !bytes_text(m,args[3],&text) || text.n - 1 >= LAYOUT_BYTES) return 0;
+            m->send_state = PROBE_LIVE == PROBE_EDIT ? STORE_PENDING : POST_READY;
+            second = args[1].length;
+            third = args[2].length;
+        } else if (op == PROBE_WRITE) {
             if (args[2].kind != NIL_BOOL || !bytes_text(m,args[1],&text)) return 0;
             second = args[2].num;
+            if (PROBE_LIVE >= PROBE_EDIT) {
+                int history = PROBE_LIVE >= PROBE_HISTORY_SAVE;
+                if (m->send_state != STORE_PENDING || second != (PROBE_LIVE != PROBE_HISTORY_SAVE) ||
+                    m->network_step != TOTAL_STEPS - 3) return 0;
+                if (PROBE_LIVE != PROBE_EDIT && (text.n - 1 >= STATE_BYTES ||
+                    !IS(span(args[0]),history ? "/state/conversations.json" : "/state/user.json"))) return 0;
+                m->send_state = PROBE_LIVE == PROBE_EDIT ? REMOVE_PENDING : POST_READY;
+            }
         } else if (op == PROBE_SEARCH) {
             if (args[2].kind != NIL_INT || args[3].kind != NIL_BOOL) return 0;
             second = args[2].num;
@@ -624,6 +754,8 @@ static int probe(Machine *m, Span *a, uint32_t available) {
             if (count == 4) {
                 if (args[3].kind != NIL_INT) return 0;
                 third = args[3].num;
+                if (op >= PROBE_RESTORE && (third != 921600 ||
+                    m->send_state != (op == PROBE_RESTORE ? REOPEN_PENDING : REMOVE_PENDING))) return 0;
             }
         }
         text = (Span){m->strings+start,m->used-start};
@@ -661,6 +793,20 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         if (op == PROBE_LOCK || op == PROBE_READ) {
             if (args[1].kind != (op == PROBE_LOCK ? NIL_BOOL : NIL_INT)) return 0;
             first = args[1].num;
+            if (op == PROBE_READ && (PROBE_LIVE >= PROBE_HISTORY_SAVE || PROBE_LIVE == PROBE_REOPEN)) {
+                /* Recovery can read the saved record once before listen.
+                 * Only the dedicated load slot can read it again. */
+                if (IS(text,"/state/conversations.json")) {
+                    if (first != 32505856) return 0;
+                    if (!m->network_step) {
+                        if (PROBE_LIVE == PROBE_HISTORY_SAVE || m->history_recovered) return 0;
+                        m->history_recovered = 1;
+                        m->send_state = HISTORY_PENDING;
+                    } else if (m->send_state != HISTORY_PENDING || m->network_step != TOTAL_STEPS - 3 ||
+                               (PROBE_LIVE == PROBE_CHECKPOINT && !m->history_recovered)) return 0;
+                } else if (m->send_state == HISTORY_PENDING ||
+                           (m->network_step == TOTAL_STEPS - 3 && PROBE_LIVE >= PROBE_HISTORY_SAVE)) return 0;
+            }
         } else if (op == PROBE_WINDOW || op == PROBE_LISTEN) {
             if (args[1].kind != NIL_INT || args[2].kind != NIL_INT) return 0;
             first = args[1].num;
@@ -668,7 +814,19 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         }
     }
     ProbePage *page = PROBE_PAGE;
-    if (text.n > sizeof page->text || __atomic_load_n(&page->state,__ATOMIC_ACQUIRE)) return 0;
+    int bulk_send = op == PROBE_SEND && PROBE_ACTIVE >= PROBE_INDEX;
+    uint8_t *bulk = asset ? ASSET_DATA : page->bulk;
+    int large = PROBE_ACTIVE == PROBE_ASSET || (asset && m->turn);
+    uint32_t max_send = m->send_state == RESTORED ? LAYOUT_REQUEST :
+                        m->send_state >= POST_READY ? sizeof page->text :
+                        large ? ASSET_RESPONSE : sizeof page->bulk;
+    uint32_t limit = bulk_send ? max_send : op == PROBE_CREATE ? LAYOUT_REQUEST :
+                     op == PROBE_DIGEST && ((PROBE_LIVE >= PROBE_LAYOUT && PROBE_LIVE <= PROBE_EDIT) ||
+                                            PROBE_LIVE == PROBE_CHECKPOINT) ?
+                     LAYOUT_BYTES : sizeof page->text;
+    uint8_t *payload = bulk_send || op == PROBE_CREATE || text.n > sizeof page->text ? bulk : page->text;
+    if (text.n > limit ||
+        __atomic_load_n(&page->state,__ATOMIC_ACQUIRE)) return 0;
     page->sequence = ++m->requests;
     page->operation = op;
     page->length = text.n;
@@ -679,15 +837,20 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         page->journal_steps = NIL_RESULT->steps;
         page->journal_calls = NIL_RESULT->calls;
     }
-    for (uint32_t i = 0; i < text.n; ++i) page->text[i] = text.p[i];
+    for (uint32_t i = 0; i < text.n; ++i) payload[i] = text.p[i];
     __atomic_store_n(&page->state,1,__ATOMIC_RELEASE);
     uint32_t state;
     do {
         __asm__ volatile("pause");
         state = __atomic_load_n(&page->state,__ATOMIC_ACQUIRE);
     } while (state == 1);
+    uint32_t reply_limit = op == PROBE_INDEX_SNAPSHOT ? (state_read ? STATE_BYTES : large ? ASSET_BYTES : 2048) + 64 :
+                           op == PROBE_VERSIONED ? STATE_BYTES + 128 :
+                           op == PROBE_RESTORE ? LAYOUT_BYTES + 64 :
+                           op == PROBE_GOT ? m->received : sizeof page->text;
+    const uint8_t *reply = page->length > sizeof page->text ? bulk : page->text;
     if ((state != 2 && state != 3) || page->sequence != m->requests ||
-        page->operation != op || page->length > sizeof page->text ||
+        page->operation != op || page->length > reply_limit ||
         page->second || page->third != third || (state == 3 && page->first)) return 0;
     m->sp -= count;
     if (op == PROBE_SEARCH) {
@@ -697,7 +860,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
         if (state != 2 || page->first || size % 16 != 8) return 0;
         /* Keep the caller's operands live even for 127-word replies.
          * Reserve the full contiguous array directly after its header. */
-        if (!aggregate(m,ARRAY,LITERAL("i64"),0) || size/8 > CELLS - m->cells_used) return 0;
+        if (!aggregate(m,ARRAY,LITERAL("i64"),0) || size/8 > m->cell_limit - m->cells_used) return 0;
         Value array = m->stack[m->sp-1];
         m->cells[array.id].capacity = size/8;
         m->cells_used += size/8;
@@ -717,29 +880,81 @@ static int probe(Machine *m, Span *a, uint32_t available) {
     }
     Value result;
     if (step || op == PROBE_WAIT || op == PROBE_NEXT) {
-        if (state != 2 || (step ? !health_reply(m,step,page,text.n) : page->first || page->length)) return 0;
-        ++m->network_step;
+        if (state != 2 || (step ? !health_reply(m,step,page,reply,text.n) : page->first || page->length)) return 0;
+        /* Only a confirmed close rearms the next exchange. Setup is
+         * never replayed and each static request needs its own read. */
+        if (++m->network_step == TOTAL_STEPS && m->turn + 1 < m->clients) {
+            ++m->turn;
+            m->network_step = SETUP_STEPS;
+            m->send_state = NEED_SNAPSHOT;
+        }
     }
+    if (op == PROBE_REMOVE) {
+        m->removal = page->first;
+        if (state != 2 || m->removal <= 0) return 0;
+        m->send_state = UNLINK_PENDING;
+    }
+    /* A failed publication or retirement never advances the edit. */
+    if (PROBE_LIVE >= PROBE_EDIT && (op == PROBE_CREATE || op == PROBE_WRITE || op == PROBE_UNLINK) &&
+        (state != 2 || page->first != 1)) return 0;
     if (op == PROBE_LISTEN && state != 3 && (!loopback || page->first <= 0)) return 0;
     /* The fresh profile authorizes only an absent idle snapshot. */
     if (op == PROBE_SNAPSHOT && state != 3) return 0;
-    if (state == 2 && (op == PROBE_RANDOM || op == PROBE_DIGEST)) {
+    if (op == PROBE_REPLACE || (state == 2 && (op == PROBE_RANDOM || op == PROBE_DIGEST))) {
+        if (state != 2) return 0;
         if (page->first || page->length != (op == PROBE_RANDOM ? 2 * first : 64)) return 0;
-        for (uint32_t i = 0; i < page->length; ++i) {
-            uint8_t c = page->text[i];
-            if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return 0;
-        }
+        if (!lower_hex((Span){page->text,page->length})) return 0;
     }
     /* An entropy failure never authorizes a retry or the relay draw. */
     if (op == PROBE_RANDOM) m->hex_draws = state == 2 ? m->hex_draws + 1 : 2;
     if (op == PROBE_BYTES && state == 2 && (int64_t)page->length != first) return 0;
-    if (op == PROBE_READ && state == 2) {
+    if (op == PROBE_INDEX_SNAPSHOT || op == PROBE_RESTORE || op == PROBE_VERSIONED) {
+        int restore = op == PROBE_RESTORE, versioned = op == PROBE_VERSIONED;
+        int renderer = op == PROBE_INDEX_SNAPSHOT && !state_read;
+        /* Snapshot data and digest must outlive reuse of the transfer slot.
+         * Large read-only asset bytes occupy one private span, never one
+         * aggregate cell per byte. Earlier profiles keep their u8 arrays. */
+        uint32_t suffix = versioned ? 128 : 64, n = page->length - suffix;
+        if (state != 2 || (renderer && page->first != 1700000000000LL) || page->length <= suffix) return 0;
+        m->send_state = restore ? RESTORED : renderer ? SNAPSHOT_READY : versioned ? REPLACE_PENDING :
+                        PROBE_LIVE == PROBE_SETUP_SAVE ? VERSION_PENDING : POST_READY;
+        Value content;
+        if (asset && renderer) {
+            content = named(SNAPSHOT_BYTES,0,((Span){m->strings + m->used,n}));
+            if (!append_text(m,(Span){bulk,n})) return 0;
+        } else {
+            if (!bytes_array(m,bulk,n,0)) return 0;
+            content = m->stack[--m->sp];
+        }
+        Span digest = {m->strings + m->used,64};
+        if (!append_text(m,(Span){bulk+n,suffix}) || !lower_hex((Span){digest.p,suffix})) return 0;
+        Span record = restore ? LITERAL("nil::std::io::FileSnapshotWithPermissions") :
+                      versioned ? LITERAL("nil::std::io::VersionedFileSnapshot") :
+                                  LITERAL("nil::std::io::FileSnapshot");
+        if (!aggregate(m,RECORD,record,0) ||
+            !push(m,content) || !member(m,LITERAL("content"),1,2) ||
+            !push_integer(m,page->first) || !member(m,LITERAL("modified_ms"),1,2) ||
+            !push_string(m,digest) || !member(m,LITERAL("sha256"),1,2)) return 0;
+        /* Only the descriptor-checked private layout (mode 0600) is
+         * representable on the reopen channel. */
+        if (restore && (!push_integer(m,0600) || !member(m,LITERAL("permissions"),1,2))) return 0;
+        if (versioned) {
+            m->setup_witness = digest.p;
+            if (!push_string(m,(Span){digest.p+64,64}) || !member(m,LITERAL("revision"),1,2)) return 0;
+        }
+        result = m->stack[--m->sp];
+    } else if (op == PROBE_READ && (state == 2 || m->send_state == HISTORY_PENDING)) {
+        if (m->send_state == HISTORY_PENDING) {
+            if (state != 2 || page->length - 1 >= STATE_BYTES) return 0;
+            m->send_state = !m->network_step ? NEED_SNAPSHOT :
+                            PROBE_LIVE == PROBE_HISTORY_EDIT && m->turn == 2 ? STORE_PENDING : POST_READY;
+        }
         if (page->first || first < page->length || !bytes_array(m,page->text,page->length,0)) return 0;
         result = m->stack[--m->sp];
     } else if (state == 3 || text_result || directory || op == PROBE_LIST) {
-        if (scalar || (state == 3 && !page->length) || page->length > sizeof m->strings - m->used) return 0;
+        if (scalar || (state == 3 && !page->length)) return 0;
         result = string((Span){m->strings+m->used,page->length});
-        for (uint32_t i = 0; i < page->length; ++i) m->strings[m->used++] = page->text[i];
+        if (!append_text(m,(Span){reply,page->length})) return 0;
     } else {
         if (page->length || ((flag || op == PROBE_EXISTS || op == PROBE_EXECUTABLE)
                 && (uint64_t)page->first > 1)) return 0;
@@ -764,7 +979,7 @@ static int probe(Machine *m, Span *a, uint32_t available) {
 }
 
 static int integer_text(Machine *m, Value *v) {
-    if (v->kind != NIL_INT || sizeof m->strings - m->used < 20) return 0;
+    if (v->kind != NIL_INT || m->text_limit - m->used < 20) return 0;
     uint64_t n = v->num < 0 ? 0 - (uint64_t)v->num : (uint64_t)v->num;
     uint8_t *end = m->strings + m->used + 20, *start = end;
     do { *--start = '0' + n % 10; n /= 10; } while (n);
@@ -775,24 +990,32 @@ static int integer_text(Machine *m, Value *v) {
 }
 
 static int bytes_array(Machine *m, const uint8_t *data, int64_t count, int64_t fill) {
-    if ((uint64_t)count > CELLS || (uint64_t)fill > 255 ||
-        !aggregate(m,ARRAY,LITERAL("u8"),0)) return 0;
+    if ((uint64_t)count > m->cell_limit || (uint64_t)fill > 255 ||
+        !aggregate(m,ARRAY,LITERAL("u8"),0) || count > m->cell_limit - m->cells_used) return 0;
+    /* The size is known. Reserve once in the append-only cell pool. */
+    m->cells[m->stack[m->sp-1].id].capacity = (uint32_t)count;
+    m->cells_used += (uint32_t)count;
     for (int64_t i = 0; i < count; ++i)
         if (!array_push(m,m->stack[m->sp-1],integer(data ? data[i] : fill))) return 0;
     return 1;
 }
 static int bytes_text(Machine *m, Value v, Span *out) {
+    if (v.kind == SNAPSHOT_BYTES) { *out = span(v); return 1; }
     if (v.kind != ARRAY || !IS(span(v),"u8")) return 0;
     uint32_t count = m->cells[v.id].value.num;
-    if (count > sizeof m->strings - m->used) return 0;
+    if (count > m->text_limit - m->used) return 0;
     *out = (Span){m->strings+m->used,count};
     for (uint32_t i = 0; i < count; ++i)
         m->strings[m->used++] = (uint8_t)m->cells[m->cells[v.id].first+i].value.num;
     return 1;
 }
 
-static int signature(const Span *a, const char *name, uint32_t count, const char *result) {
-    return a[2].n == 1 && a[2].p[0] == '0' + count && IS(a[1],name) && IS(a[3],result);
+/* Store each single-digit arity, name and return type together in
+ * the read-only pool. Check the full name before using its byte length
+ * to locate the return type. */
+#define signature(a,name,count,result) matches_signature(a, #count name "\0" result)
+static int matches_signature(const Span *a, const char *spec) {
+    return a[2].n == 1 && a[2].p[0] == spec[0] && IS(a[1],spec+1) && IS(a[3],spec+2+a[1].n);
 }
 
 static int interop(Machine *m, Instruction *ins, uint32_t available) {
@@ -809,7 +1032,7 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             return 1;
         }
         if (signature(a,"_char_from_code",1,"text") && top->kind == NIL_INT &&
-            top->num >= INT32_MIN && top->num <= INT32_MAX && m->used < sizeof m->strings) {
+            top->num >= INT32_MIN && top->num <= INT32_MAX && m->used < m->text_limit) {
             m->strings[m->used] = (uint8_t)top->num;
             *top = string((Span){m->strings + m->used++,1});
             return 1;
@@ -821,7 +1044,7 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
         IS(a[2],"0") && IS(a[3],"i64")) {
         if (IS(a[1],"now")) return probe(m, a, available);
         if (!m->desktop && PROBE_ACTIVE < PROBE_LOOPBACK) return 0;
-        uint32_t limit = probe_clock_limit(PROBE_ACTIVE);
+        uint32_t limit = PROBE_LIMITS->clocks;
         if (!IS(a[1],"monotonic_milliseconds") || m->ticks >= limit) return 0;
         int64_t ms = monotonic_read(++m->ticks);
         return ms >= 0 && push_integer(m, ms);
@@ -837,53 +1060,81 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
         return 0;
     }
     if (!IS(a[0],"intrinsic")) return 0;
-    if (available >= 4 && signature(a,"nildata.request",4,"array<text>"))
+    /* Decode the complete intrinsic signature once. Unmatched names
+     * may still be controller services, checked separately by probe(). */
+#define INTRINSICS(X) \
+    X(NILDATA_REQUEST, "nildata.request", 4, "array<text>") \
+    X(TEXT_TO_BYTES, "text.to_bytes", 1, "array<u8>") \
+    X(TEXT_TO_BYTES_I64, "text.to_bytes", 1, "i64") \
+    X(TEXT_FROM_BYTES, "text.from_bytes", 1, "i64") \
+    X(CONVERT_I64_TO_TEXT, "convert.i64_to_text", 1, "i64") \
+    X(REGEX_VALIDATE, "regex.validate", 1, "text") \
+    X(CONVERT_TRY_TO_F64, "convert.try_to_f64", 1, "nil::std::core::Result<f64,text>") \
+    X(CONVERT_TRY_TO_I64, "convert.try_to_i64", 1, "nil::std::core::Result<i64,text>") \
+    X(PATH_IS_ABSOLUTE, "path.is_absolute", 1, "i64") \
+    X(PATH_BASENAME, "path.basename", 1, "i64") \
+    X(PATH_DIRNAME, "path.dirname", 1, "i64") \
+    X(PATH_NORMALIZE, "path.normalize", 1, "i64") \
+    X(PATH_ABSOLUTE, "path.absolute", 1, "i64") \
+    X(CONVERT_I32_TO_CHAR, "convert.i32_to_char", 1, "i64") \
+    X(TEXT_FROM_BYTE, "text.from_byte", 1, "i64") \
+    X(TEXT_INDEX_OF_LITERAL_FROM, "text.index_of_literal_from", 3, "i64") \
+    X(TEXT_BYTE_AT, "text.byte_at", 2, "i64") \
+    X(ENVIRONMENT_GET, "environment.get", 1, "nil::std::core::Option<text>")
+#define ID(key,name,arity,type) key,
+    enum { INTRINSICS(ID) INTRINSIC_COUNT };
+#undef ID
+#define SPEC(key,name,arity,type) #arity name "\0" type,
+    static const char *const signatures[] = { INTRINSICS(SPEC) };
+#undef SPEC
+#undef INTRINSICS
+    unsigned intrinsic = 0;
+    while (intrinsic < INTRINSIC_COUNT && !matches_signature(a,signatures[intrinsic])) ++intrinsic;
+    if (available >= 4 && intrinsic == NILDATA_REQUEST)
         return request(m);
     if (available) {
         Value v = m->stack[m->sp-1];
-        if (signature(a,"text.to_bytes",1,"i64") && v.kind == NIL_TEXT) {
+        if (v.kind == NIL_TEXT && (intrinsic == TEXT_TO_BYTES || intrinsic == TEXT_TO_BYTES_I64)) {
             --m->sp;
             return bytes_array(m,v.bytes,v.length,0);
         }
-        if (signature(a,"text.from_bytes",1,"i64")) {
+        if (intrinsic == TEXT_FROM_BYTES) {
             Span bytes;
             --m->sp;
             return bytes_text(m,v,&bytes) && push_string(m,bytes);
         }
-        if (signature(a,"convert.i64_to_text",1,"i64"))
+        if (intrinsic == CONVERT_I64_TO_TEXT)
             return integer_text(m, &m->stack[m->sp-1]);
-        if (signature(a,"regex.validate",1,"text") && v.kind == NIL_TEXT) {
+        if (intrinsic == REGEX_VALIDATE && v.kind == NIL_TEXT) {
             Span error;
-            if (!nil_pattern_validate(span(v), m->scratch, &error) ||
-                error.n > sizeof m->strings - m->used) return 0;
+            if (!nil_pattern_validate(span(v), m->scratch, &error)) return 0;
             ++NIL_RESULT->patterns;
             Span result = {m->strings + m->used, error.n};
-            for (uint32_t i = 0; i < error.n; ++i) m->strings[m->used++] = error.p[i];
+            if (!append_text(m,error)) return 0;
             m->stack[m->sp-1] = string(result);
             return 1;
         }
         /* Earlier probe profiles stop at conversion by contract. */
         if ((!PROBE_ACTIVE || PROBE_ACTIVE >= PROBE_MOVIE) &&
             m->db.f64_result == 1 && v.kind == NIL_TEXT &&
-            signature(a,"convert.try_to_f64",1,"nil::std::core::Result<f64,text>")) {
+            intrinsic == CONVERT_TRY_TO_F64) {
             Value value = v;
             if (!exact(&v)) return 0;
             value.kind = DECIMAL_LITERAL;
             --m->sp;
             return variant(m,a[3],LITERAL("Result::Ok"),value);
         }
-        if (signature(a,"convert.try_to_i64",1,"nil::std::core::Result<i64,text>") &&
-            v.kind == NIL_TEXT) {
+        if (intrinsic == CONVERT_TRY_TO_I64 && v.kind == NIL_TEXT) {
             --m->sp;
             return convert_integer(m, a[3], span(v));
         }
-        if (signature(a,"path.is_absolute",1,"i64") && v.kind == NIL_TEXT) {
+        if (intrinsic == PATH_IS_ABSOLUTE && v.kind == NIL_TEXT) {
             /* Match portable_path on Linux. This predicate performs no I/O. */
             m->stack[m->sp-1] = boolean(v.length && (v.bytes[0] == '/' || v.bytes[0] == 92));
             return 1;
         }
-        int filename = signature(a,"path.basename",1,"i64");
-        if ((filename || signature(a,"path.dirname",1,"i64")) && v.kind == NIL_TEXT) {
+        int filename = intrinsic == PATH_BASENAME;
+        if ((filename || intrinsic == PATH_DIRNAME) && v.kind == NIL_TEXT) {
             /* Match portable_path().filename()/parent_path() on Linux.
              * A trailing separator denotes an empty filename. Keep dots
              * literal and collapse repeated separators in the parent. */
@@ -892,7 +1143,7 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             if (filename) {
                 m->stack[m->sp-1] = string((Span){v.bytes+cut,v.length-cut});
             } else {
-                if (cut > sizeof m->strings - m->used) return 0;
+                if (cut > m->text_limit - m->used) return 0;
                 uint8_t *p = m->strings + m->used;
                 uint32_t n = 0;
                 for (uint32_t i = 0; i < cut; ++i) {
@@ -905,12 +1156,12 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             }
             return 1;
         }
-        int normalize = signature(a,"path.normalize",1,"i64");
-        if ((normalize || signature(a,"path.absolute",1,"i64")) && v.kind == NIL_TEXT) {
+        int normalize = intrinsic == PATH_NORMALIZE;
+        if ((normalize || intrinsic == PATH_ABSOLUTE) && v.kind == NIL_TEXT) {
             /* The Linux SDK folds both separators. Only normalize applies
              * lexically_normal(). Stay rooted and never consult host paths. */
             if (!v.length || (v.bytes[0] != '/' && v.bytes[0] != '\\') ||
-                v.length > sizeof m->strings - m->used) return 0;
+                v.length > m->text_limit - m->used) return 0;
             uint8_t *p = m->strings + m->used;
             uint32_t n = 1;
             p[0] = '/';
@@ -938,11 +1189,11 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             m->stack[m->sp-1] = string((Span){p,n});
             return 1;
         }
-        if (signature(a,"convert.i32_to_char",1,"i64") && v.kind == NIL_INT) {
+        if (intrinsic == CONVERT_I32_TO_CHAR && v.kind == NIL_INT) {
             if (v.num < 0 || v.num > 0x10ffff || (v.num >= 0xd800 && v.num <= 0xdfff)) return 0;
             uint32_t code = (uint32_t)v.num;
             unsigned n = code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4;
-            if (n > sizeof m->strings - m->used) return 0;
+            if (n > m->text_limit - m->used) return 0;
             uint8_t *p = m->strings + m->used;
             for (unsigned i = n - 1; i; --i) {
                 p[i] = 128 | (code & 63);
@@ -953,10 +1204,10 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             m->stack[m->sp-1] = string((Span){p,n});
             return 1;
         }
-        if (signature(a,"text.from_byte",1,"i64") && v.kind == NIL_INT) {
+        if (intrinsic == TEXT_FROM_BYTE && v.kind == NIL_INT) {
             Span result = {m->strings + m->used, 0};
             if (v.num >= 0 && v.num <= 255) {
-                if (m->used == sizeof m->strings) return 0;
+                if (m->used == m->text_limit) return 0;
                 m->strings[m->used++] = (uint8_t)v.num;
                 result.n = 1;
             }
@@ -964,38 +1215,61 @@ static int interop(Machine *m, Instruction *ins, uint32_t available) {
             return 1;
         }
     }
-    if (signature(a,"text.byte_at",2,"i64") && available >= 2) {
+    if (intrinsic == TEXT_INDEX_OF_LITERAL_FROM && available >= 3) {
+        m->sp -= 3;
+        Value *arg = m->stack + m->sp;
+        if (arg[0].kind != NIL_TEXT || arg[1].kind != NIL_TEXT || arg[2].kind != NIL_INT) return 0;
+        int64_t start = arg[2].num;
+        if (start < 0) start = 0;
+        if (start > arg[0].length) start = arg[0].length;
+        /* The SDK searches bytes including NUL. Bound repetitive scans
+         * to the size of one guest arena in byte comparisons. */
+        uint32_t remaining = 64u << 20;
+        for (; start + arg[1].length <= arg[0].length; ++start) {
+            uint32_t i = 0;
+            while (i < arg[1].length) {
+                if (!remaining--) return 0;
+                if (arg[0].bytes[start+i] != arg[1].bytes[i]) break;
+                ++i;
+            }
+            if (i == arg[1].length) return push_integer(m,start);
+        }
+        return push_integer(m,-1);
+    }
+    if (intrinsic == TEXT_BYTE_AT && available >= 2) {
         Value index = m->stack[--m->sp], s = m->stack[--m->sp];
         if (s.kind != NIL_TEXT || index.kind != NIL_INT || index.num < 0 || index.num >= s.length) return 0;
         return push_integer(m, s.bytes[index.num]);
     }
-    if (signature(a,"environment.get",1,"nil::std::core::Option<text>") && available) {
+    if (intrinsic == ENVIRONMENT_GET && available) {
         Value key = m->stack[--m->sp];
         if (key.kind != NIL_TEXT) return 0;
-        Span setting;
-        int engine = PROBE_ACTIVE >= PROBE_ENGINE;
+        /* Only the four descriptor entries are supplied by the launcher.
+         * All other admitted names, even keys unknown to the loopback
+         * server, are independent of the host process environment. */
+        static const char *const config[CONFIG] = {
+            "ANTIMATTER_PORT", "ANTIMATTER_RENDERER_DIR", "ANTIMATTER_STATE_DIR", "ANTIMATTER_FOLDER_EXCHANGE"
+        };
+        static const struct { const char *name; Span value; uint8_t mode; } server[] = {
+            {"ANTIMATTER_KEYRING", LITERAL("off"), PROBE_ENGINE},
+            {"PATH", LITERAL("/usr/bin:/bin"), PROBE_ENGINE},
+            {"XDG_RUNTIME_DIR", LITERAL("/runtime"), PROBE_RELAY},
+            {"HOME", LITERAL("/home"), PROBE_RELAY}
+        };
+        Span setting = {0};
         if (IS(span(key),"ANTIMATTER_INSTANCE")) setting = m->instance;
         else if (!m->entry) return 0;
-        else if (IS(span(key),"ANTIMATTER_PORT")) setting = m->config[0];
-        else if (IS(span(key),"ANTIMATTER_RENDERER_DIR")) setting = m->config[1];
-        else if (IS(span(key),"ANTIMATTER_STATE_DIR")) setting = m->config[2];
-        else if (IS(span(key),"ANTIMATTER_FOLDER_EXCHANGE")) setting = m->config[3];
-        /* Virtual fixture names only. Never forward host environment values. */
-        else if (engine && !m->desktop && IS(span(key),"ANTIMATTER_KEYRING"))
-            setting = LITERAL("off");
-        else if (engine && !m->desktop && IS(span(key),"PATH"))
-            setting = LITERAL("/usr/bin:/bin");
-        else if (PROBE_ACTIVE >= PROBE_RELAY && !m->desktop && IS(span(key),"XDG_RUNTIME_DIR"))
-            setting = LITERAL("/runtime");
-        else if (PROBE_ACTIVE >= PROBE_RELAY && !m->desktop && IS(span(key),"HOME"))
-            setting = LITERAL("/home");
-        /* The loopback server has a closed launch environment. An absent
-         * setting stays absent, including any host credentials or paths. */
-        else if (PROBE_ACTIVE >= PROBE_LOOPBACK && !m->desktop) setting = (Span){0};
-        /* The disposable environment deliberately has no release override. */
-        else if (PROBE_ACTIVE && IS(span(key),"ANTIMATTER_RELEASE_VERSION")) setting = (Span){0};
-        else if (PROBE_ACTIVE >= PROBE_TIMED && IS(span(key),"ANTIMATTER_READY_TOKEN")) setting = (Span){0};
-        else return 0;
+        else {
+            uint32_t i = 0;
+            while (i < CONFIG && !IS(span(key),config[i])) ++i;
+            if (i < CONFIG) setting = m->config[i];
+            else if (PROBE_ACTIVE >= PROBE_LOOPBACK && !m->desktop) {
+                for (i = 0; i < sizeof server / sizeof *server; ++i)
+                    if (PROBE_ACTIVE >= server[i].mode && IS(span(key),server[i].name))
+                        setting = server[i].value;
+            } else if (!(PROBE_ACTIVE && IS(span(key),"ANTIMATTER_RELEASE_VERSION")) &&
+                       !(PROBE_ACTIVE >= PROBE_TIMED && IS(span(key),"ANTIMATTER_READY_TOKEN"))) return 0;
+        }
         Value option = string(setting);
         option.kind = setting.n ? NIL_SOME : NIL_NONE;
         return push(m, option);
@@ -1016,7 +1290,8 @@ static int finish(Value value) {
 }
 
 static __attribute__((noinline)) int interpret(Machine *m) {
-    while (NIL_RESULT->steps < FUEL) {
+    uint32_t fuel = PROBE_LIMITS->fuel;
+    while (NIL_RESULT->steps < fuel) {
         ++NIL_RESULT->steps;
         Frame *f = &m->frames[m->depth - 1];
         if (f->pc >= f->count || m->sp < f->base) return 13;
@@ -1041,7 +1316,7 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!nil_constant(&m->db, a[0], &value) || !push_string(m, value)) return 14;
         } else if ((op == OP_PUSH_CONST) && n == 1) {
             int64_t value;
-            if (decimal(a[0], &value)) {
+            if (parse_integer(a[0], &value, 1)) {
                 if (!push_integer(m, value)) return 14;
             } else if (!fractional(a[0]) ||
                        !push(m, named(DECIMAL_LITERAL,0,a[0]))) return 14;
@@ -1051,8 +1326,7 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             uint32_t i = 0;
             while (i < f->used && !same(f->names[i], a[0])) ++i;
             if (op == OP_STORE_LOCAL) {
-                uint32_t limit = PROBE_ACTIVE < PROBE_MOVIE ? LOCALS :
-                                 PROBE_WIDE_LOCALS ? WIDE_LOCALS : MOVIE_LOCALS;
+                uint32_t limit = PROBE_LIMITS->locals;
                 if (!available || i >= limit) return 13;
                 if (i == f->used) f->names[f->used++] = a[0];
                 f->locals[i] = m->stack[--m->sp];
@@ -1067,16 +1341,18 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!aggregate(m, RECORD, a[0], 0)) return 14;
         } else if (((op == OP_SET_FIELD) || (op == OP_GET_FIELD)) && n == 1) {
             if (!member(m, a[0], (op == OP_SET_FIELD), available)) return 14;
-        } else if ((op == OP_SET_INDEX) && !n && available >= 3) {
-            Value item = m->stack[--m->sp], i = m->stack[--m->sp], v = m->stack[--m->sp];
-            if (v.kind != ARRAY || i.kind != NIL_INT || i.num < 0 ||
-                i.num >= m->cells[v.id].value.num || !element(&item,span(v))) return 14;
-            m->cells[m->cells[v.id].first+i.num].value = item;
-        } else if ((op == OP_GET_INDEX) && !n && available >= 2) {
-            Value i = m->stack[--m->sp], v = m->stack[--m->sp];
-            if (v.kind != ARRAY || i.kind != NIL_INT || i.num < 0 ||
-                i.num >= m->cells[v.id].value.num ||
-                !push(m, m->cells[m->cells[v.id].first+i.num].value)) return 14;
+        } else if (!n && (op == OP_GET_INDEX || op == OP_SET_INDEX)) {
+            uint32_t store = op == OP_SET_INDEX;
+            if (available < 2 + store) return 16;
+            m->sp -= 2 + store;
+            Value *args = m->stack + m->sp;
+            if (args[0].kind != ARRAY || args[1].kind != NIL_INT ||
+                (uint64_t)args[1].num >= (uint64_t)m->cells[args[0].id].value.num) return 14;
+            Value *item = &m->cells[m->cells[args[0].id].first + args[1].num].value;
+            if (store) {
+                if (!element(&args[2],span(args[0]))) return 14;
+                *item = args[2];
+            } else m->stack[m->sp++] = *item;
         } else if ((op == OP_LEN) && !n && available) {
             Value *v = &m->stack[m->sp-1];
             if (v->kind != ARRAY) return 14;
@@ -1102,18 +1378,21 @@ static __attribute__((noinline)) int interpret(Machine *m) {
         } else if (available && (n == 3 || n == 1) && m->stack[m->sp-1].kind == VARIANT &&
                    ((op == OP_IS_VARIANT) || (op == OP_UNWRAP_VARIANT))) {
             Value *v = &m->stack[m->sp-1];
-            if (n == 3 && !same(span(*v),a[1])) {
-                /* An inferred None has no type arguments or payload to
-                 * unwrap. It can still be tested by a typed Option method. */
+            Value inner = m->cells[v->id].value;
+            if (n == 3 && (!v->length || !same(span(*v),a[1]))) {
+                /* Conditional expressions may infer either Option arm.
+                 * Bind its constructor and any payload to the method's
+                 * argument before even a negative variant test. */
                 Span prefix = LITERAL("nil::std::core::Option<");
-                if (v->length || op != OP_IS_VARIANT || !IS(m->cells[v->id].name,"Option::None") ||
-                    a[1].n <= prefix.n + 1 || a[1].p[a[1].n-1] != '>' ||
+                if (v->length || a[1].n <= prefix.n + 1 || a[1].p[a[1].n-1] != '>' ||
                     !same((Span){a[1].p,prefix.n},prefix)) return 14;
                 Span arg = {a[1].p + prefix.n, a[1].n - prefix.n - 1};
-                if (!(IS(a[0],"Option::None") && IS(a[2],"void")) &&
-                    !(IS(a[0],"Option::Some") && same(a[2],arg))) return 14;
+                if (!IS(m->cells[v->id].name,inner.kind ? "Option::Some" : "Option::None") ||
+                    (inner.kind && !payload_type(inner,arg))) return 14;
+                if (op == OP_IS_VARIANT && IS(a[0],"Option::None")) {
+                    if (!IS(a[2],"void")) return 14;
+                } else if (!same(a[2],arg) || (op == OP_IS_VARIANT && !IS(a[0],"Option::Some"))) return 14;
             }
-            Value inner = m->cells[v->id].value;
             if (op == OP_IS_VARIANT) {
                 int matches = same(m->cells[v->id].name,a[0]);
                 if (matches && n == 3 && !(inner.kind ? payload_type(inner,a[2]) : IS(a[2],"void"))) return 14;
@@ -1152,14 +1431,18 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             } else if (!enter(m, a[0], (uint32_t)count)) return 12;
         } else if (op == OP_INTEROP_CALL) {
             if (!interop(m, ins, available)) return 15;
-        } else if (!n && op == OP_TIME_NOW && PROBE_ACTIVE >= PROBE_MOVIE) {
-            Span now[] = {LITERAL("std_time"), LITERAL("now"), LITERAL("0"), LITERAL("i64")};
+        } else if (!n && op == OP_TIME_NOW) {
+            /* probe() applies the same server, entry and timed-mode checks to
+             * this instruction and to an explicit std_time.now call. */
+            static const Span now[] = {LITERAL("std_time"), LITERAL("now"), LITERAL("0"), LITERAL("i64")};
             if (!probe(m, now, available)) return 16;
         } else if (!n && (op == OP_TIME_SLEEP)) {
             if (!probe(m, NULL, available)) return 16;
         } else if (available && op == OP_MATH_FLOOR && !n) {
             Value value = m->stack[m->sp-1];
             if (value.kind != DECIMAL_LITERAL || !exact(&value)) return 14;
+        } else if (op == OP_TO_STRING && available && n == 1 && IS(a[0],"i64")) {
+            if (!integer_text(m, &m->stack[m->sp-1])) return 14;
         } else if (available && (op == OP_STRLEN) && !n) {
             Value *v = &m->stack[m->sp-1];
             if (v->kind != NIL_TEXT) return 14;
@@ -1172,6 +1455,8 @@ static __attribute__((noinline)) int interpret(Machine *m) {
             if (!numeric(*v)) return 14;
             if (!n && (op == OP_NOT)) *v = boolean(!v->num);
             else if (n == 1 && IS(a[0],"bool") && (uint64_t)v->num <= 1) v->kind = NIL_BOOL;
+            else if (n && v->kind == NIL_INT && IS(a[0],"u32")) v->num = (uint32_t)v->num;
+            else if (n && v->kind == NIL_INT && IS(a[0],"u64")) continue;
             else if (n == 1 && (IS(a[0],"i64") ||
                      (IS(a[0],"u8") && (uint64_t)v->num <= 255) ||
                      (IS(a[0],"i32") && v->num >= INT32_MIN && v->num <= INT32_MAX))) *v = integer(v->num);
@@ -1214,9 +1499,20 @@ static void diagnostic(char *out, uint32_t capacity, Span s) {
 }
 int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
     uintptr_t base = ((uintptr_t)data + size + 15) & ~(uintptr_t)15;
-    _Static_assert(sizeof(Machine) <= VM_RO_BASE - 0x804000, "machine exceeds writable arena");
-    if (size > UINT32_MAX || base > VM_RO_BASE - sizeof(Machine)) return 9;
     Machine *m = (Machine *)base;
+    int session = PROBE_ACTIVE == PROBE_SESSION;
+    uint32_t cells = PROBE_LIMITS->cells;
+    int asset = PROBE_ACTIVE >= PROBE_ASSET;
+    uint32_t limit = PROBE_LIMITS->text_bytes;
+    _Static_assert(sizeof(Machine) + SESSION_CELLS * sizeof *m->cells + (9u << 20) <= ASSET_BASE - 0x804000,
+                   "machine exceeds writable arena");
+    if (size > UINT32_MAX || base > (asset ? ASSET_BASE : VM_RO_BASE) -
+        sizeof(Machine) - cells * sizeof *m->cells - limit) return 9;
+    m->clients = PROBE_NETWORK->clients;
+    if (m->clients > SESSION_CLIENTS + SURFACE_POSTS) return 9;
+    m->cell_limit = cells;
+    m->text_limit = limit;
+    m->strings = (uint8_t *)(m->cells + cells);
     if (!nil_index(&m->db, (Span){data, (uint32_t)size})) return 10;
     Span input = {desc + 65, desc[64]};
     m->desktop = IS(field(&input),"desktop");
@@ -1238,6 +1534,11 @@ int nil_run(const uint8_t *data, uint64_t size, const uint8_t *desc) {
     }
     if (!enter(m, name, m->sp)) return 12;
     int status = interpret(m);
+    if (session) {
+        /* Both pools are append-only, so these are also their peak sizes. */
+        PROBE_PAGE->session.cells_used = m->cells_used;
+        PROBE_PAGE->session.text_bytes = m->used;
+    }
     if (status && m->last) {
         NilResult *out = NIL_RESULT;
         Instruction *ins = m->last;

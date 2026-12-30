@@ -13,6 +13,8 @@ enum {
     NIL_MAX_FUNCTIONS = 20000,
     NIL_MAX_CONSTANTS = 40000,
     NIL_MAX_FRAME_OPS = 8192,
+    /* The Lambda bridge dispatcher needs 9,459 decoded instructions. */
+    NIL_LAMBDA_FRAME_OPS = 10240,
     NIL_FUNCTION_SLOTS = 32768,
     NIL_CONSTANT_SLOTS = 65536
 };

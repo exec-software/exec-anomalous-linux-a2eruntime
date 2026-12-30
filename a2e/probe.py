@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Task-local Linux controller for explicit, disposable service probes only."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import fcntl
 import errno
 from hashlib import sha256
@@ -19,13 +19,13 @@ import tempfile
 import time
 
 if __package__:
-    from .probe_listener import HealthListener, Listener
+    from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
-    from .probe_state import StateGrant
+    from .probe_state import HISTORY_EDITS, StateGrant, checkpoint_exchange, clear_request, draft_request
 else:
-    from probe_listener import HealthListener, Listener
+    from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
-    from probe_state import StateGrant
+    from probe_state import HISTORY_EDITS, StateGrant, checkpoint_exchange, clear_request, draft_request
 
 
 # This is a private exchange with the A2E interpreter, outside the ANPG ABI.
@@ -36,8 +36,22 @@ WIRE = struct.Struct("<IIIqq")  # sequence, operation, length, first, second
 WRITE, REGULAR, READ, HELD = SETTINGS_ONLY = ("file.write_bytes_durable", "file.is_private_regular_file",
                                              "file.read_regular_bytes", "file.file_lock_is_held")
 SEARCH = "regex.search"
+INDEX_READ = "file.read_rooted_snapshot"
+LAYOUT_CREATE = "file.create_verified_rooted_file"
+LAYOUT_READ = "file.read_verified_rooted_snapshot_with_permissions"
+REMOVE_OPEN, REMOVE_UNLINK = RETIRE = ("file.rooted_stage_removal_open", "file.rooted_stage_unlink_file")
+# This region holds the clock extension only after the guest exits.
+BULK = 1208
+ASSET_OFFSET = 4096
+ASSET_LIMIT = 2 << 20
+ASSET_CHANNEL = ASSET_OFFSET + ASSET_LIMIT + 4096
+SESSION_NAME_BYTES = 69
+SESSION_CLIENTS = 20
+LIVE_SLOT = 2600
 HEALTH_ONLY = ("net.accept", "net.set_no_delay", "net.peer_address", "net.receive",
                "net.received", "net.send_some", "net.unwatch", "net.close")
+VERSION_READ, VERSION_REPLACE = VERSIONED = ("file.read_versioned_rooted_snapshot",
+                                              "file.replace_versioned_owned_rooted_file")
 OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_private_directory",
               "file.acquire_file_lock", "webview.v1.configure", "webview.v1.window",
               "webview.v1.show", "webview.v1.close", "std_time.now", "webview.v1.poll",
@@ -48,7 +62,7 @@ OPERATIONS = ("", "file.exists", "file.create_private_directory", "file.is_priva
               "file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory",
               "file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
               "file.read_owned_rooted_snapshot", "random.bytes", "checksum.sha256_hex", *SETTINGS_ONLY, SEARCH,
-              "net.wait", "net.next_ready", *HEALTH_ONLY)
+              "net.wait", "net.next_ready", *HEALTH_ONLY, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ, *RETIRE, *VERSIONED)
 CATALOG = ("file.probe_verified_rooted_path", "file.create_verified_rooted_private_directory")
 STARTUP_ONLY = ("random.hex", "file.is_executable", "file.inspect_rooted_directory", *CATALOG)
 LIST, INSPECT, SNAPSHOT = ("file.list_verified_rooted_directory", "file.inspect_verified_rooted_directory",
@@ -86,11 +100,11 @@ def private_loopback():
 
 
 @contextmanager
-def memory_file(name, data=None):
+def memory_file(name, data=None, *, asset=False):
     fd = os.memfd_create(name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
     try:
         if data is None:
-            os.ftruncate(fd, 4096)
+            os.ftruncate(fd, ASSET_CHANNEL if asset else 4096)
         else:
             require(os.write(fd, data) == len(data), "short provider copy")
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS | (fcntl.F_SEAL_WRITE if data is not None else 0))
@@ -141,7 +155,8 @@ def webview(bundle, report, scratch, snapshot):
 
 
 class Desktop:
-    def __init__(self, process, address=None, smoke=None):
+    def __init__(self, process, address=None, smoke=None, *, history=False):
+        self.history = history
         self.process = process
         self.window = None
         self.configured = False
@@ -199,6 +214,10 @@ class Desktop:
             line = op.rsplit(".", 1)[1]
             if self.smoke and line == "show":
                 require(self.phase == "navigated", "navigation incomplete")
+            if self.history and line == "close":
+                require(self.phase == "retry" and self.released and self.fields.get("payload_json") == '"ready"',
+                        "history requires a ready WebView")
+                line = "close_after_history"
         self.process.stdin.write((line + "\n").encode())
         self.process.stdin.flush()
         require(select.select([self.process.stdout], [], [], 12)[0], "WebView adapter timed out")
@@ -246,7 +265,7 @@ class Desktop:
             self.phase = "navigation" if op.endswith(".navigate") else "script"
         elif line == "show":
             self.phase = "shown"
-        elif line == "close":
+        elif line in ("close", "close_after_history"):
             self.window = None
         return value, ""
 
@@ -307,23 +326,112 @@ def pattern_search(fd, raw, split, start, full):
 def serve(channel, controller, allowed, events, reservation=None, listener=None, pattern_fd=None):
     number, code, size, first, second = WIRE.unpack_from(channel, 4)
     limit = 256 if "TIME_SLEEP" in allowed or "random.hex" in allowed else 32 if "webview.v1.poll" in allowed else 16
-    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS)
-            and size <= 1024, "bad probe request or sequence")
+    session = isinstance(listener, HealthListener) and listener.session
+    if session:
+        limit = 1024
+    require(number == len(events) + 1 and number <= limit and 0 < code < len(OPERATIONS),
+            "bad probe request or sequence")
     op = OPERATIONS[code]
     require(op in allowed, "probe operation denied")
-    raw = bytes(channel[32:32+size])
-    text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some") else raw.decode()
+    index = isinstance(listener, HealthListener) and listener.index is not None and INDEX_READ in allowed
+    asset = listener.asset if index else None
+    bulk_start = ASSET_OFFSET if asset or session else BULK
+    if asset or session:
+        require(len(channel) == ASSET_CHANNEL, "invalid asset channel size")
+    bulk = index and op == "net.send_some"
+    layout = session and listener.live and getattr(listener, "layout", None) is not None
+    restored = session and listener.live and getattr(listener, "restoring", False)
+    preference = session and listener.live and isinstance(controller, StateGrant) and controller.short_setup
+    history = (session and listener.live and isinstance(controller, StateGrant)
+               and (controller.short_history or controller.checkpoint))
+    recovering = (session and listener.live and isinstance(controller, StateGrant)
+                  and controller.recovery_pending)
+    maximum = 4096 if restored else ASSET_LIMIT + 1024 if asset else 2816
+    if op == LAYOUT_CREATE or (op == "checksum.sha256_hex" and size > 1024):
+        require(layout and LAYOUT_CREATE in allowed, "missing layout grant")
+        bulk = True
+        maximum = 4096 if op == LAYOUT_CREATE else 3072
+    require(size <= (maximum if bulk else 1024), "bad probe request or sequence")
+    offset = bulk_start if bulk else 32
+    raw = bytes(channel[offset:offset+size])
+    text = "" if op in (WRITE, "checksum.sha256_hex", SEARCH, "net.send_some", LAYOUT_CREATE) else raw.decode()
     third, = struct.unpack_from("<q", channel, 1192)
     if isinstance(controller, StateGrant):
-        require((not third or op in (LIST, SNAPSHOT, SEARCH)) and
-                (op.startswith("net.") or op in ("random.hex", SEARCH) or op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
-                (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
+        require((not third or op in (LIST, SNAPSHOT, SEARCH, LAYOUT_CREATE, LAYOUT_READ, REMOVE_OPEN, *VERSIONED)) and
+                (op.startswith("net.") or op in ("random.hex", SEARCH, INDEX_READ, LAYOUT_CREATE, LAYOUT_READ, *RETIRE, *VERSIONED) or
+                 op in CATALOG or op in CATALOG_ONLY or op in SETTINGS_ONLY or
+                 (not second and (first == 0 or (code == 4 and first == 1)))), "bad state arguments")
         if isinstance(listener, HealthListener) and listener.watching and op.startswith("net."):
             controller.movie_event(op)
             value, error = listener.exchange(op, first, second, raw)
+            if listener.live and op == "net.received":
+                if listener.bridge_call:
+                    controller.surface_request(listener.bridge_call, listener.layout)
+                channel[LIVE_SLOT] = listener.slot
+        elif op == REMOVE_UNLINK:
+            require(layout and first > 0 and not second and not size, "bad layout removal handle")
+            text = controller.unlink_layout(first)
+            value, error = 1, ""
+        elif op in (LAYOUT_READ, REMOVE_OPEN):
+            require((restored if op == LAYOUT_READ else layout) and first > 0 and second > 0
+                    and first + second < size, "bad rooted layout request")
+            root = raw[:first].decode()
+            identity = raw[first:first+second].decode()
+            name = raw[first+second:].decode()
+            if op == REMOVE_OPEN:
+                value = controller.open_removal(root, identity, name, third)
+            else:
+                payload, value = controller.read_layout(root, identity, name, third)
+                digest = sha256(payload).hexdigest()
+            text, error = root + "/" + name, ""
+        elif op == LAYOUT_CREATE:
+            require(first > 0 and second > 0 and third > 0 and first + second + third < size,
+                    "bad rooted layout creation")
+            root = raw[:first].decode()
+            identity = raw[first:first+second].decode()
+            begin = first + second
+            name = raw[begin:begin+third].decode()
+            payload = raw[begin+third:]
+            text = root + "/" + name
+            value, error = controller.create_layout(root, identity, name, payload)
+        elif op in VERSIONED:
+            require(preference and listener.watching and listener.bridge_call == "setup:complete"
+                    and first > 0 and second > 0 and third == 32768 and first + second < size,
+                    "invalid versioned setup request")
+            root, identity, tail = text[:first], text[first:first+second], raw[first+second:]
+            name = "setup.json"
+            controller.check_setup_target(root, identity, tail[:len(name)].decode(), third)
+            tail = tail[len(name):]
+            text = "/state/" + name
+            if op == VERSION_READ:
+                require(not tail, "bad setup read")
+                payload, value, revision = controller.preference_snapshot("setup.json", third, versioned=True)
+                digest, error = sha256(payload).hexdigest(), ""
+            else:
+                require(len(tail) > 128, "missing setup edit")
+                previous = tail[:64].decode("ascii"), tail[64:128].decode("ascii")
+                payload = tail[128:]
+                value, error = controller.replace_setup(payload, previous), ""
+        elif op == INDEX_READ and preference and listener.bridge_call:
+            require(index and listener.watching and not second, "invalid profile read")
+            payload, value, _ = controller.preference_snapshot(text, first)
+            text = "/state/" + text
+            digest, error = sha256(payload).hexdigest(), ""
+        elif op == INDEX_READ:
+            require(index and listener.watching and not (listener.live and listener.bridge_call)
+                    and not second and text == (asset or "index.html"),
+                    "no admitted renderer index or asset")
+            controller.index_snapshot(text, first)
+            text, payload = "/renderer/" + text, listener.index
+            digest = sha256(payload).hexdigest()
+            value, error = 1700000000000, ""
         elif op in HEALTH_ONLY:
             raise ValueError("health operation requires a watched test listener")
+        elif recovering and controller.locked and op in ("file.exists", REGULAR, READ):
+            require(not second and listener.handle is None, "invalid conversation recovery")
+            value, error = controller.recover_history(op, text, first)
         elif op == "net.listen":
+            require(not recovering, "missing conversation recovery")
             require(controller.locked, "listen requires locked private state")
             if listener is not None:
                 value, error = listener.listen(text, first, second)
@@ -355,16 +463,27 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
                 require(0 < first < size and second in (0, 1), "bad settings publication")
                 text = raw[:first].decode()
                 payload = raw[first:]
-                value, error = controller.write_settings(text, payload, bool(second))
+                if history:
+                    value, error = controller.write_history(text, payload, bool(second))
+                elif preference:
+                    value, error = controller.write_preference(text, payload, bool(second))
+                else:
+                    value, error = controller.write_settings(text, payload, bool(second))
             elif op == HELD:
                 require(not size and not second, "bad settings lock query")
                 value, error = controller.settings_lock_held(first)
             elif op == REGULAR:
                 require(not first and not second, "bad settings inspection")
-                value, error = controller.private_settings(text)
+                if ((preference and text in ("/state/user.json", "/state/setup.json")) or
+                        (history and text == "/state/conversations.json")):
+                    value, error = controller.request(op, text)
+                else:
+                    value, error = controller.private_settings(text)
             else:
                 require(not second, "bad settings read")
-                if controller.engine_active is True:
+                if history and text == "/state/conversations.json":
+                    value, error = controller.read_history(text, first), ""
+                elif controller.engine_active is True and not layout:
                     value, error = controller.engine_manifest(text, first)
                 else:
                     value, error = controller.read_settings(text, first), ""
@@ -427,6 +546,8 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
             if controller.engine_active:
                 controller.movie_event(op)
             value, error = time.time_ns() // 1_000_000, ""
+            if preference:
+                controller.preference_time(value)
         else:
             value, error = controller.request(op, text, bool(first))
     else:
@@ -441,7 +562,16 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
     if op in ("file.inspect_rooted_directory", "file.create_verified_rooted_private_directory", INSPECT) and not error:
         path = text.encode()
         reply, data = len(path), path + data
-    require(len(data) <= 1024, "excessive service reply")
+    if op in (INDEX_READ, LAYOUT_READ, VERSION_READ):
+        data = payload + digest.encode("ascii")
+        if op == VERSION_READ:
+            data += revision.encode("ascii")
+    long_request = op == "net.received" and len(data) > 1024
+    if long_request:
+        require(listener.live and LAYOUT_CREATE in allowed and listener.layout, "unexpected long POST")
+    require(len(data) <= ((ASSET_LIMIT if asset else 2048) + 64 if op == INDEX_READ
+                          else 3072 + 64 if op == LAYOUT_READ else 4096 if long_request else 1024),
+            "excessive service reply")
     row = {"operation": op, "value": value, "error": error}
     if op == SEARCH:
         row = {"operation": op, "pattern_bytes": first, "input_bytes": size - first,
@@ -452,12 +582,32 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row["bytes"] = size
     elif op == HELD:
         row["handle"] = first
+    elif op == LAYOUT_READ:
+        row = dict(operation=op, path=text, limit=third, modified_ms=value, mode=0o600,
+                   bytes=len(payload), sha256=digest, error="")
+    elif op in RETIRE:
+        row = dict(operation=op, path=text, error="")
+        if op == REMOVE_OPEN:
+            row["limit"] = third
+    elif op == LAYOUT_CREATE:
+        row.update(path=text, bytes=len(payload), sha256=sha256(payload).hexdigest(), mode=0o600)
     elif op == WRITE:
         row.update(path=text, replace=bool(second), bytes=len(payload), sha256=sha256(payload).hexdigest())
     elif op == READ:
         row = {"operation": op, "path": text, "limit": first, "error": error}
         if not error:
             row.update(bytes=len(data), sha256=sha256(data).hexdigest())
+    elif op in (INDEX_READ, VERSION_READ):
+        row = dict(operation=op, path=text, limit=first if op == INDEX_READ else third,
+                   modified_ms=value, bytes=len(payload), sha256=digest, error="")
+        if op == VERSION_READ:
+            row["revision"] = revision
+    elif op == VERSION_REPLACE:
+        row = dict(operation=op, path=text, limit=third, bytes=len(payload), sha256=sha256(payload).hexdigest(),
+                   previous_sha256=previous[0], previous_revision=previous[1], revision=value, error="")
+    elif ((op == REGULAR and preference) or
+          (text == "/state/conversations.json" and (recovering or (history and op == REGULAR)))):
+        row["path"] = text
     elif op == "net.wait":
         row["timeout_ms"] = first
     elif op == "net.send_some":
@@ -486,18 +636,23 @@ def serve(channel, controller, allowed, events, reservation=None, listener=None,
         row["field"] = text
     events.append(row)
     WIRE.pack_into(channel, 4, number, code, len(data), reply, 0)
-    channel[32:32+len(data)] = data
+    offset = bulk_start if op in (INDEX_READ, LAYOUT_READ, VERSION_READ) or long_request else 32
+    channel[offset:offset+len(data)] = data
     channel[0] = 3 if error else 2
 
 
-def guest_setup(command, report, root, env):
+def guest_setup(command, report, root, env, *, index=False, profile=False):
     # Use the untouched server edition's own fresh-state default. This function
     # has neither a service channel nor a clock grant. Bind it to the same image.
-    function = report["linux_probe"]["smoke"]["setup_function"]
+    policy = report["linux_probe"]
+    if profile:
+        function = policy["live"]["profile_function"]
+    else:
+        function = policy["index"]["setup"]["function"] if index else policy["smoke"]["setup_function"]
     data = command[3].parent
     result = subprocess.run([*command[:2], "server", data / "server.nil.lz4", data / "server.anpg", function],
                             cwd=root, env=env, capture_output=True, timeout=15)
-    require(result.returncode == 0 and not result.stderr, "guest setup failed")
+    require(result.returncode == 0 and not result.stderr, f"guest default failed for {function}")
     reply = json.loads(result.stdout)
     require(reply["execution"] == "anpg-native-nil" and reply["role"] == "server"
             and reply["function"] == function and reply["sha256"] == report["roles"]["server"]["sha256"]
@@ -505,7 +660,81 @@ def guest_setup(command, report, root, env):
     return reply
 
 
+def _server_command(command):
+    data = command[3].parent
+    return [*command[:2], "server", data / "server.nil.lz4", data / "server-listener.anpg", "main"]
+
+
 def probe(bundle, root, receipt, report, role, scenario, command, snapshot, files=None):
+    version = _VERSIONS.get(report["linux_probe"].get("schema"), 0)
+    if role == "desktop" and scenario == "live" and version >= 19:
+        # Finish both roles and close their descriptors before restarting.
+        fresh = StateGrant(root / "live-server", "live", conversation_restart=version >= 22,
+                           conversation_edit=version >= 23, renderer_checkpoint=version >= 24,
+                           conversation_draft=version >= 25, clear_draft=version >= 26, stale_draft=version == 27)
+        first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
+        previous = first["live_server"]
+        if version == 20:
+            if __package__:
+                from .probe_live import EditListener
+            else:
+                from probe_live import EditListener
+            # Both edits use the same base version under fresh locks.
+            fresh = fresh.reopen(edit=True)
+            member = report["linux_probe"]["live"]["edit"]["member"]
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                client = EditListener(reservation, files, member, fresh.restored_layout, fresh.edit_layouts)
+                with closing(client):
+                    previous = _launch(bundle, root / "live-server", receipt, report, "server", scenario,
+                                       _server_command(command), snapshot, files, fresh, live_listener=client)
+            first["edit"] = dict(previous, order=client.names)
+        elif version >= 21:
+            if __package__:
+                from .probe_live import SetupListener
+            else:
+                from probe_live import SetupListener
+            live = report["linux_probe"]["live"]
+            phases = ["setup_save", "setup_read"]
+            if version >= 22:
+                phases.append("history_save")
+                if version >= 23:
+                    phases.append("history_edit")
+                if version >= 25:
+                    phases.append("history_draft")
+                if version >= 26:
+                    phases.append("history_clear")
+                if version == 27:
+                    phases.append("history_stale")
+                phases.append("history_read")
+            for phase in phases:
+                policy = live[phase if phase in HISTORY_EDITS else
+                              "history" if phase.startswith("history_") else "completion"]
+                fresh = fresh.reopen(completion=phase == "setup_save")
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    with closing(SetupListener(reservation, files, fresh, policy)) as client:
+                        result = _launch(bundle, root / "live-server", receipt, report, "server", scenario,
+                                         _server_command(command), snapshot, files, fresh, live_listener=client)
+                for key in ("layout", "settings", "preferences", "history"):
+                    if key in previous:
+                        if key == "history" and phase in HISTORY_EDITS:
+                            # A delayed request intentionally has an older
+                            # base than the file the application must read.
+                            current = policy.get("current_revision", policy["base_revision"])
+                            require(previous[key]["value"]["revision"] == current
+                                    and result[key]["value"]["revision"] == current + 1,
+                                    "conversation did not advance exactly once")
+                        else:
+                            require(previous[key] == result[key], "unexpected state change during completion")
+                first[phase] = dict(result, order=client.names)
+                previous = result
+        second = _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, fresh.reopen())
+        for key in ("layout", "settings", "preferences", "history"):
+            if key in previous:
+                require(previous[key] == second["live_server"][key], "live state changed on restart")
+        first["reopen"] = second
+        return first
     if role != "server" or scenario not in REOPEN:
         return _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files)
 
@@ -524,18 +753,21 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
     return second
 
 
-REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 12)}
+REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
+          "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 28)}
 
 
 def _check_fixture(policy, family, scenario):
-    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10}[family]
+    minimum = {"settings": 6, "relay": 7, "engine": 8, "movie": 9, "health": 10, "repeat": 12,
+               "index": 13, "asset": 14, "session": 15, "live": 16}[family]
     require(_VERSIONS.get(policy.get("schema"), 0) >= minimum
             and scenario in policy.get(family, {}).get("fixtures", []),
             f"no signed {family} scenario")
 
 
-def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, state=None):
+def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, files, state=None,
+            *, live_listener=None):
     policy = report["linux_probe"]
     allowed = policy["operations"][role]
     require(allowed, "no Linux probe authorized for this role")
@@ -545,11 +777,174 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
               "execution": "anpg-native-nil", "reliquary_sha256": receipt["sha256"],
               "sha256": report["roles"][role]["sha256"]}
     version = _VERSIONS.get(policy.get("schema"), 0)
-    health = role == "server" and scenario in ("health", "health-reopen")
+    repeat = role == "server" and scenario in ("repeat", "repeat-reopen")
+    live = scenario == "live"
+    live_server = live_listener is not None
+    fresh_profile = live and version >= 17
+    lambda_desktop = live and version >= 18
+    lambda_layout = live and version >= 19
+    editing = live_server and version == 20 and state is not None and bool(state.edit_layouts)
+    phase = state.setup_phase if live and version >= 21 and state is not None else None
+    short_setup = live_server and state is not None and (state.short_setup or state.short_history)
+    restoring_history = version >= 22 and phase == "complete"
+    checkpoint = version >= 24 and restoring_history
+    if not short_setup or phase != "save":
+        allowed = [op for op in allowed if op not in VERSIONED]
+    if not editing:
+        allowed = [op for op in allowed if op not in RETIRE]
+    restored_layout = state.restored_layout if lambda_layout and state else None
+    if not (lambda_layout and live_server and (not restored_layout or editing)):
+        allowed = [op for op in allowed if op != LAYOUT_CREATE]
+    if short_setup or not (restored_layout and live_server):
+        allowed = [op for op in allowed if op != LAYOUT_READ]
+    require((not live and not live_server) or (live and role == ("server" if live_server else "desktop")),
+            "live renderer must start from the desktop")
+    session = live_server or (role == "server" and scenario in ("session", "session-reopen"))
+    if session or live:
+        family = "live" if live else "session"
+        _check_fixture(policy, family, scenario)
+        limits = policy[family]
+        members = limits.get("members")
+        session_members(members, live=live)
+        if live:
+            guest_bridge = {
+                "channels": ["surface:get", "surface:open-layout"], "method": "POST",
+                "path": "/api/bridge", "max_bytes": 256, "response_limit": 1024,
+                "missing": ["/state/desktop-surface.json", "/state/lambda-layout.json"],
+            } if lambda_desktop else None
+            if lambda_layout:
+                guest_bridge["channels"].append("surface:commit-layout")
+                guest_bridge["max_bytes"] = 4096
+                require(all(op in policy["operations"]["server"] for op in (LAYOUT_CREATE, LAYOUT_READ)),
+                        "missing layout operation")
+            reopen_clients = len(members) + 3 + int(version >= 24)
+            layout = {
+                "expected_version": 0, "max_bytes": 3072, "commits": 1,
+                "reopen": {"clients": reopen_clients, "waits": 2 * reopen_clients,
+                           "response_limit": 4096, "read_limit": 921600},
+            } if lambda_layout else None
+            require(limits.get("guest_bridge") == guest_bridge and
+                    json.dumps(limits.get("layout"), sort_keys=True) == json.dumps(layout, sort_keys=True),
+                    "invalid live guest bridge")
+            if version == 20:
+                edit = {"clients": 6, "waits": 12, "member": members[0], "expected_version": 1,
+                        "commits": 2, "name": "Plan", "stale_name": "Old!"}
+                require(limits.get("edit") == edit and type(limits["edit"]["expected_version"]) is int
+                        and all(op in policy["operations"]["server"] for op in RETIRE),
+                        "invalid live layout edit")
+            if version >= 21:
+                completion = {"clients": 4, "waits": 8, "member": members[0],
+                              "save": ["user:set", "setup:complete"], "read": ["user:get", "setup:get"],
+                              "name": "Ada", "read_limit": 32768, "max_bytes": 768,
+                              "request_limit": 256, "response_limit": 1024}
+                require(json.dumps(limits.get("completion"), sort_keys=True) == json.dumps(completion, sort_keys=True)
+                        and all(op in policy["operations"]["server"] for op in VERSIONED)
+                        and "edit" not in limits and not set(RETIRE).intersection(policy["operations"]["server"]),
+                        "invalid setup completion")
+            if version >= 22:
+                history = {
+                    "member": members[0], "save": ["conversations:load", "conversations:save"],
+                    "read": ["conversations:load"], "save_clients": 4, "read_clients": 3,
+                    "save_waits": 8, "read_waits": 6, "request_limit": 1024, "response_limit": 1024,
+                    "max_bytes": 768, "read_limit": 32505856, "drain_ms": 10000,
+                    "thread": {"id": "desk-1", "title": "A2E notebook", "messages": [],
+                               "createdAt": 1700000000000, "pinnedAt": 1700000000001},
+                }
+                require(json.dumps(limits.get("history"), sort_keys=True) == json.dumps(history, sort_keys=True)
+                        and all(op in policy["operations"]["server"] for op in (WRITE, READ, REGULAR)),
+                        "invalid conversation restart")
+            if version >= 23:
+                history_edit = {
+                    "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 1, "request_limit": 1024, "response_limit": 1024,
+                    "message": {"id": "note-1", "role": "user", "content": "Keep this note after restart."},
+                    "stale_content": "Replace this with a stale note.",
+                }
+                require(json.dumps(limits.get("history_edit"), sort_keys=True) == json.dumps(history_edit, sort_keys=True),
+                        "invalid conversation edit")
+            else:
+                require("history_edit" not in limits, "unsigned conversation edit")
+            if version >= 25:
+                draft = {
+                    "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 2, "thread_revision": 2, "mode": "receipt",
+                    "request_limit": 1024, "response_limit": 1024,
+                    "draft": {"text": "Keep this draft.", "attachments": []},
+                    "body_sha256": sha256(draft_request()).hexdigest(),
+                }
+                require(json.dumps(limits.get("history_draft"), sort_keys=True) == json.dumps(draft, sort_keys=True),
+                        "invalid conversation draft")
+            else:
+                require("history_draft" not in limits, "unsigned conversation draft")
+            if version >= 26:
+                clear = {
+                    "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+                    "request_limit": 1024, "response_limit": 1024, "drafts": {},
+                    "body_sha256": sha256(clear_request()).hexdigest(),
+                }
+                require(json.dumps(limits.get("history_clear"), sort_keys=True) == json.dumps(clear, sort_keys=True),
+                        "invalid draft clear")
+            else:
+                require("history_clear" not in limits, "unsigned draft clear")
+            if version == 27:
+                stale = {
+                    "save": ["conversations:save", "conversations:load"], "clients": 4, "waits": 8,
+                    "member": members[0], "base_revision": 3, "current_revision": 4, "thread_revision": 2,
+                    "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
+                    "body_sha256": sha256(checkpoint_exchange(revision=3)[0]).hexdigest(),
+                }
+                require(json.dumps(limits.get("history_stale"), sort_keys=True) == json.dumps(stale, sort_keys=True),
+                        "invalid stale draft")
+            else:
+                require("history_stale" not in limits, "unsigned stale draft")
+            if version >= 24:
+                revision = {24: 2, 25: 3, 26: 4, 27: 5}[version]
+                request_body, reply_body = checkpoint_exchange(revision=revision)
+                expected = {
+                    "channel": "conversations:save", "mode": "receipt", "revision": revision,
+                    "requests": 1,
+                    "request_limit": 1024, "response_limit": 1024,
+                    "body_sha256": sha256(request_body).hexdigest(), "reply_sha256": sha256(reply_body).hexdigest(),
+                }
+                require(json.dumps(limits.get("checkpoint"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+                        "invalid renderer checkpoint")
+            else:
+                require("checkpoint" not in limits, "unsigned renderer checkpoint")
+            bridge = ["setup:get", "user:get"] if fresh_profile else ["setup:get"]
+            profile_function = "antimatter__preferences__default_profile" if fresh_profile else None
+            require(limits.get("order") == "index-then-browser" and limits.get("bridge") == bridge
+                    and limits.get("profile_function") == profile_function and limits.get("ready") == "ready",
+                    "invalid live renderer contract")
+        require([name for name in members if not name.endswith(".ttf")] == policy.get("asset", {}).get("members")
+                and files and
+                set(files) == {"index.html", *members} and 0 < len(files["index.html"]) <= 2048 and
+                all(0 < len(files[name]) <= ASSET_LIMIT for name in members) and
+                sum(map(len, files.values())) <= 4 << 20, "invalid renderer session projection")
+        require(limits.get("total_bytes") == 4 << 20 and limits.get("service_limit") == 1024,
+                "wrong session size or service limit")
+        if session:
+            if editing:
+                members = [edit["member"]]
+            if short_setup:
+                members = [completion["member"]]
+            output.update(members=members, service_limit=limits["service_limit"])
+    asset = None
+    if role == "server" and scenario in ("asset", "asset-reopen"):
+        _check_fixture(policy, "asset", scenario)
+        require(files and len(files) == 1, "expected one renderer asset")
+        asset = next(iter(files))
+        require(asset in policy["asset"]["members"] and 0 < len(files[asset]) <= ASSET_LIMIT,
+                "missing signed renderer asset")
+        output["asset"] = asset
+    index = session or asset is not None or (role == "server" and scenario in ("index", "index-reopen"))
+    if not index:
+        allowed = [op for op in allowed if op != INDEX_READ]
+    health = index or repeat or (role == "server" and scenario in ("health", "health-reopen"))
     movie = health or (role == "server" and scenario in ("movie", "movie-reopen"))
     engine = movie or (role == "server" and scenario in ("engine", "engine-reopen"))
     relay = engine or (role == "server" and scenario in ("relay", "relay-reopen"))
-    reopen = role == "server" and scenario in REOPEN
+    reopen = role == "server" and (scenario in REOPEN or restored_layout is not None)
     settings = relay or reopen or (role == "server" and scenario == "settings")
     if not relay:
         allowed = [op for op in allowed if op != SEARCH]
@@ -560,7 +955,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     catalog = settings or (role == "server" and scenario in ("catalog", "catalog-seeded"))
     startup = catalog or (role == "server" and scenario == "startup")
     paired = role == "desktop" and scenario == "paired"
-    loopback = startup or paired or (role, scenario) in (("server", "listener"), ("desktop", "smoke"))
+    loopback = startup or paired or live or (role, scenario) in (("server", "listener"), ("desktop", "smoke"))
     if startup or paired:
         require(version >= 4 and
                 ("startup" if startup else "paired_server") in policy, "no signed startup or paired scenario")
@@ -573,12 +968,34 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
             require("net.wait" in allowed and "net.next_ready" in allowed, "missing signed wait operations")
             if health:
                 require(all(op in allowed for op in HEALTH_ONLY), "missing signed health operations")
-            limits = policy["health" if health else "movie"]
-            require(limits["local_limit"] == (288 if version == 11 else 256), "unexpected local limit")
+            limits = policy[scenario.removesuffix("-reopen")]
+            require(limits["local_limit"] == (288 if version >= 11 else 256), "unexpected local limit")
+            if index:
+                require(INDEX_READ in allowed and limits.get("cell_limit") == (32768 if session else 10240),
+                        "missing signed renderer index policy")
+                if session:
+                    output["cell_limit"] = limits["cell_limit"]
+                if session or asset is not None:
+                    require(limits.get("text_limit") == (9 << 20 if session else 6 << 20), "wrong asset text limit")
+                    output["text_limit"] = limits["text_limit"]
+                else:
+                    require(files and set(files) == {"index.html"} and 0 < len(files["index.html"]) <= 2048,
+                            "missing signed renderer index")
+            if repeat or index:
+                clients = 1 + len(limits["members"]) if session else 2 if repeat else 1
+                if lambda_desktop:
+                    clients += len(guest_bridge["channels"])
+                budgets = (3276800, 51200, 1920) if session else (327680, 10240, 192)
+                actual = tuple(limits.get(k) for k in ("step_limit", "call_limit", "clock_limit"))
+                require(limits.get("clients") == clients and
+                        limits.get("wait") == {"timeout_ms": 100, "count": 2 * clients, "ready": 1}
+                        and actual == budgets, f"unexpected {scenario} limits")
+                output["step_limit"] = limits["step_limit"]
             output.update(call_limit=limits["call_limit"], clock_limit=limits["clock_limit"])
         if reopen:
             require(state is not None, "missing original settings grant")
-            allowed = [op for op in allowed if op != WRITE]
+            if not editing and phase not in ("save", "history_save", *HISTORY_EDITS):
+                allowed = [op for op in allowed if op != WRITE]
     else:
         allowed = [op for op in allowed if op not in SETTINGS_ONLY]
     if catalog and not settings:
@@ -591,7 +1008,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
     if loopback:
         require(version >= 3,
                 "no signed loopback scenario")
-        if not reopen:
+        if not reopen and not live_server and restored_layout is None:
             private_loopback()
         output["network"] = "private-loopback"
     with ExitStack() as resources:
@@ -602,20 +1019,38 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "pattern adapter identity mismatch")
             pattern_fd = resources.enter_context(memory_file("a2e-pattern", helper))
         if role == "server":
-            if scenario == "occupied" or loopback:
+            if live_server:
+                require("net.listen" in allowed and live_listener.live, "missing live listener")
+                listener = live_listener
+                env["ANTIMATTER_PORT"] = str(listener.port)
+            elif scenario == "occupied" or loopback:
                 require("net.listen" in allowed, "no signed occupied port scenario")
                 reservation = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
                 reservation.bind(("127.0.0.1", 0))
                 if health:
-                    listener = HealthListener(reservation)
+                    listener = HealthListener(reservation, clients=2 if repeat else 1,
+                                              index=bytes(files[asset or "index.html"]) if index else None,
+                                              asset=asset, session={name: bytes(files[name]) for name in members}
+                                              if session else None)
                     resources.callback(listener.close)
                 elif loopback:
                     listener = Listener(reservation)
                 env["ANTIMATTER_PORT"] = str(reservation.getsockname()[1])
             controller = resources.enter_context(state or StateGrant(root, "fresh" if scenario == "occupied" else scenario))
+            if index:
+                default = guest_setup(command, report, root, env, index=True)
+                setup = (default["value"] + "\n").encode()
+                if fresh_profile:
+                    controller.prepare_index(setup, session=members, fresh_profile=True,
+                                             lambda_desktop=lambda_desktop, lambda_layout=lambda_layout)
+                elif session:
+                    controller.prepare_index(setup, session=members)
+                else:
+                    controller.prepare_index(setup, asset=asset)
+                output["setup"] = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
             env.update(ANTIMATTER_STATE_DIR="/state", ANTIMATTER_RENDERER_DIR="/renderer")
         else:
-            require(scenario in ("window", "smoke", "paired"), "expected desktop window, smoke or paired probe")
+            require(scenario in ("window", "smoke", "paired", "live"), "unexpected desktop probe")
             if loopback:
                 require(files and policy.get("smoke"), "no signed renderer smoke test")
                 if paired:
@@ -626,17 +1061,68 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     renderer = resources.enter_context(HostedServer(bundle, root, report, files, snapshot))
                 else:
                     output["setup"] = guest_setup(command, report, root, env)
-                    renderer = resources.enter_context(Renderer(files, json.loads(output["setup"]["value"])))
+                    setup = json.loads(output["setup"]["value"])
+                    if live:
+                        if __package__:
+                            from .probe_live import LiveRenderer
+                        else:
+                            from probe_live import LiveRenderer
+                        server_root = root / "live-server"
+                        if restored_layout is None:
+                            server_root.mkdir(mode=0o700)
+                        server_command = _server_command(command)
+
+                        def launch(listener):
+                            return _launch(bundle, server_root, receipt, report, "server", scenario,
+                                           server_command, snapshot, files, state, live_listener=listener)
+
+                        profile = None
+                        if fresh_profile:
+                            output["profile"] = guest_setup(command, report, root, env, profile=True)
+                            profile = output["profile"]["value"]
+                        renderer = resources.enter_context(
+                            LiveRenderer(files, setup, members, launch, profile=profile,
+                                         lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
+                                         restored_layout=restored_layout,
+                                         readback=state.readback if phase == "complete" else None,
+                                         history=restoring_history,
+                                         checkpoint_revision=revision if checkpoint else None,
+                                         layout_version=2 if restored_layout and version == 20 else 1))
+                    else:
+                        renderer = resources.enter_context(Renderer(files, setup))
                 allowed = [*allowed, "TIME_SLEEP"]
             process = resources.enter_context(webview(bundle, report, root, snapshot))
-            controller = Desktop(process, renderer.address, policy["smoke"]) if renderer else Desktop(process)
+            controller = (Desktop(process, renderer.address, policy["smoke"], history=restoring_history)
+                          if renderer else Desktop(process))
             command.extend([PROVIDER, renderer.address if renderer else ADDRESS, "--smoke"])
-        fd = resources.enter_context(memory_file("a2e-probe"))
-        channel = resources.enter_context(mmap.mmap(fd, 4096))
+        transfer = session or asset is not None
+        fd = resources.enter_context(memory_file("a2e-probe", asset=transfer))
+        channel = resources.enter_context(mmap.mmap(fd, ASSET_CHANNEL if transfer else 4096))
+        if session:
+            for i, name in enumerate(("index.html", *members)):
+                start = BULK + i * SESSION_NAME_BYTES
+                channel[start:start+len(name)] = name.encode("ascii")
+            channel[BULK + SESSION_CLIENTS * SESSION_NAME_BYTES] = 1 + len(members)
+        elif asset:
+            channel[BULK:BULK+len(asset)] = asset.encode("ascii")
         timed = version >= 2
         switch = "--loopback-probe-fd" if loopback else "--timed-probe-fd" if timed else "--probe-fd"
-        if movie:
-            width = "wide-" if version == 11 else ""
+        if session:
+            switch = ("--history-save-probe-fd" if phase == "history_save"
+                      else "--history-edit-probe-fd" if phase in HISTORY_EDITS
+                      else "--history-read-probe-fd" if phase == "history_read"
+                      else "--setup-save-probe-fd" if phase == "save" else "--setup-read-probe-fd" if phase == "read"
+                      else "--checkpoint-probe-fd" if checkpoint
+                      else "--layout-edit-probe-fd" if editing else "--layout-reopen-probe-fd" if restored_layout
+                      else "--layout-probe-fd" if lambda_layout
+                      else "--lambda-probe-fd" if lambda_desktop
+                      else "--live-probe-fd" if live_server else "--session-probe-fd")
+        elif index:
+            switch = "--asset-probe-fd" if asset else "--index-probe-fd"
+        elif repeat:
+            switch = "--repeat-probe-fd"
+        elif movie:
+            width = "wide-" if version >= 11 else ""
             family = "health" if health else "movie"
             switch = f"--{width}{family}-probe-fd"
         elif engine:
@@ -664,8 +1150,6 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     task.kill()
         if role == "server":
             output["locked"] = controller.locked
-        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
-            output["settings"] = controller.settings_evidence()
         if catalog and any(row["operation"] == "random.bytes" for row in events):
             steps, calls = struct.unpack_from("<II", channel, 1200)
             require(steps and calls, "missing pre-journal counters")
@@ -673,11 +1157,11 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
         if timed:
             count, reserved = struct.unpack_from("<II", channel, 1056)
             clock = role == "desktop" or loopback
-            limit = 128 if health else 96 if movie else 16
+            limit = 1920 if session else 192 if repeat or index else 128 if health else 96 if movie else 16
             require(not reserved and count <= limit and (not count or clock), "bad clock receipt")
             samples = list(struct.unpack_from(f"<{min(count, 16)}q", channel, 1064))
             if count > 16:
-                samples.extend(struct.unpack_from(f"<{count-16}q", channel, 1208))
+                samples.extend(struct.unpack_from(f"<{count-16}q", channel, ASSET_OFFSET if session else BULK))
             require(all(t >= 0 for t in samples) and samples == sorted(samples), "bad monotonic time")
             output["anpg"] = {"grants": ["edition_read"] + (["clock_read"] if clock else []),
                               "monotonic_ms": samples}
@@ -695,9 +1179,35 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "probe returned a different edition")
             output.update(status="returned", **{k: reply[k] for k in
                           ("steps", "calls", "globals", "patterns", "value", "stdout")})
+        # Diagnose a VM failure before asking an interrupted migration or
+        # event loop for its completion witness.
+        if settings and any(row["operation"] == (READ if reopen else WRITE) and not row["error"] for row in events):
+            output["settings"] = controller.settings_evidence()
+            if fresh_profile:
+                # Recheck file generations or absence under both locks.
+                output["user_json_absent"] = phase is None
+                if phase:
+                    output["preferences"] = controller.preferences_evidence()
+                    if controller.short_history or restoring_history:
+                        output["history"] = controller.history_evidence()
+                if lambda_desktop:
+                    output["surface_files_absent"] = guest_bridge["missing"]
+                if lambda_layout:
+                    output["layout"] = controller.layout_evidence()
         if health:
             require(listener.complete and output.get("blocked", {}).get("interop") == "net.wait",
-                    "incomplete health exchange or unexpected stop")
+                    "incomplete HTTP exchange or unexpected stop")
+        if repeat or index:
+            require(0 < output["steps"] <= output["step_limit"] and 0 < output["calls"] <= output["call_limit"],
+                    "HTTP probe exceeded execution limits")
+        if session:
+            cells, used = struct.unpack_from("<II", channel, 2592)
+            require(0 < cells <= output["cell_limit"] and 0 < used <= output["text_limit"],
+                    "invalid session memory accounting")
+            output.update(cells_used=cells, text_bytes=used)
+        if repeat:
+            replies = [event for event in events if event["operation"] == "net.send_some"]
+            require(len(replies) == 2 and replies[0] == replies[1], "missing or differing health responses")
     if paired:
         output["paired_server"] = renderer.receipt()
         if output.get("value") == 0:
@@ -707,6 +1217,15 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                     "missing paired desktop completion")
     elif renderer:
         output["renderer"] = renderer.receipt()
+        if live:
+            output["live_server"] = renderer.server
+            default = (output["setup"]["value"] + "\n").encode()
+            require(renderer.server["setup"] == dict(bytes=len(default), sha256=sha256(default).hexdigest()),
+                    "live server and setup bridge disagree")
+            require(output.get("value") == 0 and controller.window is None and controller.phase == "retry"
+                    and json.loads(controller.fields["payload_json"]) == policy["live"]["ready"]
+                    and events[-1]["operation"] == "webview.v1.close" and not events[-1]["error"],
+                    "missing live desktop completion")
         if output.get("value") == 0:
             require(output["renderer"]["setup_requests"] and "index.html" in output["renderer"]["files"]
                     and any(row["operation"] == "webview.v1.evaluate_function" for row in events),

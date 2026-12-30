@@ -25,17 +25,18 @@ class NilDataTests(unittest.TestCase):
                         "-fPIC", "-shared", src, "-o", library], check=True)
         cls.request = c.CDLL(str(library)).nil_data_request
         cls.request.argtypes = [Span, Span, Span, c.c_int64, c.c_void_p, c.c_uint32,
-                                c.POINTER(c.c_uint32), c.POINTER(Span), c.c_uint32, c.POINTER(c.c_uint32)]
+                                c.POINTER(c.c_uint32), c.POINTER(Span), c.c_uint32, c.POINTER(c.c_uint32), c.c_bool]
         cls.request.restype = c.c_int
 
-    def reply(self, op, source="", argument="", index=0, capacity=4096):
+    def reply(self, op, source="", argument="", index=0, capacity=4096, *, message_envelope=False):
         buffers = [c.create_string_buffer(text.encode()) for text in (op, source, argument)]
         spans = [Span(c.addressof(buf), len(buf) - 1) for buf in buffers]
         out = c.create_string_buffer(capacity + 1)
         out[capacity] = b"!"
         items = (Span * 16)()
         used, count = c.c_uint32(), c.c_uint32()
-        ok = self.request(*spans, index, out, capacity, c.byref(used), items, len(items), c.byref(count))
+        ok = self.request(*spans, index, out, capacity, c.byref(used), items, len(items),
+                          c.byref(count), message_envelope)
         self.assertEqual(out[capacity], b"!")
         if not ok:
             return None
@@ -46,6 +47,23 @@ class NilDataTests(unittest.TestCase):
             self.assertTrue(c.addressof(out) <= item.p <= item.p + item.n <= c.addressof(out) + used.value)
             values.append(c.string_at(item.p, item.n).decode())
         return values
+
+    def test_message_envelopes_allow_one_extra_level(self):
+        note = dict(id="note-1", role="user", content="Keep this note after restart.")
+        patch = dict(revision=1, threads=[dict(id="desk-1", messages=[note])])
+        for args in ([patch], [dict(patch, revision=2), "receipt"]):
+            body = dict(channel="conversations:save", args=args)
+            document = json.dumps(body, separators=(",", ":"))
+            canonical = json.dumps(body, separators=(",", ":"), sort_keys=True)
+            for op in ("from_json", "bounded_json:1024:from_json"):
+                self.assertIsNone(self.reply(op, document))
+                self.assertEqual(self.reply(op, document, message_envelope=True), ["", canonical])
+                self.assertIsNone(self.reply(op, "[" + document + "]", message_envelope=True))
+                self.assertIsNone(self.reply(op, document[:-1], message_envelope=True))
+                self.assertIsNone(self.reply(op, document, capacity=20, message_envelope=True))
+        self.assertIsNone(self.reply("from_json", "[" + "0," * 4095 + "0]", message_envelope=True))
+        self.assertIsNone(self.reply("from_json", json.dumps(dict.fromkeys(range(17))), message_envelope=True))
+        self.assertIsNone(self.reply("from_json", " " * 65535 + "{}", message_envelope=True))
 
     def test_flag_requires_the_exact_boolean_spelling(self):
         for flag in ("true", "false"):
@@ -59,6 +77,61 @@ class NilDataTests(unittest.TestCase):
         for source, count in (("[]", 0), ("{}", 0), ('[{},[0,1],true]', 3), ('{"b":[0,1],"a":{}}', 2)):
             self.assertEqual(self.reply("bounded_json:8388608:size", source), ["", str(count)])
         self.assertEqual(self.reply("size", '"item"'), ["expected array or object", ""])
+
+    def test_key_returns_decoded_top_level_names_in_sdk_order(self):
+        # Sort the decoded bytes, including control characters, quotes and the empty key.
+        source = r'{"z":{"a":false},"\\":1,"\u0061":2,"\n":3,"":4,"a0":5,"\"":6,"\/":7,"\u000b":8}'
+        names = ["", "\n", "\v", '"', "/", "\\", "a", "a0", "z"]
+        for index, name in enumerate(names):
+            with self.subTest(index=index):
+                self.assertEqual(self.reply("key", source, index=index), ["", name])
+        full = json.dumps({str(i): i for i in reversed(range(16))})
+        for index, name in enumerate(sorted(json.loads(full))):
+            self.assertEqual(self.reply("key", full, index=index), ["", name])
+
+    def test_key_distinguishes_wrong_shape_and_out_of_range(self):
+        for source in ("[]", "[{}]", "null", "false", "0", '"key"'):
+            self.assertEqual(self.reply("key", source, index=-1), ["expected object", ""])
+        for index in (-2**63, -1, 1, 2**32, 2**63-1):
+            self.assertEqual(self.reply("key", '{"":1}', index=index), ["object key index out of range", ""])
+        self.assertEqual(self.reply("key", "{}"), ["object key index out of range", ""])
+        self.assertIsNone(self.reply("key", "{}", capacity=10))
+
+    def test_key_checks_the_entire_object_and_keeps_the_existing_input_limits(self):
+        for bad in (r'{"a":1,"\u0061":2}', '{"a":1,"b":}', '{"a":1}x', '{"a":1,}',
+                    '{"a":0,"b":{"x":1,"x":2}}', r'{"a":1,"\u0000":0}', '{"é":1}',
+                    '{"a":1,"b":' + '[' * 6 + '0' + ']' * 6 + '}', json.dumps(dict.fromkeys(range(17)))):
+            with self.subTest(source=bad):
+                self.assertIsNone(self.reply("key", bad))
+        source = '{"x":"value"}'
+        self.assertIsNone(self.reply("key", source, argument="x"))
+        self.assertIsNone(self.reply("key", source, capacity=len(source)-1))
+        self.assertEqual(self.reply("key", source, capacity=len(source)), ["", "x"])
+        self.assertIsNone(self.reply("bounded_json:128:key", source))
+
+    def test_optional_at_selects_one_encoded_item_and_checks_the_whole_array(self):
+        body = '{"antimatter.lambda.views":"' + 'a' * 1800 + '"}'
+        args = '[' + body + ',0]'
+        for op in ("optional_at", "bounded_json:8388608:optional_at"):
+            with self.subTest(op=op):
+                self.assertEqual(self.reply(op, args), ["", body])
+                self.assertEqual(self.reply(op, args, index=1), ["", "0"])
+                self.assertEqual(self.reply(op, args, index=2), ["", ""])
+                self.assertEqual(self.reply(op, "[]", index=2**63-1), ["", ""])
+                self.assertEqual(self.reply(op, "[null]"), ["", "null"])
+                self.assertEqual(self.reply(op, '["",false,{"b":0,"a":[1]}]', index=2),
+                                 ["", '{"a":[1],"b":0}'])
+                self.assertEqual(self.reply(op, '[1]', index=-1), ["array index out of range", ""])
+                self.assertEqual(self.reply(op, '{}'), ["expected array", ""])
+                self.assertEqual(self.reply(op, '[0,' + '1,' * 128 + '2]', index=129), ["", "2"])
+                for bad in ('[1,]', '[1,{"x":1,"x":2}]', '[0]x', '[1,{}', '[1,01]'):
+                    self.assertIsNone(self.reply(op, bad))
+                self.assertIsNone(self.reply(op, args, capacity=100))
+                self.assertIsNone(self.reply(op, args, argument="ignored"))
+        self.assertEqual(self.reply("bounded_json:2:optional_at", "[0]"),
+                         ["source exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:6:optional_at", r'["\n"]'),
+                         ["JSON output exceeds the caller's JSON byte limit", ""])
 
     def test_array_items_returns_total_and_limited_prefix(self):
         op = "bounded_json:8388608:array_items"
@@ -76,6 +149,67 @@ class NilDataTests(unittest.TestCase):
         self.assertEqual(json.loads(self.reply("set", full, '["4",11]')[1])["4"], 11)
         self.assertIsNone(self.reply("set", "{}", '["abc",12]', capacity=9))
         self.assertEqual(self.reply("set", "{}", '["abc",12]', capacity=10), ["", '{"abc":12}'])
+
+    def test_bounded_conversation_edits(self):
+        prefix = "bounded_json:33554432:"
+        source = {"version": 1, "revision": 0, "threads": [], "activeThreadId": None,
+                  "pinned": [], "drafts": {"old": "stale"}}
+        patch = {"threads": [{"id": "desk-1", "title": "New Conversation", "messages": []}],
+                 "activeThreadId": "desk-1", "drafts": {}, "revision": 1}
+        expected = json.dumps(source | patch, sort_keys=True, separators=(",", ":"))
+        self.assertEqual(self.reply(prefix + "set_fields", json.dumps(source), json.dumps(patch)),
+                         ["", expected])
+        self.assertEqual(self.reply(prefix + "has", expected, "activeThreadId"), ["", "true"])
+        self.assertEqual(self.reply(prefix + "has", expected, "remoteDeletionRevision"), ["", "false"])
+        active = self.reply(prefix + "optional_get", expected, "activeThreadId")[1]
+        self.assertEqual(self.reply(prefix + "text", active), ["", "desk-1"])
+        self.assertEqual(self.reply(prefix + "text", "null"), ["expected text", ""])
+
+    def test_set_fields_merges_once_per_decoded_name(self):
+        for op in ("set_fields", "bounded_json:1024:set_fields"):
+            source = r'{"d":[1,2],"b":false,"a":{},"z":0}'
+            patch = r'{"c":null,"d":[],"\u0062":{"z":0,"a":1},"":true}'
+            self.assertEqual(self.reply(op, source, patch),
+                             ["", '{"":true,"a":{},"b":{"a":1,"z":0},"c":null,"d":[],"z":0}'])
+            self.assertEqual(self.reply(op, '{"z":1,"a":2}', "{}"), ["", '{"a":2,"z":1}'])
+            self.assertEqual(self.reply(op, "[]", "{}"), ["expected object", ""])
+            self.assertEqual(self.reply(op, "{}", "null"), ["expected object of replacement fields", ""])
+            for bad in (r'{"b":0,"\u0062":1}', '{"b":1,}', '{"b":0}x', '{"b":{"x":0,"x":1}}'):
+                self.assertIsNone(self.reply(op, source, bad))
+                self.assertIsNone(self.reply(op, bad, patch))
+            self.assertIsNone(self.reply(op, source, patch, index=1))
+
+    def test_erase_key_only_removes_the_top_level_member(self):
+        source = r'{"z":1,"\u0061":2,"\n":{"a":0}}'
+        for op in ("erase_key", "bounded_json:128:erase_key"):
+            self.assertEqual(self.reply(op, source, "\n"), ["", '{"a":2,"z":1}'])
+            self.assertEqual(self.reply(op, source, "a"), ["", r'{"\u000a":{"a":0},"z":1}'])
+            self.assertEqual(self.reply(op, source, "z"), ["", r'{"\u000a":{"a":0},"a":2}'])
+            self.assertEqual(self.reply(op, '{"":null}', ""), ["", "{}"])
+            self.assertEqual(self.reply(op, '{"z":0,"a":1}', "missing"), ["", '{"a":1,"z":0}'])
+            self.assertEqual(self.reply(op, "null", "a"), ["expected object", ""])
+            self.assertIsNone(self.reply(op, '{"a":0,"b":}', "a"))
+            self.assertIsNone(self.reply(op, '{"a":0,"a":1}', "a"))
+
+    def test_assignment_limits_and_diagnostics(self):
+        full = json.dumps(dict.fromkeys(range(16), 0))
+        self.assertEqual(json.loads(self.reply("set_fields", full, '{"4":1,"5":2}')[1]),
+                         json.loads(full) | {"4": 1, "5": 2})
+        self.assertIsNone(self.reply("set_fields", full, '{"4":1,"extra":2}'))
+        self.assertIsNone(self.reply("set_fields", "{}", '{"x":' + '[' * 6 + '0' + ']' * 6 + '}'))
+        self.assertIsNone(self.reply("set_fields", '{"x":0}', '{"x":[0]}', capacity=9))
+        # Each side consumes 2,048 nodes, including the object and its array.
+        source = json.dumps({"x": [0] * 2046}, separators=(",", ":"))
+        patch = json.dumps({"x": [1] * 2046}, separators=(",", ":"))
+        self.assertEqual(self.reply("set_fields", source, patch, capacity=16384), ["", patch])
+        self.assertIsNone(self.reply("set_fields", source, patch.replace("[", "[1,"), capacity=16384))
+        self.assertEqual(self.reply("bounded_json:7:set_fields", '{"a":1}', '{"b":2}'),
+                         ["JSON output exceeds the caller's JSON byte limit", ""])
+        self.assertEqual(self.reply("bounded_json:2:has", "{}", "x"),
+                         ["NILData result exceeds the caller's JSON byte limit", ""])
+        for pair, why in (("{}", "expected [key, value] pair"), ("[]", "set requires [key, value]"),
+                          ('["a",1,2]', "set requires [key, value]"), ("[0,1]", "expected text member name")):
+            self.assertEqual(self.reply("set", "{}", pair), [why, ""])
 
     def test_graphics_preferences(self):
         self.assertEqual(self.reply("to_json", ' { "x":false,"a":42}'), ["", '{"a":42,"x":false}'])

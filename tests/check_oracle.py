@@ -30,7 +30,7 @@ PATTERNS = [
     (VALIDATE, "(unclosed"),
     (VALIDATE, "a{1001}"),
 ]
-EXAMPLE_REVISION = "0123456789abcdef" * 4
+REVISION_HEX = "0123456789abcdef" * 4
 # The relay discovers the compiler with rooted paths. Preserve the SDK's
 # treatment of trailing separators and parents at the virtual root.
 ROOTED_PATHS = (
@@ -50,12 +50,12 @@ COMPONENT_PATHS = (
 )
 CASES = (
     ("server", None, [
-        (REVISION, EXAMPLE_REVISION),
+        (REVISION, REVISION_HEX),
         (REVISION, "0" * 64),
-        (REVISION, EXAMPLE_REVISION[:-1]),
-        (REVISION, EXAMPLE_REVISION + "0"),
-        (REVISION, "A" + EXAMPLE_REVISION[1:]),
-        (REVISION, EXAMPLE_REVISION[:-1] + "g"),
+        (REVISION, REVISION_HEX[:-1]),
+        (REVISION, REVISION_HEX + "0"),
+        (REVISION, "A" + REVISION_HEX[1:]),
+        (REVISION, REVISION_HEX[:-1] + "g"),
         (FIELD, "mounted", "true"),
         (FIELD, "label", '"a value"'),
         ("antimatter__setup__default_setup",),

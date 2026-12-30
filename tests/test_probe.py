@@ -544,6 +544,454 @@ class ProbeTests(unittest.TestCase):
             socket_open.assert_not_called()
             start.assert_not_called()
 
+    def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
+                      lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
+                      conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
+                      conversation_draft=False, clear_draft=False, stale_draft=False):
+        adapter = "" if live_fonts is None else "f" * 64
+        policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
+                                        catalog=True, settings=True, relay=True,
+                                        pattern=sha256(b"pattern").hexdigest(), engine=True,
+                                        movie=True, health=True, wide=True, repeat=True,
+                                        renderer_index=renderer_index, asset_members=asset_members,
+                                        renderer_session=renderer_session, live_fonts=live_fonts,
+                                        first_run_profile=lambda_desktop, lambda_desktop=lambda_desktop,
+                                        lambda_layout=lambda_layout, lambda_edit=lambda_edit,
+                                        setup_completion=setup_completion, conversation_restart=conversation_restart,
+                                        conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
+                                        conversation_draft=conversation_draft, clear_draft=clear_draft,
+                                        stale_draft=stale_draft)
+        return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
+                "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
+
+    def test_repeat_requires_v12_and_exact_budget_before_namespace(self):
+        for change in ({"clients": 1}, {"wait": reliquary.HEALTH_POLICY["wait"]},
+                       {"clock_limit": 193}, {"local_limit": 256}, {"call_limit": 10241},
+                       {"step_limit": 327681}, {"fixtures": []}, {"schema": "a2e.linux.probe.v11"}):
+            report = self.repeat_report()
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            else:
+                policy["repeat"] = dict(policy["repeat"], **change)
+            for scenario in ("repeat", "repeat-reopen"):
+                with self.subTest(change=change, scenario=scenario), \
+                        patch.object(probe, "private_loopback") as isolate, \
+                        patch.object(probe.subprocess, "Popen") as start:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot)
+                    isolate.assert_not_called()
+                    start.assert_not_called()
+
+    def test_v12_only_selects_repeat_switch_for_repeat(self):
+        for scenario, switch in (("movie", "--wide-movie-probe-fd"), ("health", "--wide-health-probe-fd"),
+                                 ("repeat", "--repeat-probe-fd"), ("repeat-reopen", "--repeat-probe-fd")):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe.subprocess, "Popen", side_effect=RuntimeError("intercepted")) as start:
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, self.repeat_report(),
+                                  "server", scenario, ["a2e-nil"], Mock(return_value=b"pattern"),
+                                  None, state=probe.StateGrant())
+                self.assertEqual(start.call_args.args[0][1], switch)
+
+    def test_index_requires_the_exact_renderer_projection_and_signed_limits_before_namespace(self):
+        page = {"index.html": b"HTML"}
+        cases = [(None, {}), ({}, {}), ({"index.html": b""}, {}), ({"index.html": b"x" * 2049}, {}),
+                 ({"other.html": b"HTML"}, {}), ({**page, "other.html": b"other"}, {})]
+        cases += [(page, change) for change in ({"clients": 2}, {"wait": reliquary.REPEAT_POLICY["wait"]},
+                  {"clock_limit": 193}, {"local_limit": 256}, {"call_limit": 10241}, {"step_limit": 327681},
+                  {"fixtures": []}, {"schema": "a2e.linux.probe.v12"}, {"operations": []})]
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True)
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            elif "operations" in change:
+                policy["operations"]["server"].remove("file.read_rooted_snapshot")
+            else:
+                policy["index"] = dict(policy["index"], **change)
+            for scenario in ("index", "index-reopen"):
+                with self.subTest(change=change, scenario=scenario, files=files), \
+                        patch.object(probe, "private_loopback") as isolate, \
+                        patch.object(probe.subprocess, "Popen") as start:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+                    start.assert_not_called()
+
+    def test_asset_requires_one_selected_projection_and_signed_limits(self):
+        name = "assets/main-abcdefgh.js"
+        good = {name: b"script"}
+        cases = [(None, {}), ({}, {}), ({"index.html": b"x"}, {}), ({"assets/other-abcdefgh.js": b"x"}, {}),
+                 ({**good, "index.html": b"x"}, {}), ({name: b"x" * 2097153}, {}), ({name: b""}, {}),
+                 (good, {"text_limit": 6291457}), (good, {"step_limit": 327681}), (good, {"fixtures": []})]
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True, asset_members=[name])
+            report["linux_probe"]["asset"].update(change)
+            for scenario in ("asset", "asset-reopen"):
+                with self.subTest(change=change, scenario=scenario), patch.object(probe, "private_loopback") as isolate:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+
+    def test_session_requires_the_signed_order_projection_and_limits_before_namespace(self):
+        names = ["assets/a-12345678.js", "assets/b-12345678.css"]
+        page = {"index.html": b"HTML", names[0]: b"JS", names[1]: b"CSS"}
+        cases = [(None, {}), ({"index.html": b"HTML"}, {}), ({**page, "other": b"x"}, {}),
+                 ({**page, names[0]: b""}, {}), ({**page, "index.html": b"x" * 2049}, {}),
+                 ({**page, names[0]: b"x" * (2 << 20), names[1]: b"x" * (2 << 20)}, {})]
+        cases.extend((page, change) for change in (
+            {"members": names[::-1]}, {"members": [names[0]] * 2}, {"members": []}, {"clients": 2},
+            {"fixtures": []}, {"wait": reliquary.REPEAT_POLICY["wait"]}, {"clock_limit": 1921},
+            {"service_limit": 1025}, {"text_limit": 9437185}, {"step_limit": 3276801},
+            {"cell_limit": 32769}, {"call_limit": 51201}, {"total_bytes": 4194305}))
+        for files, change in cases:
+            report = self.repeat_report(renderer_index=True, asset_members=names, renderer_session=True)
+            report["linux_probe"]["session"].update(change)
+            for scenario in ("session", "session-reopen"):
+                with self.subTest(change=change, scenario=scenario), patch.object(probe, "private_loopback") as isolate:
+                    with self.assertRaises(ValueError):
+                        probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                    "server", scenario, ["a2e-nil"], reliquary.snapshot, files)
+                    isolate.assert_not_called()
+
+    def test_live_requires_signed_desktop_and_complete_projection_before_namespace(self):
+        script, font = "assets/main-12345678.js", "assets/font-12345678.ttf"
+        page = {"index.html": b"HTML", script: b"JS", font: b"TTF"}
+        for change in ({"order": "any"}, {"ready": "done"}, {"bridge": ["desktop:get"]},
+                       {"fixtures": []}, {"members": [script]}, {"members": [script, font]},
+                       {"service_limit": 1025}, {"total_bytes": 4194305}, {"schema": "a2e.linux.probe.v15"},
+                       {"role": "server"}, {"files": {"index.html": b"HTML", script: b"JS"}}):
+            report = self.repeat_report(renderer_index=True, asset_members=[script], renderer_session=True,
+                                        live_fonts=[font])
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if "schema" in change:
+                policy.update(change)
+            elif not change.keys() & {"role", "files"}:
+                policy["live"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaises(ValueError):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, change.get("role", "desktop"),
+                                "live", ["a2e-nil"], reliquary.snapshot, change.get("files", page))
+                isolate.assert_not_called()
+
+    def test_profile_version_and_pure_function_must_agree_before_launch(self):
+        script = "assets/main-12345678.js"
+        page = {"index.html": b"HTML", script: b"JS"}
+        both = ["setup:get", "user:get"]
+        for version, bridge, function in ((16, both, reliquary.PROFILE_FUNCTION),
+                                          (17, ["setup:get"], reliquary.PROFILE_FUNCTION),
+                                          (17, both, "main"), (17, both, None),
+                                          (17, [*both, "user:save"], reliquary.PROFILE_FUNCTION)):
+            report = self.repeat_report(renderer_index=True, asset_members=[script],
+                                        renderer_session=True, live_fonts=[])
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            policy["schema"] = f"a2e.linux.probe.v{version}"
+            policy["live"].update(bridge=bridge, profile_function=function)
+            with self.subTest(version=version, bridge=bridge, function=function), \
+                    patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaises(ValueError):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
+                isolate.assert_not_called()
+
+    def test_guest_posts_require_the_exact_lambda_profile_before_launch(self):
+        script = "assets/main-12345678.js"
+        page = {"index.html": b"HTML", script: b"JS"}
+        for change in ({"method": "GET"}, {"path": "/"}, {"channels": ["surface:set"]},
+                       {"max_bytes": 257}, {"response_limit": 1025}, {"missing": []}, None, "v17"):
+            report = self.repeat_report(renderer_index=True, asset_members=[script],
+                                        renderer_session=True, live_fonts=[], lambda_desktop=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if change == "v17":
+                policy["schema"] = "a2e.linux.probe.v17"
+            elif change is None:
+                del policy["live"]["guest_bridge"]
+            else:
+                policy["live"]["guest_bridge"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid live guest bridge"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report,
+                                "desktop", "live", ["a2e-nil"], reliquary.snapshot, page)
+                isolate.assert_not_called()
+
+    def test_layout_requires_signed_save_and_restart_before_isolation(self):
+        name = "assets/main-12345678.js"
+        for change in ("read", "create", "reopen", "response_limit", "expected_version", "channels"):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            if change == "read":
+                policy["operations"]["server"].remove(probe.LAYOUT_READ)
+            elif change == "create":
+                policy["operations"]["server"].remove(probe.LAYOUT_CREATE)
+            elif change == "reopen":
+                del live["layout"]["reopen"]
+            elif change == "response_limit":
+                live["layout"]["reopen"]["response_limit"] += 1
+            elif change == "expected_version":
+                live["layout"]["expected_version"] = 1
+            else:
+                live["guest_bridge"]["channels"].reverse()
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "missing layout operation|invalid live guest bridge"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_layout_edit_requires_exact_limits_names_and_both_removal_operations(self):
+        name = "assets/main-12345678.js"
+        for change in (*probe.RETIRE, {"clients": 7}, {"waits": 10}, {"expected_version": True},
+                       {"commits": 1}, {"member": "index.html"}, {"name": "Test"}, {"stale_name": "Plan"}):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, lambda_edit=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if isinstance(change, str):
+                policy["operations"]["server"].remove(change)
+            else:
+                policy["live"]["edit"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid live layout edit"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_history_requires_exact_limits_and_storage_operations_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in (probe.WRITE, probe.READ, probe.REGULAR, {"read_clients": 3.0}, {"drain_ms": 9000},
+                       {"thread": {}}, {"save": ["conversations:save"]}, {"member": "index.html"}):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if isinstance(change, str):
+                policy["operations"]["server"].remove(change)
+            else:
+                policy["live"]["history"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid conversation restart"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_conversation_edit_refuses_modified_or_unversioned_requests_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"base_revision": 2}, {"waits": 8.0}, {"stale_content": ""},
+                       {"save": ["conversations:save"]}, {"message": {}}, None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if change is None:
+                policy["schema"] = "a2e.linux.probe.v22"
+            else:
+                policy["live"]["history_edit"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "conversation edit"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_stale_requires_the_exact_delayed_save_after_clear_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"base_revision": 4}, {"current_revision": 4.0}, {"thread_revision": 3},
+                       {"save": ["conversations:load", "conversations:save"]}, {"body_sha256": "a" * 64},
+                       "swap", "downgrade", "no-clear", None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, clear_draft=True, stale_draft=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            error = "stale draft"
+            if change is None:
+                del live["history_stale"]
+            elif change == "swap":
+                live["checkpoint"]["body_sha256"] = live["history_stale"]["body_sha256"]
+                error = "renderer checkpoint"
+            elif change == "downgrade":
+                policy["schema"] = "a2e.linux.probe.v26"
+            elif change == "no-clear":
+                del live["history_clear"]
+                error = "draft clear"
+            else:
+                live["history_stale"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_clear_requires_the_original_draft_and_two_identical_attempts_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"base_revision": 3.0}, {"thread_revision": 4}, {"mode": "full"},
+                       {"save": ["conversations:save"]}, {"body_sha256": "a" * 64},
+                       {"drafts": {"desk-1": {"text": "", "attachments": []}}},
+                       "swap", "downgrade", "no-draft", None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, clear_draft=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            error = "draft clear"
+            if change is None:
+                del live["history_clear"]
+            elif change == "swap":
+                live["checkpoint"]["body_sha256"] = live["history_clear"]["body_sha256"]
+                error = "renderer checkpoint"
+            elif change == "downgrade":
+                policy["schema"] = "a2e.linux.probe.v25"
+            elif change == "no-draft":
+                del live["history_draft"]
+                error = "conversation draft"
+            else:
+                live["history_clear"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_draft_requires_both_revisions_and_the_distinct_renderer_request_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"base_revision": 2.0}, {"thread_revision": 3}, {"mode": "full"},
+                       {"save": ["conversations:load", "conversations:save"]}, {"body_sha256": "a" * 64},
+                       {"draft": {"text": "Keep this draft.", "attachments": [1]}}, "swap", "downgrade", None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            if change is None:
+                del live["history_draft"]
+            elif change == "swap":
+                live["checkpoint"]["body_sha256"] = live["history_draft"]["body_sha256"]
+            elif change == "downgrade":
+                policy["schema"] = "a2e.linux.probe.v24"
+            else:
+                live["history_draft"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "renderer checkpoint" if change == "swap" else "conversation draft"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_checkpoint_requires_exact_wire_digests_and_a_single_reopened_slot_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in ({"requests": 2}, {"requests": True}, {"revision": 1}, {"mode": "full"},
+                       {"body_sha256": "a" * 64}, {"reply_sha256": "b" * 64}, {"request_limit": 1025},
+                       {"channel": "conversations:load"}, {"extra": 1}, None):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            live = report["linux_probe"]["live"]
+            if change is None:
+                del live["checkpoint"]
+            else:
+                live["checkpoint"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid renderer checkpoint"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_setup_requires_its_own_operations_and_request_order_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change in (*probe.VERSIONED, {"clients": 4.0}, {"waits": 10}, {"name": "Eve"},
+                       {"read": ["setup:get", "user:get"]}, {"save": ["setup:complete"]}, {"member": "index.html"}):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if isinstance(change, str):
+                policy["operations"]["server"].remove(change)
+            else:
+                policy["live"]["completion"].update(change)
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "invalid setup completion"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_session_projects_fixed_slots_without_adding_server_arguments(self):
+        names = ["assets/a-12345678.js", "assets/b-12345678.css"]
+        files = {names[1]: b"CSS", names[0]: b"JS", "index.html": b"HTML"}
+        report = self.repeat_report(renderer_index=True, asset_members=names, renderer_session=True)
+
+        def check(command, *, pass_fds, **kwargs):
+            fd, = pass_fds
+            self.assertEqual(command, ["a2e-nil", "--session-probe-fd", str(fd)])
+            self.assertEqual(os.fstat(fd).st_size, probe.ASSET_CHANNEL)
+            self.assertEqual(os.pread(fd, 1, 2588), bytes([3]))
+            for i, name in enumerate(["index.html", *names]):
+                self.assertEqual(os.pread(fd, 69, 1208 + i * 69), name.encode().ljust(69, bytes(1)))
+            raise RuntimeError("intercepted")
+
+        for scenario in ("session", "session-reopen"):
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe, "guest_setup", return_value={"value": "{}"}), \
+                    patch.object(probe.subprocess, "Popen", side_effect=check):
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, report, "server", scenario,
+                                  ["a2e-nil"], Mock(return_value=b"pattern"), files, state=probe.StateGrant())
+                controller = probe.StateGrant.return_value.__enter__.return_value
+                controller.prepare_index.assert_called_once_with(b"{}\n", session=names)
+
+    def test_v13_only_invokes_setup_and_selects_index_switch_for_index(self):
+        for scenario, switch in (("health", "--wide-health-probe-fd"), ("repeat", "--repeat-probe-fd"),
+                                 ("index", "--index-probe-fd"), ("index-reopen", "--index-probe-fd")):
+            files = {"index.html": b"HTML"} if scenario.startswith("index") else None
+            with self.subTest(scenario=scenario), TemporaryDirectory() as root, \
+                    patch.object(probe, "private_loopback"), patch.object(probe, "StateGrant"), \
+                    patch.object(probe, "guest_setup", return_value={"value": "{}"}) as setup, \
+                    patch.object(probe.subprocess, "Popen", side_effect=RuntimeError("intercepted")) as start:
+                with self.assertRaisesRegex(RuntimeError, "intercepted"):
+                    probe._launch(self.root, Path(root), {"sha256": "c" * 64}, self.repeat_report(renderer_index=True),
+                                  "server", scenario, ["a2e-nil"], Mock(return_value=b"pattern"),
+                                  files, state=probe.StateGrant())
+                self.assertEqual(start.call_args.args[0][1], switch)
+                if files:
+                    setup.assert_called_once()
+                    self.assertIs(setup.call_args.kwargs["index"], True)
+                    controller = probe.StateGrant.return_value.__enter__.return_value
+                    controller.prepare_index.assert_called_once_with(b"{}\n", asset=None)
+                else:
+                    setup.assert_not_called()
+
+    @patch.object(probe.select, "select", return_value=([1], [], []))
+    def test_delayed_close_requires_history_and_a_released_ready_script(self, _select):
+        io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 1\n"))
+        desktop = probe.Desktop(io, probe.ADDRESS, reliquary.SMOKE, history=True)
+        desktop.window = 1
+        for phase, released, payload in (("shown", True, '"ready"'), ("retry", False, '"ready"'),
+                                          ("retry", True, '"pending"')):
+            desktop.phase, desktop.released, desktop.fields = phase, released, {"payload_json": payload}
+            with self.assertRaisesRegex(ValueError, "ready WebView"):
+                desktop.request(DESKTOP[-1], "", 1, 0)
+        self.assertEqual(io.stdin.getvalue(), b"")
+        desktop.fields["payload_json"] = '"ready"'
+        self.assertEqual(desktop.request(DESKTOP[-1], "", 1, 0), (1, ""))
+        self.assertEqual(io.stdin.getvalue(), b"close_after_history\n")
+
     def test_desktop_rejects_host_paths_wrong_order_and_stale_window(self):
         io = SimpleNamespace(stdin=BytesIO(), stdout=BytesIO(b"ok 12\nok 46\nok 1\n"))
         desktop = probe.Desktop(io)

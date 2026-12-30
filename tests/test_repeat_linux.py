@@ -1,0 +1,1266 @@
+# Copyright (C) 2008 - 2026 Execute Software. All rights reserved.
+# SPDX-License-Identifier: MIT
+"""Linux HTTP control checks without a release or network access."""
+
+from copy import deepcopy
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import check_repeat
+import repeat_linux as linux
+
+
+def sample_layout(**changes):
+    view = dict(id="generated-λ", name="Desk", lattice=dict(name="Desk"), updatedAt=12345)
+    state = dict(version=1, views=[view], activeId=view["id"]) | changes
+    inner = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps({"antimatter.lambda.views": inner}, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class LinuxRendererTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = self.root / "share/antimatter/renderer/index.html"
+        self.source.parent.mkdir(parents=True)
+        self.index = b"<html>" + b"x" * 1500 + b"</html>"
+        self.source.write_bytes(self.index)
+        self.socket = self.enterContext(patch.object(linux.socket, "create_connection"))
+        self.client = self.socket.return_value.__enter__.return_value
+        self.client.getsockname.return_value = (linux.HOST, 54321)
+        self.head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(self.index)}\r\n\r\n".encode()
+
+    def test_first_run_posts_are_same_origin_and_read_only(self):
+        body = b'{"ok":true,"result":{"name":"","pronouns":"","about":"","updatedAt":0}}'
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+                b"Content-Length: 71\r\n\r\n")
+        for channel in ("user:set", "setup:complete", "user:get ", "other"):
+            with self.assertRaises(ValueError):
+                linux._bridge(45678, channel)
+        self.socket.assert_not_called()
+        self.client.recv.side_effect = [head, body, b""]
+        result = linux._bridge(45678, "user:get")
+        self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+        self.assertEqual(result["value"], dict(name="", pronouns="", about="", updatedAt=0))
+        payload = b'{"channel":"user:get","args":[]}'
+        self.client.sendall.assert_called_once_with(
+            b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+            b"Content-Type: application/json\r\nContent-Length: " + str(len(payload)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + payload)
+        for invalid in (head.replace(b"200", b"403") + body, head.replace(b"71", b"72") + body,
+                        head.replace(b"application/json", b"text/plain") + body,
+                        head + body.replace(b"true", b"null"), head + body.replace(b"true", b"1   "),
+                        head + body.replace(b"result", b"wrong!"), head + body + b" "):
+            self.client.recv.side_effect = [invalid, b""]
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                linux._bridge(45678, "user:get")
+
+    def test_completion_binds_saved_bytes_and_wall_clock_to_both_http_reads(self):
+        state = self.root / "state"
+        state.mkdir()
+        seed = b'{"assistant":{"name":"Atoma"},"completedAt":null,"showOnStartup":true}\n'
+        files = {"user": b'{"about":"","name":"Ada","pronouns":"","updatedAt":110}',
+                 "setup": b'{"assistant":{"name":"Atoma"},"completedAt":120,"showOnStartup":false}\n'}
+        records = {}
+        for kind, data in files.items():
+            path = state / (kind + ".json")
+            path.touch(mode=0o600)
+            path.write_bytes(data)
+            records[kind] = linux._preference(self.root, kind)
+            path.chmod(0o644)
+            with self.assertRaises(ValueError):
+                linux._preference(self.root, kind)
+            path.chmod(0o600)
+            for wrong in (data.rstrip() + (b"\n" if kind == "user" else b""), data + b" ", b"x" * 769):
+                path.write_bytes(wrong)
+                with self.assertRaises(ValueError):
+                    linux._preference(self.root, kind)
+            path.write_bytes(data)
+        check_repeat.check_preferences(records, seed)
+        guest = deepcopy(records)
+        for kind, stamp in (("user", "updatedAt"), ("setup", "completedAt")):
+            guest[kind]["value"][stamp] += 200
+            guest[kind]["sha256"] = sha256(files[kind].replace(b":1", b":3")).hexdigest()
+            for key in records[kind]:
+                bad = deepcopy(records)
+                bad[kind][key] = None
+                with self.subTest(kind=kind, key=key), self.assertRaises(ValueError):
+                    check_repeat.check_preferences(bad, seed)
+        check_repeat.check_preferences(guest, seed)
+        clock = self.enterContext(patch.object(linux.time, "time_ns"))
+        for step, channels in linux.COMPLETION.items():
+            for channel in channels:
+                kind = channel.split(":")[0]
+                body = b'{"ok":true,"result":' + files[kind].rstrip() + b'}'
+                head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n")
+                self.client.recv.side_effect = [head, body, b""]
+                clock.side_effect = [(100 if step == "setup_save" else 130) * 10**6, 140 * 10**6]
+                row = linux._preference_exchange(self.root, 45678, channel)
+                sent = self.client.sendall.call_args.args[0]
+                args = b'[{"name":"Ada"}]' if channel == "user:set" else b'[]'
+                self.assertTrue(sent.endswith(b'{"channel":"' + channel.encode() + b'","args":' + args + b'}'))
+                translated = check_repeat.timed_response(row, channel, records, guest)
+                self.assertEqual(translated["response_sha256"], sha256(head + body.replace(b":1", b":3")).hexdigest())
+                self.assertEqual(row["response_sha256"], sha256(head + body).hexdigest())
+                for change in (dict(header=row["header"].replace("json", "text")), dict(value={}),
+                               dict(body_sha256="wrong"), dict(response_sha256="wrong"), dict(end_ms=109),
+                               dict(start_ms=121 if step == "setup_save" else 109)):
+                    with self.subTest(change=change, channel=channel), self.assertRaises(ValueError):
+                        check_repeat.timed_response(row | change, channel, records, guest)
+                bad = deepcopy(guest)
+                bad[kind]["value"]["extra"] = 1
+                with self.assertRaises(ValueError):
+                    check_repeat.timed_response(row, channel, records, bad)
+
+    def test_conversation_checkpoint_binds_the_linux_save_and_load_to_one_private_file(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        lock = path.parent / "dimension-settings/settings.lock"
+        lock.parent.mkdir()
+        server = path.parent / ".server.lock"
+        for item in (server, lock):
+            item.touch(mode=0o600)
+            with self.assertRaises(ValueError):
+                linux._history_locks(self.root, os.getpid())
+            handle = self.enterContext(item.open("rb"))
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with self.assertRaises(ValueError):
+            linux._history_locks(self.root, os.getppid())
+        saved = (b'{"activeThreadId":"desk-1","drafts":{},"pinned":[],"revision":1,"threads":['
+                 b'{"createdAt":1700000000000,"id":"desk-1","messages":[],"pinnedAt":1700000000001,'
+                 b'"revision":1,"title":"A2E notebook"}],"version":1}')
+        empty = b'{"activeThreadId":null,"drafts":{},"pinned":[],"revision":0,"threads":[],"version":1}'
+        post = (b'{"channel":"conversations:save","args":[{"revision":0,"threads":[{"id":"desk-1",'
+                b'"title":"A2E notebook","messages":[],"createdAt":1700000000000,"pinnedAt":1700000000001}],'
+                b'"activeThreadId":"desk-1","pinned":[],"drafts":{}}]}')
+        load = b'{"channel":"conversations:load","args":[]}'
+
+        def exchange(payload, data, *, fresh=False, publish=False, touch=False):
+            body = b'{"ok":true,"result":' + data + b'}'
+            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n")
+
+            def respond():
+                if publish:
+                    path.touch(mode=0o600)
+                    path.write_bytes(saved)
+                if touch:
+                    os.utime(path, ns=(1, 1))
+                yield head + body
+                yield b""
+
+            self.client.recv.side_effect = respond()
+            row = linux._history_exchange(self.root, 45678, json.loads(payload)["channel"], os.getpid(), fresh=fresh)
+            self.assertEqual(self.client.sendall.call_args.args[0].split(b"\r\n\r\n")[1], payload)
+            self.assertEqual(row["body_sha256"], sha256(body).hexdigest())
+            self.assertEqual(row["value"], json.loads(data))
+            return row
+
+        exchange(load, empty, fresh=True)
+        with self.assertRaises(ValueError):
+            exchange(load, empty, fresh=True, publish=True)
+        path.unlink()
+        written = exchange(post, saved, publish=True)
+        self.assertEqual(written["response_sha256"], exchange(load, saved)["response_sha256"])
+        record = linux._history(self.root)
+        check_repeat.check_history(record)
+        for field in record:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                check_repeat.check_history(record | {field: None})
+        for payload, data, options in ((post, saved, {}), (load, empty, dict(fresh=True)), (load, empty, {}),
+                                       (load, saved + b" ", {}), (load, saved, dict(touch=True))):
+            with self.subTest(payload=payload, data=data, options=options), self.assertRaises(ValueError):
+                exchange(payload, data, **options)
+        path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
+        path.chmod(0o600)
+        link = path.with_suffix(".other")
+        link.hardlink_to(path)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
+        link.unlink()
+        for wrong in (empty, saved + b"\n", saved.replace(b'"revision":1', b'"revision":true'), b"x" * 769):
+            path.write_bytes(wrong)
+            with self.assertRaises(ValueError):
+                linux._history(self.root)
+        path.rename(link)
+        path.symlink_to(link)
+        with self.assertRaises(ValueError):
+            linux._history(self.root)
+
+    def test_conversation_edit_replaces_once_and_stale_save_cannot_republish(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.SAVED_HISTORY))
+        expected = linux.preference_bytes(linux.EDITED_HISTORY)
+        self.assertEqual(sha256(expected).hexdigest(),
+                         "5fc159b3c629afbab11a3b1cffeeaccec473d56c28eddcbea5de7b242f3bf7db")
+        body = linux.preference_body(linux.EDITED_HISTORY)
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(stale, *, replace):
+            def publish(port, target, request, limit):
+                self.assertEqual((port, target, limit), (45678, "/api/bridge", 1024))
+                content = "Replace this with a stale note." if stale else "Keep this note after restart."
+                self.assertTrue(request.endswith(
+                    b'{"channel":"conversations:save","args":[{"revision":1,"threads":[{"id":"desk-1",'
+                    b'"title":"A2E notebook","messages":[{"id":"note-1","role":"user","content":"'
+                    + content.encode() + b'"}],"createdAt":1700000000000,"pinnedAt":1700000000001,"revision":1}]}]}'))
+                if replace:
+                    fresh = path.with_suffix(".new")
+                    fresh.touch(mode=0o600)
+                    fresh.write_bytes(expected)
+                    fresh.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, body, b"headers" + body
+
+            with patch.object(linux, "_request", side_effect=publish):
+                return linux._history_exchange(self.root, 45678, "conversations:save", os.getpid(),
+                                               edited=True, stale=stale)
+
+        with self.assertRaises(ValueError):
+            exchange(True, replace=False)
+        success = exchange(False, replace=True)
+        rejected = exchange(True, replace=False)
+        self.assertEqual(success["response_sha256"], rejected["response_sha256"])
+        self.assertNotEqual(success["request_sha256"], rejected["request_sha256"])
+        record = linux._history(self.root, edited=True)
+        check_repeat.check_history(record, edited=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record)
+        with self.assertRaises(ValueError):
+            exchange(False, replace=True)
+        with self.assertRaisesRegex(ValueError, "stale save changed"):
+            exchange(True, replace=True)  # Even identical bytes in another inode are a second publication.
+
+    def test_renderer_checkpoint_uses_the_compact_reply_and_never_rewrites_the_file(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        data = linux.preference_bytes(linux.EDITED_HISTORY)
+        path.write_bytes(data)
+        locks = self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+        expected = linux.CHECKPOINT_REPLY
+
+        def exchange(reply=expected, *, mutate=None):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                post = request.partition(b"\r\n\r\n")[2]
+                self.assertEqual(len(post), 316)
+                self.assertEqual(sha256(post).hexdigest(),
+                                 "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
+                if mutate:
+                    mutate()
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._renderer_checkpoint(self.root, 45678, os.getpid())
+
+        result = exchange()
+        self.assertEqual((result["channel"], result["body_bytes"]), ("conversations:save", 99))
+        self.assertEqual(result["value"], dict(revision=2, threads=[dict(id="desk-1", revision=2, title="A2E notebook")]))
+        for wrong in (linux.preference_body(linux.EDITED_HISTORY), expected + b" ", expected.replace(b":2", b":1")):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                exchange(wrong)
+
+        def republish():
+            replacement = path.with_suffix(".new")
+            replacement.touch(mode=0o600)
+            replacement.write_bytes(data)
+            replacement.replace(path)
+
+        for mutate in (republish, lambda: os.utime(path, ns=(1, 1))):
+            with self.assertRaises(ValueError):
+                exchange(mutate=mutate)
+        locks.side_effect = [[(1, 2), (1, 3)], [(1, 2), (1, 4)]]
+        with self.assertRaises(ValueError):
+            exchange()
+
+    def test_draft_save_replaces_the_note_once_and_browser_checkpoint_preserves_it(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.EDITED_HISTORY))
+        os.utime(path, ns=(1, 1))
+        data = linux.preference_bytes(linux.DRAFT_HISTORY)
+        self.assertEqual(sha256(data).hexdigest(), "5d38f513a48caf3e30b0d5c64cfa65ac81690493f165bd03e9fc4b7c20f81293")
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(*, publish=False, replace=False, reply=linux.DRAFT_REPLY):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                body = request.partition(b"\r\n\r\n")[2]
+                expected = ("0a21facf16f14157f0fc369bb95ee5e0384792fb8750740f0bcb6bc4abfb517c" if publish else
+                            "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+                self.assertEqual((len(body), sha256(body).hexdigest()), (369, expected))
+                if replace:
+                    staged = path.with_suffix(".new")
+                    staged.touch(mode=0o600)
+                    staged.write_bytes(data)
+                    staged.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._compact_save(self.root, 45678, os.getpid(), draft=True, publish=publish)
+
+        with self.assertRaises(ValueError):
+            exchange(publish=True)
+        scripted = exchange(publish=True, replace=True)
+        restored = exchange()
+        self.assertEqual(scripted["response_sha256"], restored["response_sha256"])
+        self.assertNotEqual(scripted["request_sha256"], restored["request_sha256"])
+        self.assertEqual(restored["value"], dict(revision=3, threads=[dict(id="desk-1", revision=2,
+                                                                          title="A2E notebook")]))
+        record = linux._history(self.root, draft=True)
+        check_repeat.check_history(record, draft=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record, edited=True)
+        for reply in (linux.CHECKPOINT_REPLY, linux.DRAFT_REPLY.replace(b":2", b":3"), linux.preference_body(record["value"])):
+            with self.assertRaises(ValueError):
+                exchange(reply=reply)
+        with self.assertRaises(ValueError):
+            exchange(replace=True)
+
+    def test_clear_replays_the_same_post_twice_then_checkpoints_at_revision_four(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.DRAFT_HISTORY))
+        os.utime(path, ns=(1, 1))
+        data = linux.preference_bytes(linux.CLEARED_HISTORY)
+        self.assertEqual(sha256(data).hexdigest(), "0703cde2cfc5cd7d71f8d5119feaf91bff83f8d9811b1180c0a198363005573b")
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(*, publish=False, duplicate=False, replace=False, reply=linux.CLEAR_REPLY):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                body = request.partition(b"\r\n\r\n")[2]
+                expected = ("433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f" if publish or duplicate
+                            else "b0ad2fea077d6c3167a859e617bab92048e63ff1cca96027768815874232a665")
+                self.assertEqual((len(body), sha256(body).hexdigest()), (316, expected))
+                if replace:
+                    staged = path.with_suffix(".new")
+                    staged.touch(mode=0o600)
+                    staged.write_bytes(data)
+                    staged.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._compact_save(self.root, 45678, os.getpid(), draft=True, cleared=True,
+                                           publish=publish, duplicate=duplicate)
+
+        with self.assertRaises(ValueError):
+            exchange(duplicate=True)
+        with self.assertRaises(ValueError):
+            exchange(publish=True)
+        first = exchange(publish=True, replace=True)
+        self.assertEqual(exchange(duplicate=True), first)
+        checkpoint = exchange()
+        self.assertNotEqual(checkpoint["request_sha256"], first["request_sha256"])
+        self.assertEqual(first["body_sha256"], "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+        self.assertEqual(checkpoint["body_sha256"], first["body_sha256"])
+        record = linux._history(self.root, cleared=True)
+        check_repeat.check_history(record, cleared=True)
+        for wrong in (linux.DRAFT_REPLY, linux.CLEAR_REPLY.replace(b":2", b":4"), linux.preference_body(record["value"])):
+            with self.assertRaises(ValueError):
+                exchange(duplicate=True, reply=wrong)
+        with self.assertRaises(ValueError):
+            exchange(duplicate=True, replace=True)
+        with self.assertRaises(ValueError):
+            exchange(replace=True)
+
+    def test_known_bug_replays_old_draft_against_cleared_file_then_checkpoints_revision_five(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.CLEARED_HISTORY))
+        os.utime(path, ns=(1, 1))
+        data = linux.preference_bytes(linux.STALE_HISTORY)
+        self.assertEqual(sha256(data).hexdigest(), "eaedb5d3c649e5f18deed3804301cabf81b77a69d841dcc363d3439a326846ed")
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def exchange(*, publish=False, replace=False, reply=linux.STALE_REPLY):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                body = request.partition(b"\r\n\r\n")[2]
+                expected = ("ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3" if publish else
+                            "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")
+                self.assertEqual((len(body), sha256(body).hexdigest()), (369, expected))
+                if replace:
+                    staged = path.with_suffix(".new")
+                    staged.touch(mode=0o600)
+                    staged.write_bytes(data)
+                    staged.replace(path)
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                return linux._compact_save(self.root, 45678, os.getpid(), draft=True, cleared=True,
+                                           stale_draft=True, publish=publish)
+
+        with self.assertRaises(ValueError):
+            exchange(publish=True)
+        replay = exchange(publish=True, replace=True)
+        checkpoint = exchange()
+        self.assertNotEqual(checkpoint["request_sha256"], replay["request_sha256"])
+        self.assertEqual(replay["body_sha256"], "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c")
+        self.assertEqual(checkpoint["body_sha256"], replay["body_sha256"])
+        record = linux._history(self.root, stale_draft=True)
+        check_repeat.check_history(record, stale_draft=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record, draft=True)
+        for wrong in (linux.DRAFT_REPLY, linux.CLEAR_REPLY, linux.STALE_REPLY.replace(b":2", b":5"),
+                      linux.preference_body(record["value"])):
+            with self.assertRaises(ValueError):
+                exchange(reply=wrong)
+        with self.assertRaises(ValueError):
+            exchange(publish=True, replace=True)
+        with self.assertRaises(ValueError):
+            exchange(replace=True)
+
+    def test_renderer_checkpoint_requires_one_post_after_layout_reopen(self):
+        asset = "assets/main-9s5300I9.js"
+        surface, opened = linux.SURFACE_BODIES
+        save = linux.CHECKPOINT
+        for valid in ([asset, surface, opened, save], [surface, opened, save, asset]):
+            self.assertEqual(linux._static_members(valid, renderer_checkpoint=True), [asset])
+            with self.assertRaises(ValueError):
+                linux._static_members(valid)
+        for bad in ([surface, asset, opened], [asset, surface, save, opened], [surface, opened, save, asset, save]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                linux._static_members(bad, renderer_checkpoint=True)
+
+    def test_preference_publication_requires_the_initial_snapshot_and_a_new_revision(self):
+        seed = b'{"showOnStartup":true}\n'
+        prefs = dict(setup=dict(bytes=40, sha256="hash", modified_ms=235, value=dict(completedAt=234)))
+        root = dict(operation="file.inspect_rooted_directory", value="123:4", path="/state", error="")
+        actual = [{}, {}, dict(modified_ms=100), {}, {}, {}, dict(revision="a"*64), dict(revision="b"*64)]
+
+        def build(rows):
+            return check_repeat.preference_events("setup:complete", prefs, seed, root, rows)
+
+        rows = build(actual)
+        self.assertEqual(rows[2]["sha256"], sha256(seed).hexdigest())
+        self.assertEqual(rows[2]["modified_ms"], rows[6]["modified_ms"])
+        self.assertEqual(rows[3], dict(operation="std_time.now", value=234, error=""))
+        self.assertEqual(rows[6]["revision"], rows[7]["previous_revision"])
+        self.assertEqual(rows[6]["sha256"], rows[7]["previous_sha256"])
+        self.assertEqual(rows[7]["sha256"], "hash")
+        for i, change in ((2, dict(modified_ms=False)), (6, dict(revision="g"*64)),
+                          (7, dict(revision="a"*64)), (7, dict(revision="b"*63))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build(rows[:i] + [rows[i] | change] + rows[i+1:])
+
+    def test_surface_posts_have_canonical_http_and_complete_response_digests(self):
+        for channel, body in (("surface:get", b'{"ok":true,"result":"lambda"}'),
+                              ("surface:open-layout", b'{"ok":true,"result":{"version":0,"values":{}}}')):
+            request = ('{"channel":"' + channel + '","args":[]}').encode()
+            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n")
+            self.client.recv.side_effect = [head, body[:12], body[12:], b""]
+            result = linux._surface_exchange(45678, channel)
+            self.assertEqual(result["channel"], channel)
+            self.assertEqual(result["response_sha256"], sha256(head + body).hexdigest())
+            self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+            self.assertEqual(self.client.sendall.call_args.args[0],
+                             b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+                             b"Content-Type: application/json\r\nContent-Length: " + str(len(request)).encode()
+                             + b"\r\nConnection: close\r\n\r\n" + request)
+            for invalid in (head + body.replace(b"true", b"null"), head.replace(b"200", b"403") + body,
+                            head.replace(b"application/json", b"text/plain") + body, head + body + b" ",
+                            head + body[:-1], b"x" * 1025):
+                self.client.recv.side_effect = [invalid, b""]
+                with self.subTest(channel=channel, invalid=invalid[:80]), self.assertRaises(ValueError):
+                    linux._surface_exchange(45678, channel)
+        with self.assertRaises(ValueError):
+            linux._surface_exchange(45678, "surface:set")
+        with self.assertRaises(ValueError):
+            linux._bridge(45678, "surface:get")
+
+    def test_first_layout_binds_utf8_values_to_one_commit_path_and_versioned_settings(self):
+        data = '{"antimatter.lambda.views":"λ"}'.encode()
+        payload = b'{"channel":"surface:commit-layout","args":[' + data + b',0]}'
+        request = (b"POST /api/bridge HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nOrigin: http://127.0.0.1:45678\r\n"
+                   b"Content-Type: application/json\r\nContent-Length: 79\r\nConnection: close\r\n\r\n" + payload)
+        row = dict(operation="net.received", value=request.decode())
+        self.assertEqual(check_repeat.received_layout([row]), data)
+        self.assertEqual(linux.layout_evidence(data), dict(
+            version=1, mode=0o600, bytes=32,
+            sha256="2bfc3609dc53a3e5b4164d20d5730027a11602079baa73b142081269f1a9624a",
+            path="/state/dimension-settings/layout-aab9c840ef3ec507258979ebb610783a3f78daf5053bf9d4695f5decb3c3c440.json"))
+        self.assertEqual(linux.layout_store(), check_repeat.MIGRATION_STORE)
+        self.assertEqual(sha256(linux.layout_store(data)).hexdigest(),
+                         "5863a9892eb8d5bb2c529187e2dd10b011c34b2fa5176dcec2cd220e3a01f81b")
+        self.assertEqual(len(linux.layout_store(data)), 332)
+        for invalid in ([], [row, row]):
+            with self.assertRaises(ValueError):
+                check_repeat.received_layout(invalid)
+        for changed in (payload + b" ", payload.replace(b",0]", b",false]"), payload.replace(b",0]", b",1]"),
+                        payload.replace(data, b'{"antimatter.lambda.views":{}}'), payload.replace(data, b'{}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"' + b"x" * 3072 + b'"}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"x","antimatter.lambda.views":"x"}'),
+                        payload.replace(data, b'{"antimatter.lambda.views":"x","other":"x"}'),
+                        payload.replace(b'"args"', b'"other":1,"args"')):
+            with self.subTest(payload=changed[:100]), self.assertRaises(ValueError):
+                check_repeat.received_layout([dict(row, value=request.replace(payload, changed).decode())])
+
+        body = b'{"ok":true,"result":1}'
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n"
+        self.client.recv.side_effect = [head + body, b""]
+        result = linux._surface_exchange(45678, "surface:commit-layout", layout=data)
+        self.client.sendall.assert_called_once_with(request)
+        self.assertEqual(result["value"], 1)
+        for changed in (body.replace(b"1", b"0"), body.replace(b"1", b"2")):
+            self.client.recv.side_effect = [head + changed, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, "surface:commit-layout", layout=data)
+
+    def test_edit_and_conflict_are_distinct_version_one_requests_with_exact_replies(self):
+        data = sample_layout()
+        for stale, name, reply, value in ((False, b"Plan", linux.EDITED, 2), (True, b"Old!", linux.CONFLICT, None)):
+            change = linux.edited_layout(data, stale=stale)
+            self.assertEqual(change, data.replace(b"Desk", name, 1))
+            body = b'{"channel":"surface:commit-layout","args":[' + change + b',1]}'
+
+            def exchange(result):
+                head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(result)).encode() + b"\r\n\r\n")
+                self.client.recv.side_effect = [head, result, b""]
+                return linux._surface_exchange(45678, linux.COMMIT, layout=change, version=2, stale=stale)
+
+            self.assertEqual(exchange(reply)["value"], value)
+            request = self.client.sendall.call_args.args[0]
+            self.assertEqual(request.partition(b"\r\n\r\n")[-1], body)
+            self.assertIn(b"Content-Length: " + str(len(body)).encode() + b"\r\n", request)
+            for wrong in (linux.COMMITTED, linux.EDITED if stale else linux.CONFLICT, b'{"ok":true,"result":false}'):
+                with self.subTest(stale=stale, wrong=wrong), self.assertRaises(ValueError):
+                    exchange(wrong)
+        for invalid in (sample_layout(version=True), sample_layout(views=[]), sample_layout(views=[None]),
+                        sample_layout(activeId="other"), sample_layout(views=[{}, {}]), data.replace(b"Desk", b"Plan"),
+                        data.replace(b"12345", b"12345 "), data.replace(b"12345", b'null,\\"updatedAt\\":12345')):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                linux.edited_layout(invalid)
+
+    def test_restart_verifies_both_settings_checksums_and_never_rewrites_the_store(self):
+        policy = check_repeat.reliquary.SETTINGS_POLICY
+        data = b'{"antimatter.lambda.views":"{}"}'
+        store = linux.layout_store(data)
+        digest = sha256(store).hexdigest()
+        path = policy["path"]
+        events = [dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
+                  dict(operation="file.read_regular_bytes", path=path, bytes=332, limit=262144, sha256=digest, error=""),
+                  dict(operation="checksum.sha256_hex", bytes=268, value=sha256(store[:-64]).hexdigest(), error=""),
+                  dict(operation="checksum.sha256_hex", bytes=332, value=digest, error="")]
+        settings = dict(checksum_verified=True, lock_held=True, private=True, published_bytes=332, published_sha256=digest)
+
+        def verify(rows):
+            check_repeat.check_settings(dict(locked=True, settings=settings, services=rows), "live", policy,
+                                        layout=data, reopen=True)
+
+        verify(events)
+        for invalid in (events[:-1], [events[0], events[1], events[3], events[2]],
+                        [*events[:2], dict(events[2], value=digest), events[3]],
+                        [*events, dict(operation="file.write_bytes_durable", path=path)]):
+            with self.assertRaises(ValueError):
+                verify(invalid)
+
+    def test_second_restart_reacquires_the_lock_and_validates_the_edited_store_before_http(self):
+        policy = check_repeat.reliquary.SETTINGS_POLICY
+        data = linux.edited_layout(sample_layout())
+        store = linux.layout_store(data, 2)
+        digest = sha256(store).hexdigest()
+        path = policy["path"]
+        held = dict(operation="file.file_lock_is_held", handle=7, value=1, error="")
+        events = [dict(operation="file.acquire_file_lock", path="/state/dimension-settings/settings.lock",
+                       value=7, error=""),
+                  dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
+                  dict(operation="file.read_regular_bytes", path=path, bytes=332, limit=262144, sha256=digest, error=""),
+                  check_repeat.digest_event(store[:-64]), check_repeat.digest_event(store),
+                  *([held] * 5), check_repeat.digest_event(b"/state"), check_repeat.digest_event(b"/state"),
+                  dict(operation="net.wait")]
+        settings = dict(checksum_verified=True, lock_held=True, private=True, published_bytes=332, published_sha256=digest)
+
+        def verify(rows):
+            check_repeat.check_settings(dict(locked=True, settings=settings, services=rows), "live", policy,
+                                        layout=data, reopen=True, version=2)
+
+        verify(events)
+        for i in range(len(events)):
+            with self.subTest(removed=i), self.assertRaises(ValueError):
+                verify(events[:i] + events[i+1:])
+        for i, change in ((0, dict(value=8)), (9, dict(handle=6)), (10, dict(bytes=7)), (11, dict(value=digest))):
+            with self.subTest(changed=i), self.assertRaises(ValueError):
+                verify([*events[:i], events[i] | change, *events[i+1:]])
+
+    def test_restart_requires_version_one_with_exact_original_layout_bytes(self):
+        data = b'{"antimatter.lambda.views":"' + b"x" * 1800 + b'"}'
+        body = b'{"ok":true,"result":{"version":1,"values":' + data + b'}}'
+        head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(body)).encode() + b"\r\n\r\n")
+        self.client.recv.side_effect = [head, body, b""]
+        result = linux._surface_exchange(45678, "surface:open-layout", layout=data, reopen=True)
+        self.assertEqual(result["body_sha256"], sha256(body).hexdigest())
+        self.assertTrue(self.client.sendall.call_args.args[0].endswith(b'{"channel":"surface:open-layout","args":[]}'))
+        for changed in (body.replace(b"1", b"0"), body.replace(b"x", b"y"), body[:-1], body + b" "):
+            self.client.recv.side_effect = [head + changed, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, "surface:open-layout", layout=data, reopen=True)
+        for name, options in (("surface:open-layout", {}), ("surface:commit-layout", {}),
+                              ("surface:commit-layout", dict(reopen=True, layout=data))):
+            self.client.recv.side_effect = [head + body, b""]
+            with self.assertRaises(ValueError):
+                linux._surface_exchange(45678, name, **options)
+
+    def test_renderer_reads_exact_body_and_eof(self):
+        self.client.recv.side_effect = [self.head, self.index[:1024], self.index[1024:], b""]
+        result = linux._exchange(45678, index=self.index)
+        self.client.sendall.assert_called_once_with(
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nConnection: close\r\n\r\n")
+        self.assertEqual(result["response_sha256"], sha256(self.head + self.index).hexdigest())
+        self.assertEqual(result["body_sha256"], sha256(self.index).hexdigest())
+        self.assertEqual(self.client.recv.call_count, 4)
+
+    def test_renderer_rejects_changed_status_framing_body_and_oversize(self):
+        for head, body in (
+                (self.head.replace(b"200", b"404"), self.index),
+                (self.head.replace(b"1513", b"1514"), self.index),
+                (self.head[:-2] + b"Transfer-Encoding: chunked\r\n\r\n", self.index),
+                (self.head, self.index[:-1] + b"!"),
+                (self.head, b"x" * (2817 - len(self.head)))):
+            self.client.recv.side_effect = [head + body, b""]
+            with self.subTest(head=head, size=len(body)), self.assertRaises(ValueError):
+                linux._exchange(45678, index=self.index)
+
+    def test_health_keeps_original_size_limit(self):
+        self.client.recv.side_effect = [b"x" * 1025]
+        with self.assertRaisesRegex(ValueError, "1024"):
+            linux._exchange(45678)
+        self.client.sendall.assert_called_once_with(
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nConnection: close\r\n\r\n")
+
+    def test_fixed_mtime_only_on_private_copy_and_detect_replacement(self):
+        source = linux._snapshot(self.source)
+        (self.root / "state").mkdir()
+        snapshots = linux._seed_renderer(self.root, self.root, b"{}\n")
+        self.assertEqual(linux._snapshot(self.source), source)
+        page = self.root / "renderer/index.html"
+        self.assertEqual(page.stat().st_mtime_ns, 1_700_000_000_000_000_000)
+        self.assertEqual(page.read_bytes(), self.index)
+        seed = self.root / "state/setup.json"
+        self.assertEqual(seed.stat().st_mode & 0o777, 0o600)
+        replacement = seed.with_suffix(".new")
+        replacement.touch(mode=0o600)
+        replacement.write_bytes(seed.read_bytes())
+        os.utime(replacement, ns=(0, seed.stat().st_mtime_ns))
+        replacement.replace(seed)
+        self.assertNotEqual(linux._snapshot(seed), snapshots[seed])
+
+    def test_refuses_empty_or_oversize_index_before_launch(self):
+        for body in (b"", b"x" * 2049):
+            self.source.write_bytes(body)
+            with self.subTest(size=len(body)), self.assertRaisesRegex(ValueError, "index size"):
+                linux.check_linux(self.root, setup=b"{}\n")
+
+    def test_snapshot_receipt_requires_one_read_after_the_same_setup_decision(self):
+        policy = check_repeat.reliquary.INDEX_POLICY
+        setup = b"{}\n"
+        seed = dict(bytes=len(setup), sha256=sha256(setup).hexdigest())
+        root = dict(operation="file.inspect_rooted_directory", path="/state", value="42:7", error="")
+        decision = dict(operation="file.probe_verified_rooted_path", path="/state/setup.json", value="file", error="")
+        snapshot = dict(operation="file.read_rooted_snapshot", path="/renderer/index.html", limit=2097152,
+                        modified_ms=1700000000000, bytes=len(self.index), sha256=sha256(self.index).hexdigest(), error="")
+        clock = dict(operation="std_time.now")
+        events = [root, dict(operation="net.next_ready"), clock, root, decision, snapshot, clock,
+                  dict(operation="net.send_some")]
+
+        def verify(rows):
+            return check_repeat.check_snapshot(dict(setup=seed, services=rows), policy, self.index, setup)
+
+        self.assertEqual(verify(events), "42:7")
+        for changed in ([dict(root, value="42:8"), *events[1:]], events + [decision], events + [snapshot],
+                        [*events[:4], snapshot, decision, *events[6:]],
+                        [*events[:5], dict(snapshot, sha256="0" * 64), *events[6:]],
+                        [*events[:5], dict(snapshot, modified_ms=0), *events[6:]]):
+            with self.subTest(events=changed), self.assertRaises(ValueError):
+                verify(changed)
+
+        # A valid digest or another admitted name cannot substitute for the
+        # member selected for this particular guest and Linux comparison.
+        member, other = "assets/main-abcdefgh.js", "assets/other-ABCDEFGH.js"
+        asset = dict(check_repeat.reliquary.ASSET_POLICY, members=[member, other])
+        selected = [*events[:5], dict(snapshot, path="/renderer/" + member), *events[6:]]
+        run = dict(setup=seed, services=selected, asset=member, text_limit=asset["text_limit"])
+        self.assertEqual(check_repeat.check_snapshot(run, asset, self.index, setup, asset=member), "42:7")
+        for altered in (dict(run, services=events), dict(run, asset=other), dict(run, text_limit=6291457)):
+            with self.assertRaises(ValueError):
+                check_repeat.check_snapshot(altered, asset, self.index, setup, asset=member)
+
+    def asset_response(self, data, kind=b"javascript"):
+        return (b"HTTP/1.1 200 OK\r\nContent-Type: text/" + kind + b"; charset=utf-8\r\n"
+                b"Last-Modified: Tue, 14 Nov 2023 22:13:20 GMT\r\n"
+                b'ETag: "' + sha256(data).hexdigest().encode() + b'"\r\n'
+                b"Content-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+
+    def test_asset_complete_response_across_many_reads_and_eof(self):
+        for asset, kind, size in (("assets/main-Cj48O-Qw.js", b"javascript", linux.ASSET_LIMIT),
+                                  ("assets/terminal-CFbL2ovg.css", b"css", 4635)):
+            data = b"x" * size
+            message = self.asset_response(data, kind)
+            parts = [message[i:i+65536] for i in range(0, len(message), 65536)]
+            self.client.reset_mock()
+            self.client.recv.side_effect = [*parts, b""]
+            with self.subTest(asset=asset):
+                result = linux._exchange(45678, index=data, asset=asset)
+                request = f"GET /{asset} HTTP/1.1\r\nHost: 127.0.0.1:45678\r\nConnection: close\r\n\r\n"
+                self.client.sendall.assert_called_once_with(request.encode())
+                self.assertEqual(self.client.recv.call_count, len(parts) + 1)
+                self.assertEqual(result["body_bytes"], size)
+                self.assertEqual(result["body_sha256"], sha256(data).hexdigest())
+                self.assertEqual(result["response_sha256"], sha256(message).hexdigest())
+                self.assertTrue(result["client_eof"])
+
+    def test_asset_metadata_framing_and_body_are_mandatory(self):
+        data = b"test"
+        asset = "assets/main-Cj48O-Qw.js"
+        msg = self.asset_response(data)
+        for changed in (msg.replace(b"javascript", b"css"),
+                        msg.replace(b"2023", b"2022"),
+                        msg.replace(b'ETag: "', b'ETag: W/"'),
+                        msg.replace(b"Content-Length", b"Content-Length: 4\r\nContent-Length"),
+                        msg.replace(b"Content-Length:", b"Content-Length :"),
+                        msg.replace(b"Content-Length", b"Transfer-Encoding: chunked\r\nContent-Length"),
+                        msg[:-1], msg + b"!"):
+            self.client.recv.side_effect = [changed, b""]
+            with self.subTest(message=changed), self.assertRaises(ValueError):
+                linux._exchange(45678, index=data, asset=asset)
+        self.client.recv.side_effect = [b"x" * 65536] * 32 + [b"x" * 1025]
+        with self.assertRaisesRegex(ValueError, "exceeded"):
+            linux._exchange(45678, index=data, asset=asset)
+
+    def test_asset_name_and_setup_checked_before_staging_or_sending(self):
+        asset = "assets/avatar--HEBUIUL.js"
+        longest = "assets/" + "a" * 49 + "-abcdefgh.js"
+        self.assertEqual(len(longest), 68)
+        self.assertEqual(linux._member(longest), longest)
+        for bad in ("", True, Path(asset), "/" + asset, asset + "?raw", asset + "\r\n", "assets/../" + asset,
+                    "assets/other/file-abcdefgh.js", "assets/a%2fb-abcdefgh.js", "assets/name.js",
+                    "assets/name-abcdefgh.svg", longest.replace("a-", "aa-")):
+            with self.subTest(asset=bad), self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=b"{}\n", asset=bad)
+        for setup in (None, b"", "{}", b"x" * 32769):
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=setup, asset=asset)
+        self.socket.assert_not_called()
+
+    def test_asset_staging_only_copies_the_named_regular_file(self):
+        name = "assets/avatar--HEBUIUL.js"
+        asset = self.source.parent / name
+        asset.parent.mkdir()
+        asset.write_bytes(b"javascript")
+        before = linux._snapshot(asset)
+        (self.root / "state").mkdir()
+        linux._seed_renderer(self.root, self.root, b"{}\n", asset=name)
+        self.assertEqual(before, linux._snapshot(asset))
+        directory = self.root / "renderer"
+        self.assertEqual([p for p in directory.rglob("*") if p.is_file()], [directory / name])
+        self.assertEqual((directory / name).read_bytes(), b"javascript")
+        self.assertEqual((directory / name).stat().st_mtime_ns, linux.INDEX_MTIME_NS)
+        for data in (b"", b"x" * (linux.ASSET_LIMIT + 1)):
+            asset.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "asset size"):
+                linux.check_linux(self.root, setup=b"{}\n", asset=name)
+        asset.unlink()
+        asset.symlink_to(self.source)
+        with self.assertRaises(OSError):
+            linux.check_linux(self.root, setup=b"{}\n", asset=name)
+        asset.unlink()
+        asset.parent.rmdir()
+        asset.parent.symlink_to(directory / "assets", target_is_directory=True)
+        with self.assertRaises(OSError):
+            linux.check_linux(self.root, setup=b"{}\n", asset=name)
+
+
+class RendererSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "state").mkdir()
+        self.source = self.root / "share/antimatter/renderer"
+        (self.source / "assets").mkdir(parents=True)
+        self.assets = {"assets/alpha-ABCDEFGH.js": b"script", "assets/beta-12345678.css": b"style"}
+        self.members = list(self.assets)
+        self.index = b"<html></html>"
+        self.setup = b"{}\n"
+        for name, body in {"index.html": self.index, **self.assets}.items():
+            (self.source / name).write_bytes(body)
+
+    def test_first_run_creates_its_own_setup_and_never_publishes_user_json(self):
+        with patch.object(linux.subprocess, "Popen") as launch:
+            process = launch.return_value
+            process.returncode = 0
+            process.communicate.return_value = (b'{"pid":1}', b"")
+
+            def worker(command, *, cwd, **kwargs):
+                self.assertIn("--profile-worker", command)
+                state = cwd / "state"
+                self.assertEqual(list(state.iterdir()), [])
+                settings = state / "dimension-settings/settings.bin"
+                settings.parent.mkdir()
+                settings.write_bytes(b"initial")
+                (state / "setup.json").write_bytes(setup)
+                if profile == "file":
+                    (state / "user.json").write_bytes(b"{}")
+                elif profile == "link":
+                    (state / "user.json").symlink_to(state / "missing")
+                return process
+
+            launch.side_effect = worker
+            options = dict(setup=self.setup, members=self.members, first_run_profile=True)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, **options)
+            launch.assert_not_called()
+            setup, profile = self.setup, None
+            result, = linux.check_linux(self.root, live=True, **options)
+            self.assertIs(result["user_json_absent"], True)
+            for setup, profile in ((b"changed", None), (self.setup, "file"), (self.setup, "link")):
+                with self.subTest(setup=setup, profile=profile), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, live=True, **options)
+
+    def test_lambda_worker_stages_only_files_and_rejects_changed_state(self):
+        order = [self.members[0], "surface:get", self.members[1], "surface:open-layout"]
+        options = dict(setup=self.setup, members=order, live=True, first_run_profile=True, lambda_desktop=True)
+        with patch.object(linux.subprocess, "Popen") as launch:
+            for change in (dict(lambda_desktop=False), dict(first_run_profile=False), dict(members=order[::-1]),
+                           dict(members=order + ["surface:get"]), dict(members=order[:-1]), dict(members=["surface:get"]),
+                           dict(members=order + ["surface:set"]), dict(members=order + [None])):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, **(options | change))
+            launch.assert_not_called()
+
+            def worker(command, *, cwd, **kwargs):
+                self.assertIn("--lambda-worker", command)
+                self.assertEqual(command[-len(order):], order)
+                self.assertEqual({str(p.relative_to(cwd / "renderer")) for p in (cwd / "renderer").rglob("*")
+                                  if p.is_file()}, {"index.html", *self.members})
+                state = cwd / "state"
+                settings = state / "dimension-settings/settings.bin"
+                settings.parent.mkdir()
+                settings.write_bytes(b"initial")
+                (state / "setup.json").write_bytes(self.setup)
+                if created:
+                    (state / created).symlink_to(state / "missing")
+                return launch.return_value
+
+            launch.side_effect = worker
+            launch.return_value.returncode = 0
+            launch.return_value.communicate.return_value = (b'{"pid":1}', b"")
+            created = None
+            result, = linux.check_linux(self.root, **options)
+            self.assertEqual(result["surface_files_absent"], ["/state/desktop-surface.json", "/state/lambda-layout.json"])
+            for created in ("desktop-surface.json", "lambda-layout.json"):
+                with self.subTest(created=created), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, **options)
+
+    def test_two_linux_launches_share_an_unchanged_private_layout_and_setup(self):
+        data = b'{"antimatter.lambda.views":"{}"}'
+        first = [self.members[0], "surface:get", self.members[1], "surface:open-layout", "surface:commit-layout"]
+        second = ["surface:get", *reversed(self.members), "surface:open-layout"]
+        options = dict(setup=self.setup, members=first, reopen_members=second, live=True,
+                       first_run_profile=True, lambda_desktop=True, layout=data)
+        launch = self.enterContext(patch.object(linux.subprocess, "Popen"))
+        for change in (dict(reopen_members=None), dict(reopen_members=first), dict(reopen_members=second[1:]),
+                       dict(reopen_members=second[:1] + second[2:]), dict(members=first[:-1]), dict(layout=None),
+                       dict(ports=[12345]), dict(lambda_desktop=False), dict(first_run_profile=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                linux.check_linux(self.root, **(options | change))
+        launch.assert_not_called()
+
+        def worker(command, *, cwd, **kwargs):
+            settings = cwd / "state/dimension-settings/settings.bin"
+            seed = cwd / "state/setup.json"
+            blob = cwd / linux.layout_evidence(data)["path"].lstrip("/")
+            self.assertNotIn(data, command)
+            if "--layout-worker" in command:
+                self.assertEqual(command[-len(first):], first)
+                settings.parent.mkdir()
+                for path, content in ((settings, linux.layout_store(data)), (seed, self.setup), (blob, data)):
+                    path.touch(mode=0o600)
+                    path.write_bytes(content)
+                if alter == "bad mode":
+                    blob.chmod(0o644)
+                elif alter == "extra blob":
+                    (settings.parent / "layout-unexpected.json").write_bytes(data)
+                elif alter == "wrong reference":
+                    settings.write_bytes(linux.layout_store())
+            else:
+                self.assertIn("--reopen-worker", command)
+                self.assertEqual(command[-len(second):], second)
+                for path in (settings, seed, blob):
+                    if alter == path.name:
+                        other = path.with_suffix(".copy")
+                        other.touch(mode=0o600)
+                        other.write_bytes(path.read_bytes())
+                        other.replace(path)
+            return launch.return_value
+
+        launch.side_effect = worker
+        launch.return_value.returncode = 0
+        launch.return_value.communicate.return_value = (b'{"pid":1}', b"")
+        alter = None
+        fresh, restart = linux.check_linux(self.root, **options)
+        self.assertEqual(fresh["layout"], restart["layout"])
+        self.assertEqual(fresh["settings_bytes"], 332)
+        self.assertEqual([c.kwargs["input"] for c in launch.return_value.communicate.call_args_list], [data, data])
+        for alter in ("settings.bin", "setup.json", Path(fresh["layout"]["path"]).name,
+                      "extra blob", "bad mode", "wrong reference"):
+            with self.subTest(change=alter), self.assertRaises(ValueError):
+                linux.check_linux(self.root, **options)
+
+    def test_linux_edit_retires_one_blob_and_conflict_never_replaces_either_file(self):
+        original = sample_layout()
+        edited = linux.edited_layout(original)
+        stale = linux.edited_layout(original, stale=True)
+        for invalid in (None, "keep old", "wrong version", "stale blob", "settings", "layout"):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                old, new = (root / linux.layout_evidence(data)["path"].lstrip("/") for data in (original, edited))
+                old.parent.mkdir(parents=True)
+                store = old.parent / "settings.bin"
+
+                def publish(path, data):
+                    temp = path.with_suffix(".tmp")
+                    temp.touch(mode=0o600)
+                    temp.write_bytes(data)
+                    temp.replace(path)
+
+                publish(old, original)
+                publish(store, linux.layout_store(original))
+
+                def send(port, name, **args):
+                    self.assertEqual((port, name), (45678, linux.COMMIT))
+                    if args.get("stale"):
+                        self.assertEqual(args, dict(layout=stale, version=2, stale=True))
+                        if invalid == "stale blob":
+                            publish(old, stale)
+                        elif invalid in ("settings", "layout"):
+                            path = store if invalid == "settings" else new
+                            publish(path, path.read_bytes())
+                        return None
+                    self.assertEqual(args, dict(layout=edited, version=2))
+                    publish(new, edited)
+                    publish(store, linux.layout_store(edited, 1 if invalid == "wrong version" else 2))
+                    if invalid != "keep old":
+                        old.unlink()
+                    return 2
+
+                with patch.object(linux, "_surface_exchange", side_effect=send):
+                    if invalid is None:
+                        self.assertEqual(linux._edit_layout(root, 45678, original), (2, None))
+                    else:
+                        with self.assertRaises(ValueError):
+                            linux._edit_layout(root, 45678, original)
+
+    def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
+        paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
+        order = ["index.html", "surface:get", *self.members, "surface:open-layout"]
+        acquire = dict(operation="file.acquire_file_lock", path="/state/dimension-settings/settings.lock",
+                       error="", value=12)
+        held = dict(operation="file.file_lock_is_held", handle=12, error="", value=1)
+        clock = dict(operation="std_time.now", error="", value=1234)
+        events = [acquire]
+
+        def net(names):
+            events.extend(dict(operation="net." + name) for name in names.split())
+
+        for name in order:
+            net("wait next_ready accept set_blocking set_no_delay")
+            events.append(clock)
+            net("peer_address watch accept next_ready")
+            events.extend([clock] * 6)
+            net("wait next_ready receive received")
+            events.append(clock)
+            net("next_ready")
+            events.append(clock)
+            if name == "index.html":
+                events.extend([dict(operation="file.inspect_rooted_directory"),
+                               dict(operation="file.probe_verified_rooted_path")])
+            if name in paths:
+                events.extend([held, dict(operation="file.exists", path=paths[name], error="", value=0)])
+            else:
+                events.append(dict(operation="file.read_rooted_snapshot"))
+            events.append(clock)
+            net("send_some")
+            events.append(clock)
+            net("unwatch close")
+            events.extend([clock] * 5)
+
+        check_repeat.check_lambda_services(events, order)
+        for operation in ("file.create_verified_rooted_file", "file.read_verified_rooted_snapshot_with_permissions",
+                          "file.read_versioned_rooted_snapshot", "file.replace_versioned_owned_rooted_file"):
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services([dict(operation=operation), *events], order)
+        for path in ("/state/user.json", "/state/setup.json", "/state/conversations.json"):
+            with self.assertRaisesRegex(ValueError, "preference access before HTTP"):
+                check_repeat.check_lambda_services([dict(operation="file.exists", path=path), *events], order)
+        i = events.index(held)
+        for at, changed in ((0, dict(acquire, value=13)), (i, dict(held, handle=13)), (i, dict(held, value=True)),
+                            (i+1, dict(events[i+1], value=1)), (i+1, dict(events[i+1], path=paths[order[-1]])),
+                            (i+1, dict(operation="file.read_rooted_snapshot")), (i-1, dict(clock, value=False)),
+                            (i+2, dict(clock, error="unavailable")), (i+2, dict(clock, error=False))):
+            with self.subTest(at=at, changed=changed), self.assertRaises(ValueError):
+                check_repeat.check_lambda_services([*events[:at], changed, *events[at+1:]], order)
+        for invalid in (events[:-1], [*events, clock], [*events[:i], *events[i+1:]], [events[i+1], *events]):
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services(invalid, order)
+        with self.assertRaises(ValueError):
+            check_repeat.check_lambda_services(events, ["index.html", *self.members, *paths])
+
+        # Reuse the final HTTP exchange to isolate the state operations.
+        data = b'{"antimatter.lambda.views":"{}"}'
+        last = max(i for i, row in enumerate(events) if row["operation"] == "net.receive")
+        offset = events.index(held, last)
+        commit = check_repeat.layout_events(data, held)
+        read = check_repeat.layout_events(data, held, modified_ms=456)
+        self.assertEqual([row["operation"] for row in read], [
+            "file.file_lock_is_held", "checksum.sha256_hex", "file.read_verified_rooted_snapshot_with_permissions"])
+        self.assertEqual(read[-1]["limit"], 921600)
+        self.assertEqual(commit[4]["path"], read[-1]["path"])
+        self.assertEqual(commit[-1]["sha256"], sha256(linux.layout_store(data)).hexdigest())
+        start = max(i for i, row in enumerate(events) if row["operation"] == "net.wait" and i < last - 3)
+        for prefix, actions, names, modified in ((events + events[start:offset], commit, [*order, linux.COMMIT], None),
+                                                (events[:offset], read, order, 456)):
+            def verify(rows):
+                check_repeat.check_lambda_services(prefix + rows + events[offset+2:], names,
+                                                   layout=data, modified_ms=modified)
+            verify(actions)
+            for i, row in enumerate(actions):
+                for key in row:
+                    with self.subTest(action=i, field=key, modified=modified), self.assertRaises(ValueError):
+                        verify([*actions[:i], dict(row, **{key: None}), *actions[i+1:]])
+            with self.assertRaises(ValueError):
+                verify(actions + [actions[-1]])
+
+        for phase, channels in linux.STALE_PHASES.items():
+            draft_save = phase == "history_draft"
+            clear = phase == "history_clear"
+            recovery = (check_repeat.history_events("history_read", "conversations:load", edited=draft_save,
+                                                    draft=clear, cleared=phase == "history_stale")
+                        if phase != "history_save" else [dict(operation="file.exists", value=0, error="")])
+            trace = [dict(operation="file.exists"), dict(operation="file.create_private_directory"),
+                     dict(operation="file.is_private_directory"),
+                     dict(operation="file.acquire_file_lock", value=2, error=""), clock,
+                     *recovery, dict(operation="net.listen"), acquire]
+            for n, name in enumerate(channels):
+                actions = check_repeat.history_events(phase, name, stale=phase == "history_edit" and n == 1,
+                                                     duplicate=clear and n == 1)
+                trace.extend(events[start:offset] + actions + events[offset+2:])
+            check_repeat.check_lambda_services(trace, channels, completion=phase, edited_history=draft_save)
+            for invalid in (trace[:3] + trace[4:], trace[:5] + trace[6:], trace[:5] + recovery + trace[5:],
+                            trace[:3] + [dict(trace[3], value=12)] + trace[4:]):
+                with self.subTest(phase=phase), self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(invalid, channels, completion=phase, edited_history=draft_save)
+            if phase in ("history_edit", "history_draft", "history_clear", "history_stale"):
+                writes = [row for row in trace if row["operation"] == "file.write_bytes_durable"]
+                self.assertEqual(len(writes), 1)
+                self.assertIs(writes[0]["replace"], True)
+                reads = [i for i, row in enumerate(trace) if row["operation"] == "file.read_regular_bytes"]
+                sizes = {"history_edit": [205, 205, 276], "history_draft": [276, 276, 329],
+                         "history_clear": [329, 329, 276], "history_stale": [276, 276, 329]}
+                self.assertEqual([trace[i]["bytes"] for i in reads], sizes[phase])
+                at = reads[-1] + 1
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(trace[:at] + writes + trace[at:], channels, completion=phase,
+                                                       edited_history=draft_save)
+            if phase == "history_read":
+                recovery_prefix = trace[:9]
+                updated = check_repeat.history_events(phase, "conversations:load", edited=True)
+                revised = trace[:5] + updated + trace[8:]
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(revised, channels, completion=phase, edited_history=True)
+                i = max(i for i, row in enumerate(revised) if row["operation"] == "file.read_regular_bytes")
+                revised[i] = updated[-1]
+                check_repeat.check_lambda_services(revised, channels, completion=phase, edited_history=True)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(revised, channels, completion=phase)
+                check_repeat.check_lambda_services(revised[:9] + events, order, restored_history=True,
+                                                   edited_history=True)
+                options = dict(restored_history=True, edited_history=True, renderer_checkpoint=True)
+                saved = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True)
+                prefix = revised[:9] + events + events[start:offset]
+                names = [*order, linux.CHECKPOINT]
+                check_repeat.check_lambda_services(prefix + saved + events[offset+2:], names, **options)
+                for wrong in (saved[:-1], saved + [dict(operation="file.write_bytes_durable")],
+                              saved[:-1] + [dict(saved[-1], bytes=205)]):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(prefix + wrong + events[offset+2:], names, **options)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(prefix + saved + events[offset+2:], names + [linux.CHECKPOINT],
+                                                       **options)
+                draft_read = check_repeat.history_events("history_read", "conversations:load", draft=True)
+                draft_checkpoint = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True, draft=True)
+                draft_prefix = prefix[:5] + draft_read + prefix[8:]
+                check_repeat.check_lambda_services(draft_prefix + draft_checkpoint + events[offset+2:], names,
+                                                   draft=True, **options)
+                for bad in (draft_prefix + saved, prefix + draft_checkpoint):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(bad + events[offset+2:], names, draft=True, **options)
+                clear_read = check_repeat.history_events("history_read", "conversations:load", cleared=True)
+                clear_checkpoint = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True, cleared=True)
+                clear_prefix = prefix[:5] + clear_read + prefix[8:]
+                check_repeat.check_lambda_services(clear_prefix + clear_checkpoint + events[offset+2:], names,
+                                                   draft=True, cleared=True, **options)
+                for bad in (clear_prefix + draft_checkpoint, draft_prefix + clear_checkpoint, clear_prefix + saved):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(bad + events[offset+2:], names, draft=True, cleared=True,
+                                                           **options)
+                stale_read = check_repeat.history_events("history_read", "conversations:load", stale_draft=True)
+                stale_checkpoint = check_repeat.history_events("history_edit", linux.CHECKPOINT, stale=True,
+                                                               stale_draft=True)
+                stale_prefix = prefix[:5] + stale_read + prefix[8:]
+                check_repeat.check_lambda_services(stale_prefix + stale_checkpoint + events[offset+2:], names,
+                                                   draft=True, cleared=True, stale_draft=True, **options)
+                for bad in (clear_prefix + stale_checkpoint, draft_prefix + stale_checkpoint,
+                            stale_prefix + clear_checkpoint, stale_prefix + draft_checkpoint):
+                    with self.assertRaises(ValueError):
+                        check_repeat.check_lambda_services(bad + events[offset+2:], names, draft=True, cleared=True,
+                                                           stale_draft=True, **options)
+                check_repeat.check_lambda_services(recovery_prefix + events, order, restored_history=True)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(recovery_prefix + events, order)
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(events, order, restored_history=True)
+            for i, action in enumerate(trace):
+                if action.get("path") == "/state/conversations.json":
+                    for field in action:
+                        bad = [*trace[:i], action | {field: None}, *trace[i+1:]]
+                        with self.subTest(phase=phase, i=i, field=field), self.assertRaises(ValueError):
+                            check_repeat.check_lambda_services(bad, channels, completion=phase, edited_history=draft_save)
+            with self.assertRaises(ValueError):
+                check_repeat.check_lambda_services(trace, channels, completion="setup_read")
+
+        original = sample_layout()
+        edited = linux.edited_layout(original)
+        actions = check_repeat.layout_events(edited, held, previous=original)
+        self.assertEqual(actions[10]["sha256"], sha256(linux.layout_store(original)).hexdigest())
+        self.assertEqual(actions[12]["sha256"], sha256(linux.layout_store(edited, 2)).hexdigest())
+        self.assertEqual([r["path"] for r in actions[-2:]], [linux.layout_evidence(original)["path"]] * 2)
+        self.assertEqual([r["operation"] for r in actions[-2:]],
+                         ["file.rooted_stage_removal_open", "file.rooted_stage_unlink_file"])
+        restored = check_repeat.layout_events(original, held, modified_ms=456)
+        between = events[offset+2:] + events[start:offset]
+
+        def edit_check(commit, conflict):
+            trace = events[:offset] + restored + between + commit + between + conflict + events[offset+2:]
+            check_repeat.check_lambda_services(trace, [*order, linux.COMMIT, linux.COMMIT],
+                                               layout=original, modified_ms=456, edit=True)
+
+        edit_check(actions, [held])
+        for i, row in enumerate(actions):
+            for field in row:
+                with self.subTest(action=i, field=field), self.assertRaises(ValueError):
+                    edit_check([*actions[:i], dict(row, **{field: None}), *actions[i+1:]], [held])
+        for stale in ([], [held, held], actions, [held, *actions[-2:]]):
+            with self.assertRaises(ValueError):
+                edit_check(actions, stale)
+
+    def test_linux_session_stages_only_these_members_and_serves_them_on_one_process(self):
+        (self.source / "assets/other-abcdefgh.js").write_bytes(b"extra")
+        before = {p: linux._snapshot(p) for p in self.source.rglob("*") if p.is_file()}
+        staged = linux._seed_renderer(self.root, self.root, self.setup, members=self.members)
+        self.assertEqual(set(staged), {self.root / "state/setup.json", self.root / "renderer/index.html",
+                                      *(self.root / "renderer" / name for name in self.members)})
+        for path in staged:
+            if path.name != "setup.json":
+                self.assertEqual(path.stat().st_mtime_ns, linux.INDEX_MTIME_NS)
+        self.assertEqual(before, {p: linux._snapshot(p) for p in before})
+
+        self.enterContext(patch("a2e.probe.private_loopback"))
+        self.enterContext(patch.object(Path, "cwd", return_value=self.root))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root / "home"),
+                                                "ANTIMATTER_STATE_DIR": str(self.root / "state")}, clear=True))
+        self.enterContext(patch.object(Path, "read_text", return_value="header\n0: 0100007F:1234 0 0A"))
+        launch = self.enterContext(patch.object(linux.subprocess, "Popen"))
+        launch.return_value.poll.return_value = None
+        exchange = self.enterContext(patch.object(linux, "_exchange"))
+        exchange.side_effect = [dict(client_port=50100+i, response_sha256=str(i)) for i in range(3)]
+        result = linux._run(self.root, 0x1234, renderer=True, members=self.members)
+        launch.assert_called_once()
+        launch.return_value.kill.assert_called_once()
+        self.assertEqual(result["pid"], launch.return_value.pid)
+        self.assertEqual([(call.args, call.kwargs) for call in exchange.call_args_list],
+                         [((0x1234,), dict(index=body, asset=name))
+                          for name, body in [(None, self.index), *self.assets.items()]])
+
+    def test_linux_session_rejects_unordered_invalid_or_excess_inputs_before_launch(self):
+        too_many = [f"assets/asset{i:02d}-12345678.js" for i in range(20)]
+        with patch.object(linux.subprocess, "Popen") as launch:
+            for names in ([], too_many, self.members[::-1], self.members * 2, [None], ["index.html"],
+                          [self.members[0], "assets/b-12345678.js/extra"]):
+                with self.subTest(names=names), self.assertRaises(ValueError):
+                    linux.check_linux(self.root, setup=self.setup, members=names)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, members=self.members)
+            with self.assertRaises(ValueError):
+                linux.check_linux(self.root, setup=self.setup, members=self.members, asset=self.members[0])
+            for name in self.members:
+                (self.source / name).write_bytes(b"x" * linux.ASSET_LIMIT)
+            with self.assertRaisesRegex(ValueError, "4 MiB"):
+                linux.check_linux(self.root, setup=self.setup, members=self.members)
+            launch.assert_not_called()
+
+    def test_one_setup_decision_then_one_ordered_snapshot_per_response(self):
+        policy = dict(check_repeat.reliquary.SESSION_POLICY, members=self.members, clients=3)
+        root = dict(operation="file.inspect_rooted_directory", path="/state", value="42:7", error="")
+        decision = dict(operation="file.probe_verified_rooted_path", path="/state/setup.json", value="file", error="")
+        ready = dict(operation="net.next_ready")
+        clock = dict(operation="std_time.now")
+        send = dict(operation="net.send_some")
+        seed = dict(bytes=len(self.setup), sha256=sha256(self.setup).hexdigest())
+        events = [root]
+        for name, body in {"index.html": self.index, **self.assets}.items():
+            events.extend([ready, clock])
+            if name == "index.html":
+                events.extend([root, decision])
+            events.extend([dict(operation="file.read_rooted_snapshot", path="/renderer/" + name, limit=2097152,
+                                modified_ms=1700000000000, bytes=len(body), sha256=sha256(body).hexdigest(), error=""),
+                           clock, send])
+
+        def verify(rows):
+            run = dict(setup=seed, services=rows)
+            return check_repeat.check_snapshot(run, policy, self.index, self.setup, assets=self.assets)
+
+        self.assertEqual(verify(events), "42:7")
+        for altered in (events[:-5], events + events[-5:], events[:8] + events[-5:] + events[8:-5],
+                        [*events[:-3], root, decision, *events[-3:]],
+                        [*events[:-3], dict(events[-3], sha256="0"*64), *events[-2:]],
+                        [*events[:-3], dict(events[-3], path=events[-8]["path"]), *events[-2:]],
+                        [*events[:-3], send, clock, events[-3]]):
+            with self.subTest(events=altered), self.assertRaises(ValueError):
+                verify(altered)
+
+    def test_session_usage_is_bound_to_the_signed_limits(self):
+        policy = dict(check_repeat.reliquary.SESSION_POLICY, members=self.members, clients=3)
+        report = dict(linux_probe=dict(session=policy, settings={}), roles=dict(server=dict(sha256="role")))
+        receipt = dict(sha256="image")
+        run = dict(status="blocked", scenario="session", role="server", execution="anpg-native-nil",
+                   network="private-loopback", sha256="role", reliquary_sha256="image", members=self.members,
+                   anpg=dict(grants=["edition_read", "clock_read"], monotonic_ms=[1, 2, 3, 4]),
+                   blocked=dict(interop="net.wait", function="nil__std__net__wait", line=369),
+                   steps=1, calls=1, text_bytes=policy["text_limit"], cells_used=policy["cell_limit"],
+                   services=[dict(operation="net.wait")] * (3 + 17 * 3))
+        run.update({key: value for key, value in policy.items() if key.endswith("_limit")})
+        self.enterContext(patch.object(check_repeat, "check_settings"))
+        check_repeat.check_launch(run, "session", receipt, report)
+        for key in ("cells_used", "text_bytes"):
+            for usage in (True, 0, run[key]+1):
+                with self.subTest(key=key, usage=usage), self.assertRaises(ValueError):
+                    check_repeat.check_launch(dict(run, **{key: usage}), "session", receipt, report)
+        for change in (dict(asset=self.members[0]), dict(members=self.members[::-1]), dict(service_limit=9999),
+                       dict(text_limit=policy["text_limit"]+1), dict(cell_limit=policy["cell_limit"]+1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_repeat.check_launch(dict(run, **change), "session", receipt, report)
