@@ -28,6 +28,15 @@ ADDRESS = f"http://127.0.0.1:{PORT}/"
 
 
 class LiveLinuxTests(unittest.TestCase):
+    def test_opposite_stale_save_outcomes_are_not_interchangeable(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for version, flag in ((27, "preserve_clear"), (28, "stale_draft")):
+            report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
+            with self.subTest(version=version), patch.object(live.reliquary, "snapshot", return_value=b""), \
+                    patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
+                    self.assertRaisesRegex(ValueError, "package with --" + flag.replace("_", "-")):
+                live.check(root, **{flag: True})
+
     def test_relocated_guest_excludes_hosted_launcher_and_interpreter(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source, guest = root / "bundle", root / "guest"
@@ -559,12 +568,42 @@ class LiveWebViewTests(unittest.TestCase):
         self.assertEqual(verify()[linux.CHECKPOINT], linux.STALE_REPLY)
         for change in (dict(base_revision=4), dict(current_revision=3), dict(thread_revision=5), dict(clients=3),
                        dict(mode="full"), dict(save=scope["save"][::-1]), dict(body_sha256=checkpoint["body_sha256"]),
-                       dict(drafts={}), dict(request_limit=2048)):
+                       dict(drafts={}), dict(request_limit=2048), dict(allow_replace=False)):
             self.policy["history_stale"] = scope | change
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify()
         self.policy["history_stale"] = scope
         self.policy["checkpoint"] = checkpoint | dict(body_sha256=scope["body_sha256"])
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_preserve_clear_requires_signed_no_replacement_and_the_original_clear_checkpoint(self):
+        again, verify = self.clear_desktop()
+        scope = dict(member=SCRIPT, clients=4, waits=8, request_limit=1024, response_limit=1024,
+                     save=["conversations:save", "conversations:load"], base_revision=3, current_revision=4,
+                     thread_revision=2, mode="receipt", allow_replace=False,
+                     body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+        self.policy["history_stale"] = scope
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v28"
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.CLEAR_REPLY)
+        for change in (dict(allow_replace=True), dict(allow_replace=0), dict(allow_replace=None),
+                       dict(base_revision=4), dict(current_revision=5), dict(thread_revision=3),
+                       dict(body_sha256=self.policy["checkpoint"]["body_sha256"])):
+            self.policy["history_stale"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history_stale"] = {k: v for k, v in scope.items() if k != "allow_replace"}
+        with self.assertRaises(ValueError):
+            verify()
+        self.policy["history_stale"] = scope
+        checkpoint = self.policy["checkpoint"]
+        for change in (dict(revision=5), dict(body_sha256=sha256(linux.STALE_CHECKPOINT_PAYLOAD).hexdigest()),
+                       dict(reply_sha256=sha256(linux.STALE_REPLY).hexdigest())):
+            self.policy["checkpoint"] = checkpoint | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["checkpoint"] = checkpoint
+        again["live_server"]["history"]["value"] = linux.STALE_HISTORY
         with self.assertRaises(ValueError):
             verify()
 
@@ -693,7 +732,26 @@ class LiveWebViewTests(unittest.TestCase):
                        dict(services=draft["services"]), dict(services=replay["services"][:-1])):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 live.check_restart(dict(first, history_stale=replay | change), second)
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second, preserve_clear=True)
+        compact = sha256(linux.CLEAR_REPLY).hexdigest()
+        full = sha256(linux.preference_body(linux.CLEARED_HISTORY)).hexdigest()
+        replay["history"] = second["live_server"]["history"] = first["history_read"]["history"] = cleared
+        first["history_read"]["services"][-1]["body_sha256"] = full
+        replay["services"][-2]["body_sha256"] = compact
+        replay["services"][-1]["body_sha256"] = full
+        sends[1]["body_sha256"] = compact
+        renderer["bridge_sha256"].update({"conversations:load": full, linux.CHECKPOINT: compact})
+        live.check_restart(first, second, preserve_clear=True)
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second)
+        for phase in ("history_clear", "history_stale", "history_read"):
+            for invalid in (restored, dict(cleared, modified_ms=206)):
+                with self.subTest(phase=phase, invalid=invalid), self.assertRaises(ValueError):
+                    live.check_restart(first | {phase: dict(first[phase], history=invalid)}, second, preserve_clear=True)
         del first["history_clear"]
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second, preserve_clear=True)
         with self.assertRaises(ValueError):
             live.check_restart(first, second)
 

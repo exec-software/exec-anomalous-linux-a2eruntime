@@ -83,8 +83,9 @@ def check_preferences(records, setup):
                 and reliquary.canonical(record) == reliquary.canonical(records[kind]), "wrong saved " + kind)
 
 
-def check_history(record, *, edited=False, draft=False, cleared=False, stale_draft=False):
-    value = history_value(edited=edited, draft=draft, cleared=cleared, stale_draft=stale_draft)
+def check_history(record, *, edited=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False):
+    value = history_value(edited=edited, draft=draft, cleared=cleared or preserve_clear,
+                          stale_draft=stale_draft and not preserve_clear)
     data = preference_bytes(value)
     modified = record.get("modified_ms") if type(record) is dict else None
     expected = dict(bytes=len(data), sha256=sha256(data).hexdigest(), mode=0o600,
@@ -121,8 +122,12 @@ def timed_response(linux, channel, records, guest):
 
 def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, layout=None, reopen=False,
                     edit=False, version=1, completion=None, preferences=None, edited_history=False,
-                    renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False):
+                    renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False):
     """Reconstruct the expected trace using Linux bytes and the guest's chosen handles."""
+    if preserve_clear:
+        require(completion in ("history_stale", "history_read", "restart") and cleared,
+                "unexpected clear preservation phase")
+        stale_draft = False
     port = reference["port"]
     requests = [(asset, index)] if index is not None else [(None, None)] * 2
     if assets is not None:
@@ -144,7 +149,7 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
             require(edited_history == (completion != "history_save")
                     and draft == (completion in ("history_draft", "history_clear", "history_stale"))
                     and cleared == (completion in ("history_clear", "history_stale"))
-                    and stale_draft == (completion == "history_stale"), "unexpected conversation revision")
+                    and (stale_draft or preserve_clear) == (completion == "history_stale"), "unexpected conversation revision")
         stored = history_value(edited=edited_history, draft=draft, cleared=cleared, stale_draft=stale_draft)
         for channel in STALE_PHASES[completion]:
             empty = completion == "history_save" and channel == "conversations:load"
@@ -194,7 +199,7 @@ def compare_sockets(rows, reference, *, index=None, asset=None, assets=None, lay
                 expected_body = compact_reply(draft=draft, cleared=cleared, stale_draft=stale_draft)
             elif completion == "history_stale" and name == CHECKPOINT:
                 payload = STALE_PAYLOAD.decode()
-                expected_body = STALE_REPLY
+                expected_body = CLEAR_REPLY if preserve_clear else STALE_REPLY
             elif completion == "history_clear" and name == CHECKPOINT:
                 payload = CLEAR_PAYLOAD.decode()
                 expected_body = CLEAR_REPLY
@@ -449,8 +454,8 @@ def preference_events(channel, records, seed, root, actual):
 
 
 def history_events(phase, channel, *, edited=False, stale=False, draft=False, cleared=False, duplicate=False,
-                   stale_draft=False):
-    """The stale message, duplicate clear and renderer checkpoint only read. The stale draft replaces."""
+                   stale_draft=False, preserve_clear=False):
+    """Only the v27 diagnostic publishes a new generation when a stale draft is replayed."""
     require(channel in STALE_PHASES.get(phase, ()) and (not stale or phase == "history_edit")
             and (not duplicate or phase == "history_clear"), "unexpected conversation channel")
     path = "/state/conversations.json"
@@ -460,7 +465,7 @@ def history_events(phase, channel, *, edited=False, stale=False, draft=False, cl
         events.append(exists)
     if phase != "history_save":
         if phase == "history_stale":
-            previous = history_value(cleared=True, stale_draft=channel == "conversations:load")
+            previous = history_value(cleared=True, stale_draft=channel == "conversations:load" and not preserve_clear)
         elif phase == "history_clear":
             previous = history_value(draft=True, cleared=duplicate)
         elif phase == "history_draft":
@@ -472,7 +477,7 @@ def history_events(phase, channel, *, edited=False, stale=False, draft=False, cl
         events += [dict(operation="file.is_private_regular_file", path=path, value=1, error=""),
                    dict(operation="file.read_regular_bytes", path=path, bytes=len(data), error="",
                         sha256=sha256(data).hexdigest(), limit=32505856)]
-    if channel == "conversations:save" and not (stale or duplicate):
+    if channel == "conversations:save" and not (stale or duplicate or (phase == "history_stale" and preserve_clear)):
         data = preference_bytes(history_value(edited=phase == "history_edit", draft=phase == "history_draft",
                                               cleared=phase == "history_clear", stale_draft=phase == "history_stale"))
         events.append(dict(operation="file.write_bytes_durable", path=path, bytes=len(data), error="",
@@ -499,8 +504,12 @@ def check_history_startup(events, settings_lock, *, saved, edited=False, draft=F
 
 def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=False,
                           completion=None, preferences=None, seed=None, restored_history=False, edited_history=False,
-                          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False):
+                          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False):
     """Check the entire HTTP phase, including wall clocks and locked missing-file decisions."""
+    if preserve_clear:
+        require(completion in ("history_stale", "history_read") or restored_history,
+                "unexpected clear preservation phase")
+        cleared, stale_draft = True, False
     begin = next((i for i, row in enumerate(events) if row["operation"] == "net.wait"), None)
     require(begin is not None, "missing guest HTTP phase")
     if renderer_checkpoint:
@@ -556,7 +565,7 @@ def check_lambda_services(events, order, *, layout=None, modified_ms=None, edit=
                                           stale_draft=stale_draft)
             elif name in STALE_PHASES.get(completion, ()):
                 expected = history_events(completion, name, edited=edited_history, draft=draft, cleared=cleared,
-                                          stale_draft=stale_draft,
+                                          stale_draft=stale_draft, preserve_clear=preserve_clear,
                                           stale=completion == "history_edit" and i == len(order) - 1,
                                           duplicate=completion == "history_clear" and i == len(order) - 1)
             elif name == COMMIT and edit:
@@ -593,6 +602,7 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
     sends = [i for i, row in enumerate(events) if row["operation"] == "net.send_some"]
     if assets is not None:
         static = assets
+        preserve_clear = policy.get("history_stale", {}).get("allow_replace") is False
         clients = policy["layout"]["reopen"]["clients"] if reopen else policy["clients"]
         members = policy["members"]
         if completion in (*COMPLETION, *STALE_PHASES):
@@ -615,7 +625,8 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
                                   edited_history="history_edit" in policy and completion in ("history_draft", "history_read"),
                                   draft="history_draft" in policy and completion == "history_read",
                                   cleared="history_clear" in policy and completion == "history_read",
-                                  stale_draft="history_stale" in policy and completion == "history_read")
+                                  stale_draft="history_stale" in policy and completion == "history_read",
+                                  preserve_clear=preserve_clear and completion in ("history_stale", "history_read"))
             sends = sends[:2]
             clients = 2
         elif edit_ms is not None:
@@ -637,7 +648,7 @@ def check_snapshot(run, policy, index, setup, *, asset=None, assets=None, layout
             check_lambda_services(events, order, layout=layout, restored_history=reopen and "history" in policy,
                                   edited_history=reopen and "history_edit" in policy, renderer_checkpoint=checkpoint,
                                   draft=reopen and "history_draft" in policy, cleared=reopen and "history_clear" in policy,
-                                  stale_draft=reopen and "history_stale" in policy,
+                                  stale_draft=reopen and "history_stale" in policy, preserve_clear=reopen and preserve_clear,
                                   modified_ms=run["layout"]["modified_ms"] if reopen else None)
             static = {name: data for name, data in assets.items() if name not in channels}
             sends = [i for i, name in zip(sends, order, strict=True) if name not in channels]
@@ -699,7 +710,7 @@ def check(pair, *, renderer_index=False, renderer_assets=False, renderer_session
                                  "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
                                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22",
                                  "a2e.linux.probe.v23", "a2e.linux.probe.v24", "a2e.linux.probe.v25",
-                                 "a2e.linux.probe.v26", "a2e.linux.probe.v27"),
+                                 "a2e.linux.probe.v26", "a2e.linux.probe.v27", "a2e.linux.probe.v28"),
             "package with --repeat-health first")
     require(sum((renderer_index, renderer_assets, renderer_session, asset is not None)) <= 1, "choose one comparison")
     renderer = renderer_index or renderer_assets or renderer_session or asset is not None

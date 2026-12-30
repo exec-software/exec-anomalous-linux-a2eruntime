@@ -20,6 +20,7 @@ programs feed two launch paths.
 | Restore a draft in the v25 test | An unsent draft advances the store to revision 3 and leaves the thread at revision 2 | The reopened WebView loads the draft and checkpoints it without another write |
 | Clear the draft in the v26 test | Clearing twice advances the store once, to revision 4 | The guest keeps the note at thread revision 2 and the reopened WebView shows an empty composer |
 | Replay a stale draft in the v27 diagnostic | An old save restores the deleted draft at revision 5 | The guest reproduces the application bug and the reopened WebView shows the old text |
+| Keep the draft cleared in the v28 test | The corrected build ignores the same old save | The guest reads the cleared store twice and reopens at revision 4 without another write |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -89,8 +90,9 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [conversation edits](docs/adr/0031-conversation-edit.md),
 [renderer checkpoints](docs/adr/0032-renderer-checkpoint.md),
 [unsent drafts](docs/adr/0033-conversation-draft.md),
-[clearing a draft](docs/adr/0034-clear-draft.md)
-and [replaying a stale draft](docs/adr/0035-stale-draft.md).
+[clearing a draft](docs/adr/0034-clear-draft.md),
+[replaying a stale draft](docs/adr/0035-stale-draft.md)
+and [preserving a clear](docs/adr/0036-preserve-clear.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
@@ -599,6 +601,26 @@ paths reproduced the same unwanted behavior. A build that preserves the
 clear will fail this diagnostic. Keep v26 as the control. The
 [comparison](docs/adr/0035-stale-draft.md) uses ten server launches and
 75 HTTP exchanges per side, with no model or personal data.
+
+## Verify that the draft stays cleared
+
+Use a fresh pair directory with the corrected Antimatter build. Keep the
+older build and its v27 report for comparison.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --preserve-clear
+python3 -B tests/check_live.py --preserve-clear "$PAIR" > "$PAIR/preserved.json"
+```
+
+Both tests send the same delayed revision 3 request after clearing the
+draft. The [v28 check](docs/adr/0036-preserve-clear.md) requires
+`matches_linux=true` and `stale_draft_restored=false`. Compare the
+`history` records under `guest.history_clear`, `guest.history_stale`,
+`guest.history_read` and `guest.reopen.live_server`. All four must show
+the same 276-byte file, empty draft map, store revision 4 and thread
+revision 2. The delayed save, independent read and WebView checkpoint
+have no permission to rewrite the conversation. A refused operation or
+an error reply fails the comparison.
 
 ## Execute a function without the Linux VM
 

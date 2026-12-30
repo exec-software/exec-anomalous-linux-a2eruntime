@@ -81,7 +81,8 @@ def check_session(renderer, policy, asset):
 
 def check_live(renderer, policy, session, *, first_run_profile=False, lambda_desktop=False, lambda_layout=False,
                lambda_edit=False, setup_completion=False, conversation_restart=False, conversation_edit=False,
-               renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False):
+               renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
+               preserve_clear=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -106,6 +107,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     require(2 <= clients <= 20, "invalid live renderer client count")
     require(sum((renderer / name).stat().st_size for name in ("index.html", *members)) <= 4194304,
             "live renderer exceeds total byte limit")
+    stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     conversation_draft = conversation_draft or clear_draft
     renderer_checkpoint = renderer_checkpoint or conversation_draft
@@ -202,6 +204,9 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
             "body_sha256": "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3",
         }
+        if preserve_clear:
+            expected["history_stale"]["allow_replace"] = False
+    if stale_draft and not preserve_clear:
         expected["checkpoint"].update(
             revision=5,
             body_sha256="5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e",
@@ -295,7 +300,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 28)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 29)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -515,7 +520,7 @@ def check(bundle, scratch):
                    lambda_layout=revision >= 19, lambda_edit=revision == 20, setup_completion=revision >= 21,
                    conversation_restart=revision >= 22, conversation_edit=revision >= 23,
                    renderer_checkpoint=revision >= 24, conversation_draft=revision >= 25, clear_draft=revision >= 26,
-                   stale_draft=revision == 27)
+                   stale_draft=revision >= 27, preserve_clear=revision == 28)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

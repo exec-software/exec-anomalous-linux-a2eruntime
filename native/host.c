@@ -226,6 +226,7 @@ int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
     int live = argc > 2 && !strcmp(argv[1], "--checkpoint-probe-fd") ? PROBE_CHECKPOINT :
+               argc > 2 && !strcmp(argv[1], "--history-replay-probe-fd") ? PROBE_HISTORY_REPLAY :
                argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
                argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
                argc > 2 && !strcmp(argv[1], "--history-read-probe-fd") ? PROBE_HISTORY_READ :
@@ -374,11 +375,11 @@ int main(int argc, char **argv) {
              * the checkpoint body and it must reread the saved history. */
             PROBE_NETWORK->initial[2] = HISTORY_PENDING;
             PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
-        } else if (live == PROBE_HISTORY_EDIT) {
-            /* Both saves read the current record. Only the first can
-             * replace it. The second must return the reconciled result. */
+        } else if (live == PROBE_HISTORY_EDIT || live == PROBE_HISTORY_REPLAY) {
+            /* Both calls read the current record. Only an edit may replace
+             * it. Replay pairs a delayed save with a short read-only load. */
             PROBE_NETWORK->initial[0] = PROBE_NETWORK->initial[1] = HISTORY_PENDING;
-            PROBE_NETWORK->long_posts = post_mask;
+            PROBE_NETWORK->long_posts = live == PROBE_HISTORY_REPLAY ? 1u << gets : post_mask;
             PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
         } else if (live == PROBE_HISTORY_SAVE) {
             /* Fresh load needs no snapshot. Its following save alone can

@@ -220,7 +220,8 @@ class StateGrantTests(unittest.TestCase):
             renderer_checkpoint=getattr(self, "renderer_checkpoint", False),
             conversation_draft=getattr(self, "conversation_draft", False),
             clear_draft=getattr(self, "clear_draft", False),
-            stale_draft=getattr(self, "stale_draft", False)))
+            stale_draft=getattr(self, "stale_draft", False),
+            preserve_clear=getattr(self, "preserve_clear", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1727,6 +1728,9 @@ class StateGrantTests(unittest.TestCase):
     def test_history_stale_reproduces_the_draft_returning_after_a_clear(self):
         self.check_edited_history(checkpoint=True, draft=True, clear=True, stale=True)
 
+    def test_history_replay_preserves_the_exact_clear_through_readback_and_checkpoint(self):
+        self.check_edited_history(checkpoint=True, draft=True, clear=True, preserve=True)
+
     def finish_history_edit(self):
         self.conversation_edit = True
         path = self.state / "conversations.json"
@@ -1915,11 +1919,53 @@ class StateGrantTests(unittest.TestCase):
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         return writer, saved
 
-    def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False):
+    def replay_after_clear(self, editor):
+        target = self.history_file
+        save, load = "conversations:save", "conversations:load"
+        self.assertEqual(self.history_body, self.clear_body)
+        with editor.reopen() as replay, patch("os.write", side_effect=AssertionError("replay wrote history")):
+            self.assertEqual(replay.setup_phase, "history_stale")
+            self.assertTrue(replay.stale_draft)
+            self.assertTrue(replay.replay_read_only)
+            self.assertTrue(replay.recovery_pending)
+            self.assertEqual(replay.history_revision, 4)
+            self.start_live_restart(replay)
+            for channel, reply in ((save, self.clear_receipt), (load, b'{"ok":true,"result":' + self.clear_body + b'}')):
+                self.http_request(replay, channel)
+                for _ in range(2 if channel == save else 1):
+                    self.assertEqual(replay.request(EXISTS, target), (1, ""))
+                self.assertEqual(replay.request("file.is_private_regular_file", target), (1, ""))
+                with self.assertRaises(ValueError):
+                    replay.movie_event("std_time.now")
+                with self.assertRaises(ValueError):
+                    replay.read_history(target, 768)
+                with self.assertRaises(ValueError):
+                    replay.write_history(target, self.stale_body, True)
+                self.assertEqual(replay.read_history(target, 32505856), self.clear_body)
+                with self.assertRaises(ValueError):
+                    replay.read_history(target, 32505856)
+                for body in (self.clear_body, self.draft_body, self.stale_body):
+                    for replace in (False, True):
+                        with self.assertRaises(ValueError):
+                            replay.write_history(target, body, replace)
+                with self.assertRaises(ValueError):
+                    replay.history_response(load if channel == save else save)
+                self.assertEqual(replay.history_response(channel), reply)
+                self.http_response(replay)
+                if channel == save:
+                    with self.assertRaisesRegex(ValueError, "incomplete live renderer"):
+                        replay.settings_evidence()
+            self.assertEqual(replay.settings_evidence(), self.settings)
+            self.assertEqual(replay.preferences_evidence(), self.preferences)
+            self.assertEqual(replay.history_evidence(), self.history)
+        return replay
+
+    def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False):
         self.renderer_checkpoint = checkpoint
         self.conversation_draft = draft
         self.clear_draft = clear
         self.stale_draft = stale
+        self.preserve_clear = preserve
         path = self.state / "conversations.json"
         editor, saved = self.finish_history_edit()
         if draft:
@@ -1928,7 +1974,10 @@ class StateGrantTests(unittest.TestCase):
             editor, saved = self.clear_history_draft(editor, saved)
         if stale:
             editor, saved = self.publish_history_draft(editor, saved, stale=True)
+        if preserve:
+            editor = self.replay_after_clear(editor)
         with editor.reopen() as reader:
+            self.assertFalse(reader.replay_read_only)
             reply = self.read_history(reader)
         if draft:
             # A receipt or a valid reply for the previous revision cannot
@@ -1940,6 +1989,8 @@ class StateGrantTests(unittest.TestCase):
                 wrong_replies.extend((self.clear_receipt, b'{"ok":true,"result":' + self.draft_body + b'}'))
             if stale:
                 wrong_replies.extend((self.stale_receipt, b'{"ok":true,"result":' + self.clear_body + b'}'))
+            if preserve:
+                wrong_replies.extend((self.stale_receipt, b'{"ok":true,"result":' + self.stale_body + b'}'))
             wrong_replies.append(reply.replace(b'"drafts":{}', b'"drafts":{"desk-1":{}}') if clear and not stale
                                  else reply.replace(b"Keep this draft.", b"Send this draft."))
             for wrong in wrong_replies:
@@ -1983,6 +2034,31 @@ class StateGrantTests(unittest.TestCase):
                 writer.write_history(self.history_file, self.clear_body, True)
             self.assertTrue(os.path.samestat(substitute, path.stat()))
             self.assertEqual(path.read_bytes(), self.draft_body)
+
+    def test_history_replay_refuses_a_substituted_clear_between_save_and_load(self):
+        self.preserve_clear = True
+        editor, saved = self.publish_history_draft(*self.finish_history_edit())
+        writer, saved = self.clear_history_draft(editor, saved)
+        with writer.reopen() as replay:
+            self.assertTrue(replay.replay_read_only)
+            self.start_live_restart(replay)
+            self.begin_history_edit(replay)
+            self.assertEqual(replay.history_response("conversations:save"), self.clear_receipt)
+            self.http_response(replay)
+            self.http_request(replay, "conversations:load")
+            self.assertEqual(replay.request(EXISTS, self.history_file), (1, ""))
+            self.assertEqual(replay.request("file.is_private_regular_file", self.history_file), (1, ""))
+            path = self.state / "conversations.json"
+            path.rename(self.state / "old")
+            path.write_bytes(self.clear_body)
+            path.chmod(0o600)
+            self.assertFalse(os.path.samestat(saved, path.stat()))
+            with self.assertRaises(ValueError):
+                replay.read_history(self.history_file, 32505856)
+            with self.assertRaises(ValueError):
+                replay.history_evidence()
+        with self.assertRaises(ValueError):
+            replay.reopen()
 
     def test_history_draft_rejects_a_substituted_base_after_reading_it(self):
         self.check_substituted_draft_base(stale=False)

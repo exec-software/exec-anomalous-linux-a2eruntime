@@ -213,8 +213,13 @@ def _history_exchange(root, port, channel, pid, *, fresh=False, edited=False, st
     return dict(_wire_receipt(peer, request, response, body), channel=channel, value=value)
 
 
-def _compact_save(root, port, pid, *, draft, publish, cleared=False, duplicate=False, stale_draft=False):
-    """A duplicate clear and the final renderer checkpoint must preserve the file."""
+def _compact_save(root, port, pid, *, draft, publish, cleared=False, duplicate=False, stale_draft=False,
+                  preserve_clear=False):
+    """The corrected stale save, duplicate clear and final checkpoint must preserve the file."""
+    if preserve_clear:
+        if publish or duplicate or not (draft and cleared):
+            raise ValueError("Expected a stale save against a cleared draft without publication")
+        stale_draft = False
     if ((duplicate and (not cleared or publish or stale_draft)) or (publish and not (draft or cleared))
             or (stale_draft and not (draft and cleared))):
         raise ValueError("Invalid compact save phase")
@@ -224,7 +229,9 @@ def _compact_save(root, port, pid, *, draft, publish, cleared=False, duplicate=F
              cleared=stale_draft or (cleared and not publish), stale_draft=stale_draft and not publish)
     before = _snapshot(path)
     changed_ns = path.lstat().st_ctime_ns
-    if publish or duplicate:
+    if preserve_clear:
+        payload = STALE_PAYLOAD
+    elif publish or duplicate:
         payload = STALE_PAYLOAD if stale_draft else CLEAR_PAYLOAD if cleared else DRAFT_PAYLOAD
     else:
         payload = checkpoint_payload(draft=draft, cleared=cleared, stale_draft=stale_draft)
@@ -240,7 +247,7 @@ def _compact_save(root, port, pid, *, draft, publish, cleared=False, duplicate=F
         if before[:2] == after[:2] or before[3] >= after[3]:
             raise ValueError("Linux draft save or clear did not replace the previous generation")
     elif before != after or changed_ns != path.lstat().st_ctime_ns:
-        raise ValueError("Linux duplicate or renderer checkpoint changed the conversation")
+        raise ValueError("Linux duplicate, stale save or renderer checkpoint changed the conversation")
     expected = compact_reply(draft=draft, cleared=cleared, stale_draft=stale_draft)
     if fields.get(b"content-type") != [b"application/json"] or body != expected:
         raise ValueError("Linux compact save did not return the required receipt")
@@ -569,7 +576,7 @@ def _edit_layout(root, port, layout):
 
 def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, first_run_profile=False,
          lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False,
-         renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False):
+         renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -666,7 +673,8 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
                         raise ValueError("Linux repeated clear differs from its first exchange")
                     continue
                 if completion in ("history_draft", "history_stale") and i == 0:
-                    exchanges.append(_compact_save(root, port, process.pid, publish=True, **state))
+                    exchanges.append(_compact_save(root, port, process.pid, publish=not preserve_clear,
+                                                   preserve_clear=preserve_clear, **state))
                     continue
                 fresh = completion == "history_save" and channel == "conversations:load"
                 stale = completion == "history_edit" and i == 1
@@ -698,12 +706,13 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
 def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None, live=False, first_run_profile=False,
                 lambda_desktop=False, layout=None, reopen_members=None, lambda_edit=False, setup_completion=False,
                 conversation_restart=False, conversation_edit=False, renderer_checkpoint=False, conversation_draft=False,
-                clear_draft=False, stale_draft=False):
+                clear_draft=False, stale_draft=False, preserve_clear=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
     if lambda_desktop and not first_run_profile:
         raise ValueError("Lambda desktop requires first-run profile reads")
+    stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     conversation_draft = conversation_draft or clear_draft
     renderer_checkpoint = renderer_checkpoint or conversation_draft
@@ -767,13 +776,15 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                         raise ValueError("Unexpected Linux state before setup")
             elif phase in history_phases:
                 mode = "--history-save-worker" if phase == "history_save" else "--history-read-worker"
-                if phase in ("history_edit", "history_draft", "history_clear", "history_stale"):
+                if preserve_clear and phase == "history_stale":
+                    mode = "--preserve-save-worker"
+                elif phase in ("history_edit", "history_draft", "history_clear", "history_stale"):
                     old_history = snapshots.pop(history)
                     if _snapshot(history) != old_history:
                         raise ValueError("Linux conversation changed before edit")
                     mode = {"history_edit": "--message-edit-worker", "history_draft": "--draft-save-worker",
                             "history_clear": "--clear-save-worker", "history_stale": "--stale-save-worker"}[phase]
-                elif stale_draft and phase == "history_read":
+                elif stale_draft and not preserve_clear and phase == "history_read":
                     mode = "--stale-read-worker"
                 elif clear_draft and phase == "history_read":
                     mode = "--clear-read-worker"
@@ -782,7 +793,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 order = [min(static)]
             elif saved:
                 mode = "--history-restart-worker" if conversation_restart else "--complete-worker"
-                if stale_draft:
+                if stale_draft and not preserve_clear:
                     mode = "--stale-restart-worker"
                 elif clear_draft:
                     mode = "--clear-restart-worker"
@@ -840,13 +851,18 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                                       draft=conversation_draft and phase not in ("history_save", "history_edit"),
                                       cleared=clear_draft and phase in ("history_clear", "history_stale",
                                                                         "history_read", "restart"),
-                                      stale_draft=stale_draft and phase in ("history_stale", "history_read", "restart"))
+                                      stale_draft=stale_draft and not preserve_clear and phase in (
+                                          "history_stale", "history_read", "restart"))
                     if preference_bytes(result.get("history")) != preference_bytes(record):
                         raise ValueError("Linux conversation changed after closing the server")
-                    if phase in ("history_save", "history_edit", "history_draft", "history_clear", "history_stale"):
+                    if phase in ("history_save", "history_edit", "history_draft", "history_clear") or (
+                            phase == "history_stale" and not preserve_clear):
                         snapshots[history] = _snapshot(history)
+                        changed_ns = history.lstat().st_ctime_ns
                         if phase != "history_save" and old_history[:2] == snapshots[history][:2]:
                             raise ValueError("Linux conversation generation not replaced")
+                    elif preserve_clear and history.lstat().st_ctime_ns != changed_ns:
+                        raise ValueError("Linux cleared conversation metadata changed after publication")
                     if phase == "history_save":
                         for lock in (settings.with_name("settings.lock"), history.with_name(".server.lock")):
                             snapshots[lock] = _snapshot(lock)
@@ -894,18 +910,20 @@ if __name__ == "__main__":
                         "--draft-read-worker": "history_read", "--draft-restart-worker": "history_restart",
                         "--clear-save-worker": "history_clear", "--clear-read-worker": "history_read",
                         "--clear-restart-worker": "history_restart", "--stale-save-worker": "history_stale",
-                        "--stale-read-worker": "history_read", "--stale-restart-worker": "history_restart"}
+                        "--stale-read-worker": "history_read", "--stale-restart-worker": "history_restart",
+                        "--preserve-save-worker": "history_stale"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True, reopen=True,
                               layout=sys.stdin.buffer.read(3073), completion=completion_modes[sys.argv[1]],
                               edited_history=sys.argv[1].startswith(("--message-", "--checkpoint-", "--draft-",
-                                                                    "--clear-", "--stale-")),
+                                                                    "--clear-", "--stale-", "--preserve-")),
                               renderer_checkpoint=sys.argv[1] in ("--checkpoint-worker", "--draft-restart-worker",
                                                                   "--clear-restart-worker", "--stale-restart-worker"),
-                              draft=sys.argv[1].startswith(("--draft-", "--clear-", "--stale-")),
-                              cleared=sys.argv[1].startswith(("--clear-", "--stale-")),
-                              stale_draft=sys.argv[1].startswith("--stale-"))))
+                              draft=sys.argv[1].startswith(("--draft-", "--clear-", "--stale-", "--preserve-")),
+                              cleared=sys.argv[1].startswith(("--clear-", "--stale-", "--preserve-")),
+                              stale_draft=sys.argv[1].startswith("--stale-"),
+                              preserve_clear=sys.argv[1] == "--preserve-save-worker")))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,
