@@ -844,8 +844,8 @@ and the next native milestones.
 ## Explore the existing ABI
 
 The operating system repository already contains the
-[wire types](https://github.com/exec-software/exec-anomalous/tree/main/crates/anomalous-abi)
-and the [ELF adapter](https://github.com/exec-software/exec-anomalous/tree/main/crates/anomalous-elf-adapter).
+[wire types](https://github.com/exec-software/exec-anomalous/tree/main/crates/abi)
+and the [ELF adapter](https://github.com/exec-software/exec-anomalous/tree/main/crates/elf-adapter).
 On an x86-64 Linux development host with Git and rustup, run their library
 tests without booting a guest.
 

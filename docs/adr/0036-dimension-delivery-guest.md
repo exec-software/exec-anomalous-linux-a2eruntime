@@ -45,3 +45,12 @@ For a real server and desktop, follow the [paired build](../../readme.md#repacka
 Run the upstream profile, delivery, Reliquary and native-call checks.
 Require byte-for-byte delivery of both editions and no published output
 on rejected deliveries.
+
+Run [profile verification](../../tests/verify_profile.sh) and the
+[GDB entry check](../../tests/check_entry_descriptor.sh) with the same
+signed bundle against both Anomalous source layouts. Each takes the OS
+root and bundle directory as arguments. The checks compile the codecs
+from `crates/elf-adapter` and `crates/native-runtime` as needed, falling
+back to the older `anomalous-` directory names when the source is absent.
+The Rust crate names are unchanged. Require both edition digests, the
+ANEL rejection checks and the live ANPG descriptor round trips to pass.
