@@ -185,9 +185,14 @@ including valid surrogate pairs. The 422-byte request yields the
 same document, full load and browser checkpoint as v32. Keep the
 24-byte executable headroom in mind when changing the interpreter.
 
-Next, compare a thread rename containing non-ASCII text on both
-paths. Check the compact receipt, thread and store revisions, draft
-preservation and reopened title before broadening the signed profile.
+[ADR 0045](docs/adr/0045-thread-rename.md) adds the v34 thread rename.
+The 104-byte receipt carries the new title, store revision 6 and thread
+revision 3. The draft, pin, note and selection survive an independent
+read and the reopened WebView checkpoint.
+
+Next, replay a delayed pre-rename save on both paths. Check that the
+new title survives without another write and that the reply reports
+both current revisions. Establish the Linux result before signing it.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

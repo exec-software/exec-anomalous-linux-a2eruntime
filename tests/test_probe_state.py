@@ -225,7 +225,8 @@ class StateGrantTests(unittest.TestCase):
             message_bookmark=getattr(self, "message_bookmark", False),
             remove_bookmark=getattr(self, "remove_bookmark", False),
             draft_revisions=getattr(self, "draft_revisions", False),
-            multiline_draft=getattr(self, "multiline_draft", False)))
+            multiline_draft=getattr(self, "multiline_draft", False),
+            thread_rename=getattr(self, "thread_rename", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1747,6 +1748,21 @@ class StateGrantTests(unittest.TestCase):
     def test_multiline_draft_survives_a_fresh_save_both_loads_and_the_read_only_checkpoint(self):
         self.check_edited_history(checkpoint=True, draft=True, multiline=True)
 
+    def test_rename_changes_both_revisions_and_survives_read_only_restart(self):
+        self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True)
+
+    def test_rename_requires_a_live_scope_and_boolean_flags(self):
+        grant = StateGrant(self.parent, "live", thread_rename=True)
+        self.assertTrue(grant.multiline_draft and grant.draft_revisions)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "startup", thread_rename=True)
+        for flag in (1, 0, None, ""):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", thread_rename=flag)
+        for other in ("message_bookmark", "clear_draft", "preserve_clear", "stale_draft"):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", thread_rename=True, **{other: True})
+
     def test_multiline_draft_requires_a_live_scope_and_boolean_flags(self):
         grant = StateGrant(self.parent, "live", multiline_draft=True)
         self.assertTrue(grant.draft_revisions and grant.conversation_draft)
@@ -1842,6 +1858,11 @@ class StateGrantTests(unittest.TestCase):
     multiline_text = (r'Café 東京 📝\u000aSave \"cafe' + '\u0301' + r'\" in C:\\notes').encode()
     multiline_body = stale_body.replace(b"Keep this draft.", multiline_text)
 
+    renamed_body = multiline_body.replace(b"A2E notebook", "Café 東京 📝".encode()).replace(
+        b'"revision":5', b'"revision":6').replace(b'"revision":2', b'"revision":3')
+    renamed_receipt = ('{"ok":true,"result":{"revision":6,"threads":['
+                       '{"id":"desk-1","revision":3,"title":"Café 東京 📝"}]}}').encode()
+
     def wrong_multiline_bodies(self):
         body = self.multiline_body
         return (self.fresh_body, body.replace(rb"\u000a", rb"\n"), body.replace(rb"\u000a", rb"\u000A"),
@@ -1849,7 +1870,7 @@ class StateGrantTests(unittest.TestCase):
                 body.replace("cafe\u0301".encode(), "café".encode()),
                 body.replace("é".encode(), rb"\u00e9"), body.replace("📝".encode(), b"\xf0\x9f\x93"))
 
-    def publish_history_draft(self, editor, prior, *, stale=False, pin=False, fresh=False):
+    def publish_history_draft(self, editor, prior, *, stale=False, pin=False, fresh=False, rename=False):
         path = self.state / "conversations.json"
         target = self.history_file
         body = self.stale_body if stale else self.draft_body
@@ -1864,12 +1885,16 @@ class StateGrantTests(unittest.TestCase):
                 body = self.multiline_body
                 self.assertEqual(sha256(body).hexdigest(),
                                  "98e6109f1559f14e313a2068015061beb1a5069f95188fae1d944a04612f65df")
+        if rename:
+            previous, body, receipt = self.multiline_body, self.renamed_body, self.renamed_receipt
+            self.assertEqual(sha256(body).hexdigest(), "e9c3eb5e0f6916e754e75386728cfd66cd69c4c338d155a5eaaf7a2755451e6b")
         self.assertEqual(self.history_body, previous)
         save, load = "conversations:save", "conversations:load"
         with editor.reopen() as writer:
-            self.assertEqual(writer.setup_phase, "history_fresh" if fresh else "history_bookmark" if pin else
+            self.assertEqual(writer.setup_phase, "history_rename" if rename else "history_fresh" if fresh else
+                             "history_bookmark" if pin else
                              "history_stale" if stale else "history_draft")
-            self.assertEqual(writer.history_revision, 4 if pin else 5 if stale or fresh else 3)
+            self.assertEqual(writer.history_revision, 6 if rename else 4 if pin else 5 if stale or fresh else 3)
             self.assertFalse(writer.checkpoint)
             self.assertTrue(writer.recovery_pending)
             self.start_live_restart(writer)
@@ -1882,6 +1907,13 @@ class StateGrantTests(unittest.TestCase):
                 writer.history_evidence()
             # The original thread and its message must remain intact.
             text = b"Fresh edit after restart." if fresh else b"Keep this draft."
+            if rename:
+                text = self.multiline_text
+                for other in (body.replace('"title":"Café'.encode(), '"title":"Cafe\u0301'.encode()),
+                              body.replace(b'"revision":6', b'"revision":5'),
+                              body.replace(b'"pinnedAt":1700000000001', b'"pinnedAt":null')):
+                    with self.subTest(body=other), self.assertRaises(ValueError):
+                        writer.write_history(target, other, True)
             if fresh:
                 if self.multiline_draft:
                     text = self.multiline_text
@@ -1893,7 +1925,8 @@ class StateGrantTests(unittest.TestCase):
                                         (target, body + b" ", True),
                                         (target, body.replace(text, b"Send this draft."), True),
                                         (target, body.replace(b"Keep this note", b"Drop this note"), True),
-                                        (target, body.replace(b'"revision":2', b'"revision":3'), True),
+                                        (target, body.replace(b'"revision":3' if rename else b'"revision":2',
+                                                              b'"revision":1'), True),
                                         (target, body.replace(b'"attachments":[]', b'"attachments":[1]'), True),
                                         ("/state/user.json", body, True)):
                 with self.subTest(target=name, data=data, replace=replace), self.assertRaises(ValueError):
@@ -1929,7 +1962,7 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                size = 476 if pin else 364 if fresh and self.multiline_draft else 338 if fresh else 329
+                size = 369 if rename else 476 if pin else 364 if fresh and self.multiline_draft else 338 if fresh else 329
                 self.assertEqual(self.history, dict(value=json.loads(body), bytes=size, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
         self.history_body = body
@@ -2073,7 +2106,8 @@ class StateGrantTests(unittest.TestCase):
         return replay
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
-                             remove=False, revisions=False, multiline=False):
+                             remove=False, revisions=False, multiline=False, rename=False):
+        self.thread_rename = rename
         self.multiline_draft = multiline
         self.draft_revisions = revisions
         revisions = revisions or multiline
@@ -2095,6 +2129,8 @@ class StateGrantTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(saved, current))
             self.assertEqual((current.st_mtime_ns, current.st_ctime_ns), (saved.st_mtime_ns, saved.st_ctime_ns))
             editor, saved = self.publish_history_draft(editor, saved, fresh=True)
+            if rename:
+                editor, saved = self.publish_history_draft(editor, saved, rename=True)
         elif remove:
             editor, saved = self.publish_history_draft(editor, saved, pin=True)
             editor, saved = self.publish_two_saves(editor, saved, remove=True)
@@ -2127,7 +2163,13 @@ class StateGrantTests(unittest.TestCase):
             if revisions:
                 wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
                                      for data in (self.newer_body, self.stale_body))
-                if multiline:
+                if rename:
+                    self.assertEqual(len(reply), 390)
+                    self.assertEqual(sha256(reply).hexdigest(),
+                                     "138e536d56b0d992878998561be26b4870e89799598cc91f6755b7ec90f30d01")
+                    wrong_replies.extend((self.renamed_receipt, b'{"ok":true,"result":' + self.multiline_body + b'}',
+                                          reply.replace(b'"revision":3', b'"revision":2')))
+                elif multiline:
                     self.assertEqual(len(reply), 385)
                     self.assertEqual(sha256(reply).hexdigest(),
                                      "0353c87b760a514e248a800eabce5b18064cd393ec0d0b34e09a49035d3528ca")

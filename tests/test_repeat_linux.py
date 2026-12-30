@@ -619,7 +619,7 @@ class LinuxRendererTests(unittest.TestCase):
             "history_fresh", "history_read",
         ])
         for mode in ("clear_draft", "stale_draft", "preserve_clear", "message_bookmark", "remove_bookmark"):
-            for flag in ("draft_revisions", "multiline_draft", "unicode_escapes"):
+            for flag in ("draft_revisions", "multiline_draft", "unicode_escapes", "thread_rename"):
                 with self.subTest(mode=mode, flag=flag):
                     with self.assertRaisesRegex(ValueError, "different conversation histories"):
                         linux.check_linux(self.root, **{flag: True, mode: True})
@@ -627,6 +627,8 @@ class LinuxRendererTests(unittest.TestCase):
             linux.check_linux(self.root, multiline_draft=1)
         with self.assertRaisesRegex(ValueError, "boolean Unicode"):
             linux.check_linux(self.root, unicode_escapes=1)
+        with self.assertRaisesRegex(ValueError, "boolean thread rename"):
+            linux.check_linux(self.root, thread_rename=1)
 
     def test_multiline_draft_keeps_utf8_and_distinguishes_browser_and_stored_lf(self):
         data = linux.preference_bytes(linux.MULTILINE_HISTORY)
@@ -674,9 +676,34 @@ class LinuxRendererTests(unittest.TestCase):
         self.assertEqual(json.loads(request), json.loads(linux.MULTILINE_PAYLOAD))
         self.check_revision_saves(unicode_escapes=True)
 
-    def check_revision_saves(self, *, multiline=False, unicode_escapes=False):
+    def test_rename_changes_only_the_title_and_revisions_then_reopens_read_only(self):
+        self.assertEqual(list(linux.RENAME_PHASES),
+                         [*list(linux.REVISIONS_PHASES)[:-1], "history_rename", "history_read"])
+        self.assertEqual(linux.RENAME_PHASES["history_rename"], [linux.CHECKPOINT, "conversations:load"])
+        self.assertEqual(linux.RENAME_PAYLOAD,
+                         linux.MULTILINE_CHECKPOINT_PAYLOAD.replace(b"A2E notebook", "Café 東京 📝".encode()))
+        for raw, size, digest in (
+                (linux.RENAME_PAYLOAD, 405, "5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212"),
+                (linux.RENAME_REPLY, 104, "782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1"),
+                (linux.RENAME_CHECKPOINT_PAYLOAD, 405,
+                 "e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f"),
+                (linux.preference_bytes(linux.RENAMED_HISTORY), 369,
+                 "e9c3eb5e0f6916e754e75386728cfd66cd69c4c338d155a5eaaf7a2755451e6b"),
+                (linux.preference_body(linux.RENAMED_HISTORY), 390,
+                 "138e536d56b0d992878998561be26b4870e89799598cc91f6755b7ec90f30d01")):
+            self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+        expected = deepcopy(linux.MULTILINE_HISTORY)
+        expected.update(revision=6)
+        expected["threads"][0].update(title="Café 東京 📝", revision=3)
+        self.assertEqual(linux.RENAMED_HISTORY, expected)
+        self.check_revision_saves(thread_rename=True)
+
+    def check_revision_saves(self, *, multiline=False, unicode_escapes=False, thread_rename=False):
+        unicode_escapes = unicode_escapes or thread_rename
         multiline = multiline or unicode_escapes
         mode = dict(multiline_draft=True) if multiline else dict(draft_revisions=True)
+        worker_mode = (dict(thread_rename=True) if thread_rename else
+                       dict(unicode_escapes=True) if unicode_escapes else mode)
         current = linux.MULTILINE_HISTORY if multiline else linux.FRESH_HISTORY
         edit = (linux.UNICODE_ESCAPES_PAYLOAD if unicode_escapes else
                 linux.MULTILINE_PAYLOAD if multiline else linux.FRESH_PAYLOAD)
@@ -730,7 +757,7 @@ class LinuxRendererTests(unittest.TestCase):
                 else:
                     linux._history_turns(self.root, 45678, os.getpid(), phase, edited=True, draft=True,
                                          message_bookmark=False, cleared=False, stale_draft=False, preserve_clear=False,
-                                         **(dict(unicode_escapes=True) if unicode_escapes else mode))
+                                         **worker_mode)
             self.assertIsNone(next(expected, None))
 
         with self.assertRaises(ValueError):
@@ -747,16 +774,31 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run("history_fresh", (edit, linux.UNPIN_REPLY, None))
         run("history_fresh", (edit, linux.UNPIN_REPLY, fresh), final)
+        if thread_rename:
+            mode = dict(thread_rename=True)
+            check_repeat.check_history(linux._history(self.root, multiline_draft=True), unicode_escapes=True)
+            with self.assertRaises(ValueError):
+                run("history_rename", (linux.RENAME_PAYLOAD, linux.RENAME_REPLY, None))
+            fresh = linux.preference_bytes(linux.RENAMED_HISTORY)
+            final = (load, linux.preference_body(linux.RENAMED_HISTORY), None)
+            run("history_rename", (linux.RENAME_PAYLOAD, linux.RENAME_REPLY, fresh), final)
+            body = linux.RENAME_CHECKPOINT_PAYLOAD
+            checkpoint = (body, linux.RENAME_REPLY, None)
+            with self.assertRaises(ValueError):
+                run("restart", (body, linux.UNPIN_REPLY, None))
         run("history_read", final)
         run("restart", checkpoint)
         record = linux._history(self.root, **mode)
-        check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline)
+        check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline, thread_rename=thread_rename)
         with self.assertRaises(ValueError):
-            linux._history(self.root, draft_revisions=True, multiline_draft=not multiline)
+            if thread_rename:
+                linux._history(self.root, multiline_draft=True)
+            else:
+                linux._history(self.root, draft_revisions=True, multiline_draft=not multiline)
         with self.assertRaises(ValueError):
             check_repeat.check_history(record, stale_draft=True)
         with self.assertRaises(ValueError):
-            run("restart", (body, linux.UNPIN_REPLY, fresh))
+            run("restart", (body, checkpoint[1], fresh))
 
     def test_renderer_checkpoint_requires_one_post_after_layout_reopen(self):
         asset = "assets/main-9s5300I9.js"
@@ -1311,9 +1353,10 @@ class RendererSessionTests(unittest.TestCase):
         restore = (b'{"channel":"surface:open-layout","args":[]}', linux.reopened_body(layout))
         checkpoint = (linux.BOOKMARK_CHECKPOINT_PAYLOAD, linux.CLEAR_REPLY)
 
-        def compare(phase, *messages, removing=False, revising=False, multiline=False, escaped=False):
+        def compare(phase, *messages, removing=False, revising=False, multiline=False, escaped=False, rename=False):
             reopened = phase == "restart"
-            expected_reply = linux.UNPIN_REPLY if removing or revising else checkpoint[1]
+            expected_reply = (linux.RENAME_REPLY if rename else
+                              linux.UNPIN_REPLY if removing or revising else checkpoint[1])
             assets = ({linux.OPEN_LAYOUT: restore[1], linux.CHECKPOINT: expected_reply} if reopened
                       else {member: self.assets[member]})
             rows, exchanges = [], []
@@ -1352,7 +1395,7 @@ class RendererSessionTests(unittest.TestCase):
                                          reopen=True, completion=phase, edited_history=True, draft=True,
                                          message_bookmark=not revising, remove_bookmark=removing,
                                          draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
-                                         renderer_checkpoint=reopened, layout=layout)
+                                         thread_rename=rename, renderer_checkpoint=reopened, layout=layout)
 
         compare("history_bookmark", post, replay)
         compare("history_stale", replay, read)
@@ -1435,6 +1478,25 @@ class RendererSessionTests(unittest.TestCase):
             compare("history_fresh", multiline, multiline_read, revising=True, escaped=True)
         with self.assertRaises(ValueError):
             compare("restart", restore, escaped_checkpoint, revising=True, escaped=True)
+
+        rename = (linux.RENAME_PAYLOAD, linux.RENAME_REPLY)
+        renamed_read = (load, linux.preference_body(linux.RENAMED_HISTORY))
+        renamed_checkpoint = (linux.RENAME_CHECKPOINT_PAYLOAD, linux.RENAME_REPLY)
+        compare("history_fresh", escaped, multiline_read, revising=True, rename=True)
+        compare("history_rename", rename, renamed_read, revising=True, rename=True)
+        compare("history_read", renamed_read, revising=True, rename=True)
+        compare("restart", restore, renamed_checkpoint, revising=True, rename=True)
+        with self.assertRaises(ValueError):
+            compare("history_rename", rename, renamed_read, revising=True, escaped=True)
+        for phase, messages in (("history_fresh", (escaped, renamed_read)),
+                                ("history_rename", ((multiline_checkpoint[0], linux.RENAME_REPLY), renamed_read)),
+                                ("history_rename", (renamed_checkpoint, renamed_read)),
+                                ("history_rename", ((rename[0], linux.UNPIN_REPLY), renamed_read)),
+                                ("history_rename", (rename, multiline_read)),
+                                ("history_read", (multiline_read,)), ("restart", (restore, rename)),
+                                ("restart", (restore, multiline_checkpoint))):
+            with self.subTest(phase=phase, rename=True), self.assertRaises(ValueError):
+                compare(phase, *messages, revising=True, rename=True)
 
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
@@ -1642,9 +1704,16 @@ class RendererSessionTests(unittest.TestCase):
         revisions = dict(draft=True, draft_revisions=True)
         newer_read = check_repeat.history_events("history_read", "conversations:load", newer_draft=True)
 
-        def check_edit_phase(phase, *, removing=False, revising=False, multiline=False):
-            publishing = phase in ("history_bookmark", "history_unpin", "history_newer", "history_fresh")
-            if revising:
+        def check_edit_phase(phase, *, removing=False, revising=False, multiline=False, renaming=False):
+            publishing = phase in ("history_bookmark", "history_unpin", "history_newer",
+                                   "history_fresh", "history_rename")
+            if renaming:
+                mode = dict(draft=True, thread_rename=True)
+                phases = linux.RENAME_PHASES
+                recovery = check_repeat.history_events("history_read", "conversations:load", multiline_draft=True,
+                                                       thread_rename=phase != "history_rename")
+                initial, size, previous_edit = 364, 369, "history_rename"
+            elif revising:
                 mode = dict(revisions, multiline_draft=multiline)
                 fresh_read = check_repeat.history_events("history_read", "conversations:load", **mode)
                 phases = linux.REVISIONS_PHASES
@@ -1703,6 +1772,8 @@ class RendererSessionTests(unittest.TestCase):
         for phase in ("history_newer", "history_stale", "history_fresh", "history_read", "restart"):
             check_edit_phase(phase, revising=True)
             check_edit_phase(phase, revising=True, multiline=True)
+        for phase in ("history_rename", "history_read", "restart"):
+            check_edit_phase(phase, renaming=True)
 
         original = sample_layout()
         edited = linux.edited_layout(original)

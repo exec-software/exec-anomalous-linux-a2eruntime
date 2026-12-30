@@ -1420,7 +1420,8 @@ class SignedTests(unittest.TestCase):
                                      (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
                                      (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3),
                                      (self.unpin_policy(draft), 3), (self.revisions_policy(draft), 3),
-                                     (self.multiline_policy(draft), 3), (self.escaped_policy(draft), 3)):
+                                     (self.multiline_policy(draft), 3), (self.escaped_policy(draft), 3),
+                                     (self.renamed_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1432,7 +1433,8 @@ class SignedTests(unittest.TestCase):
                                message_bookmark="history_bookmark" in live, remove_bookmark="history_unpin" in live,
                                draft_revisions="history_newer" in live,
                                multiline_draft=candidate["schema"] == "a2e.linux.probe.v32",
-                               unicode_escapes=candidate["schema"] == "a2e.linux.probe.v33")
+                               unicode_escapes=candidate["schema"] == "a2e.linux.probe.v33",
+                               thread_rename=candidate["schema"] == "a2e.linux.probe.v34")
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1739,6 +1741,56 @@ class SignedTests(unittest.TestCase):
         profile["live"]["history_fresh"]["body_sha256"] = (
             "0de24b83703686557908167c3aa99ff805b3032144a46dc7071c94ca787c9192")
         return profile
+
+    def renamed_policy(self, draft):
+        profile = self.escaped_policy(draft)
+        profile["schema"] = "a2e.linux.probe.v34"
+        live = profile["live"]
+        live["history_rename"] = dict(
+            live["history_fresh"], base_revision=5, title="Café 東京 📝",
+            body_sha256="5e3c70f2d62496b6fe64e20642979e69b175c77d1130a19cefabe2b93c888212",
+        )
+        del live["history_rename"]["draft"]
+        live["checkpoint"].update(
+            revision=6,
+            body_sha256="e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f",
+            reply_sha256="782ce3f2916a1b9b204f0c36cf0cb885def335a77c97e3072ee95285e4bc3eb1",
+        )
+        return profile
+
+    def test_v34_requires_a_separate_rename_at_store_five_and_thread_two(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        previous = self.escaped_policy(draft)
+        policy = self.report["linux_probe"] = self.renamed_policy(draft)
+        live = policy["live"]
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        check_live(renderer, live, profile["session"], thread_rename=True)
+        self.assertEqual(previous["live"]["history_fresh"], live["history_fresh"])
+        for source, target in ((previous, policy), (policy, previous)):
+            self.report["linux_probe"] = dict(source, schema=target["schema"])
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                check_live(renderer, source["live"], profile["session"],
+                           unicode_escapes=True, thread_rename=target is policy)
+        for phase, field, value in (
+                ("history_rename", "title", "Cafe\u0301 東京 📝"), ("history_rename", "base_revision", 5.0),
+                ("history_rename", "thread_revision", 3), ("history_rename", "draft", {}),
+                ("history_rename", "body_sha256", live["checkpoint"]["body_sha256"]),
+                ("checkpoint", "body_sha256", live["history_rename"]["body_sha256"]),
+                ("checkpoint", "reply_sha256", previous["live"]["checkpoint"]["reply_sha256"]),
+                ("checkpoint", "revision", 5)):
+            changed = self.report["linux_probe"] = deepcopy(policy)
+            changed["live"][phase][field] = value
+            with self.subTest(phase=phase, field=field), self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                check_live(renderer, changed["live"], profile["session"], thread_rename=True)
+        for flag in (True, 1, 0, None):
+            with self.assertRaisesRegex(ValueError, "thread rename"):
+                re.probe_policy("", self.files[re.DATA + "desktop.anpg"], thread_rename=flag)
 
     def test_v33_binds_the_escaped_save_and_the_same_raw_browser_checkpoint(self):
         _, profile, renderer = self.install_profile()
@@ -2560,6 +2612,8 @@ class SignedTests(unittest.TestCase):
                     install_probe(stage, self.report, multiline_draft=invalid)
                 with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
                     install_probe(stage, self.report, unicode_escapes=invalid)
+                with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
+                    install_probe(stage, self.report, thread_rename=invalid)
             install_probe(stage, self.report, multiline_draft=True)
             multiline = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(multiline, self.multiline_policy(draft))
@@ -2569,6 +2623,11 @@ class SignedTests(unittest.TestCase):
             escaped = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(escaped, self.escaped_policy(draft))
             check_live(stage / re.DATA / "renderer", escaped["live"], session["session"], unicode_escapes=True)
+            install_probe(stage, self.report, thread_rename=True)
+            renamed = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(renamed, self.renamed_policy(draft))
+            self.assertEqual(renamed["operations"], escaped["operations"])
+            check_live(stage / re.DATA / "renderer", renamed["live"], session["session"], thread_rename=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))
