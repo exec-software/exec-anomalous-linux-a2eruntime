@@ -167,12 +167,17 @@ Replay the older pinned checkpoint on two servers. The corrected server
 keeps the same 329-byte revision 5 document through the reopened
 WebView’s save. The guest refuses a second write on the affected build.
 
-Next, promote the separate newer-text and fresh-edit experiments into
-a paired test. Keep the newer unsent text at revision 4 through a stale
-save, then require one replacement for a fresh edit and verify it after
-restart. Preserve v27 on the affected build and v28 as the empty-draft
-control. The model-free profile disables typing. Keep model requests,
-event streaming and personal profiles separate.
+[ADR 0042](docs/adr/0042-draft-revisions.md) brings the newer-text and
+fresh-edit experiments together in v31. Both delayed saves leave the
+newer draft at revision 4. A fresh edit advances the store once to
+revision 5. The reopened WebView submits the fresh text unchanged.
+The affected build instead attempts a second write in `history_newer`.
+
+Next, exercise a multiline draft with non-ASCII text and JSON escapes.
+Compare the exact saved bytes, restored text and WebView checkpoint
+within the existing limits. Preserve v27 on the affected build and v28
+as the empty-draft control. The model-free profile disables typing.
+Keep model requests, event streaming and personal profiles separate.
 Retain the smoke test, mixed run and hosted workflow.
 
 [ADR 0040](docs/adr/0040-dimension-delivery-guest.md) adds an optional

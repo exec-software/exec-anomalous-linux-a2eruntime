@@ -220,7 +220,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  first_run_profile=False, lambda_desktop=False, lambda_layout=False, lambda_edit=False,
                  setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
-                 message_bookmark=False, remove_bookmark=False):
+                 message_bookmark=False, remove_bookmark=False, draft_revisions=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -256,7 +256,11 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "message bookmark requires a signed draft without a clear")
     require(type(remove_bookmark) is bool and (not remove_bookmark or message_bookmark),
             "bookmark removal requires a signed bookmark")
-    version = (30 if remove_bookmark else 29 if message_bookmark else 28 if preserve_clear else 27 if stale_draft else
+    require(type(draft_revisions) is bool and
+            (not draft_revisions or (conversation_draft and not clear_draft and not message_bookmark)),
+            "draft revisions require a signed draft without a clear or bookmark")
+    version = (31 if draft_revisions else 30 if remove_bookmark else 29 if message_bookmark else
+               28 if preserve_clear else 27 if stale_draft else
                26 if clear_draft else 25 if conversation_draft else
                24 if renderer_checkpoint else 23 if conversation_edit else
                22 if conversation_restart else 21 if setup_completion else
@@ -433,8 +437,22 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
                 reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
             )
-        if stale_draft or message_bookmark:
-            # v30 delays the pinned v29 checkpoint. Earlier probes delay the v25 draft.
+        if draft_revisions:
+            # Both edits have the v25 draft limits. Only the first gets a delayed save.
+            draft = policy["live"]["history_draft"]
+            policy["live"]["history_newer"] = dict(
+                draft, base_revision=3, save=["conversations:save", "conversations:save"],
+                draft={"text": "This is a newer unsent message.", "attachments": []},
+                body_sha256="cf849d576929d09309b22b10a4efe81ccfabddf1e8bc4bb16bab978374e21047",
+                delayed_sha256=policy["live"]["checkpoint"]["body_sha256"],
+            )
+            policy["live"]["history_fresh"] = dict(
+                draft, base_revision=4, save=["conversations:save", "conversations:load"],
+                draft={"text": "Fresh edit after restart.", "attachments": []},
+                body_sha256="f43646c792466eadf0976ac76a37be9091497fbccb276d5426d0f7b024b729ea",
+            )
+        if stale_draft or message_bookmark or draft_revisions:
+            # v30 delays the pinned v29 checkpoint. The others delay the v25 draft.
             base = 4 if remove_bookmark else 3
             delayed = (policy["live"]["checkpoint"]["body_sha256"] if remove_bookmark else
                        "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
@@ -447,13 +465,14 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                 "mode": "receipt", "request_limit": 1024, "response_limit": 1024,
                 "body_sha256": delayed,
             }
-            if preserve_clear or message_bookmark:
+            if preserve_clear or message_bookmark or draft_revisions:
                 policy["live"]["history_stale"]["allow_replace"] = False
-        # Both end with a draft and no bookmark, but reach revision 5 differently.
-        if remove_bookmark or (stale_draft and not preserve_clear):
+        # The v27 and v30 documents are identical. Only v31 changes the draft text.
+        if draft_revisions or remove_bookmark or (stale_draft and not preserve_clear):
             policy["live"]["checkpoint"].update(
                 revision=5,
-                body_sha256="5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e",
+                body_sha256=("a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f" if draft_revisions else
+                             "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e"),
                 reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
             )
     return policy
@@ -541,19 +560,21 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v16", "a2e.linux.probe.v17", "a2e.linux.probe.v18", "a2e.linux.probe.v19",
                  "a2e.linux.probe.v20", "a2e.linux.probe.v21", "a2e.linux.probe.v22", "a2e.linux.probe.v23",
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
-                 "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30"),
+                 "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30", "a2e.linux.probe.v31"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
                 "bad WebView adapter identity")
         if probe["schema"] != "a2e.linux.probe.v1":
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
+            draft_revisions = probe["schema"] == "a2e.linux.probe.v31"
             remove_bookmark = probe["schema"] == "a2e.linux.probe.v30"
             message_bookmark = remove_bookmark or probe["schema"] == "a2e.linux.probe.v29"
             preserve_clear = probe["schema"] == "a2e.linux.probe.v28"
             stale_draft = preserve_clear or probe["schema"] == "a2e.linux.probe.v27"
             clear_draft = stale_draft or probe["schema"] == "a2e.linux.probe.v26"
-            conversation_draft = message_bookmark or clear_draft or probe["schema"] == "a2e.linux.probe.v25"
+            conversation_draft = (draft_revisions or message_bookmark or clear_draft
+                                  or probe["schema"] == "a2e.linux.probe.v25")
             renderer_checkpoint = conversation_draft or probe["schema"] == "a2e.linux.probe.v24"
             conversation_edit = renderer_checkpoint or probe["schema"] == "a2e.linux.probe.v23"
             conversation_restart = conversation_edit or probe["schema"] == "a2e.linux.probe.v22"
@@ -607,7 +628,8 @@ def check_roles(report, spans):
                                   conversation_restart=conversation_restart, conversation_edit=conversation_edit,
                                   renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
                                   clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
-                                  message_bookmark=message_bookmark, remove_bookmark=remove_bookmark)
+                                  message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
+                                  draft_revisions=draft_revisions)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

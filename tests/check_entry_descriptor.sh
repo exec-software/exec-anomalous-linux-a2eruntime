@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 31)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 32)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -244,14 +244,15 @@ for role in ("server", "desktop"):
                                 raise ValueError("wrong conversation edit session")
                             with channel(session=[edit["member"]]) as edit_fd:
                                 capture(role, base, edit_fd, "history-edit")
-                        change = "bookmark" if revision in (29, 30) else "clear"
+                        change = "newer" if revision == 31 else "bookmark" if revision in (29, 30) else "clear"
                         replay_base = 4 if revision == 30 else 3
                         confirm = "conversations:load" if revision == 30 else "conversations:save"
                         for minimum, name, prior, second in ((25, "draft", 2, "conversations:load"),
                                                              (26, change, 3, confirm),
                                                              (30, "unpin", 4, "conversations:save"),
-                                                             (27, "stale", replay_base, "conversations:load")):
-                            if revision < minimum:
+                                                             (27, "stale", replay_base, "conversations:load"),
+                                                             (31, "fresh", 4, "conversations:load")):
+                            if revision < minimum or (name == "unpin" and revision != 30):
                                 continue
                             turn = policy["live"]["history_" + name]
                             if (turn["member"] != live[0] or turn["clients"] != 4 or turn["waits"] != 8 or
@@ -267,10 +268,14 @@ for role in ("server", "desktop"):
                                     turn["bookmark"]["threadId"] != history["thread"]["id"] or
                                     (revision == 30 and "delayed_sha256" in turn)):
                                 raise ValueError("wrong message bookmark target or sequence")
-                            if name == "unpin" or (name == "bookmark" and revision == 29):
+                            if name in ("newer", "fresh"):
+                                text = "This is a newer unsent message." if name == "newer" else "Fresh edit after restart."
+                                if turn["draft"] != {"text": text, "attachments": []}:
+                                    raise ValueError("wrong draft contents")
+                            if name in ("unpin", "newer") or (name == "bookmark" and revision == 29):
                                 if turn["delayed_sha256"] != policy["live"]["history_stale"]["body_sha256"]:
                                     raise ValueError("wrong delayed save")
-                            read_only = revision in (28, 29, 30) and name == "stale"
+                            read_only = revision >= 28 and name == "stale"
                             if (read_only and turn.get("allow_replace") is not False or
                                     not read_only and "allow_replace" in turn):
                                 raise ValueError("wrong delayed save write permission")
@@ -289,7 +294,7 @@ for role in ("server", "desktop"):
                             clients = 1 + len(live) + 3
                             if (reopen["clients"] != clients or reopen["waits"] != 2 * clients or
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
-                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5}[revision] or
+                                    checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5, 31: 5}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -314,7 +319,7 @@ fn main() {
                   "layout-edit-server", "setup-save-server", "setup-read-server",
                   "history-save-server", "history-read-server", "history-edit-server", "history-draft-server",
                   "history-clear-server", "history-bookmark-server", "history-unpin-server",
-                  "history-stale-server", "checkpoint-server"] {
+                  "history-newer-server", "history-stale-server", "history-fresh-server", "checkpoint-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -338,7 +343,7 @@ fn main() {
                                   "setup-save-server" | "setup-read-server" | "history-save-server" |
                                   "history-read-server" | "history-edit-server" | "history-draft-server" |
                                   "history-clear-server" | "history-bookmark-server" | "history-unpin-server" |
-                                  "history-stale-server" |
+                                  "history-newer-server" | "history-stale-server" | "history-fresh-server" |
                                   "checkpoint-server") {
             service::file_read | service::clock_read
         } else {

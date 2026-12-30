@@ -1419,7 +1419,7 @@ class SignedTests(unittest.TestCase):
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
                                      (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
                                      (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3),
-                                     (self.unpin_policy(draft), 3)):
+                                     (self.unpin_policy(draft), 3), (self.revisions_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1428,7 +1428,8 @@ class SignedTests(unittest.TestCase):
                                renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
                                clear_draft="history_clear" in live, stale_draft="history_clear" in live and "history_stale" in live,
                                preserve_clear=candidate["schema"] == "a2e.linux.probe.v28",
-                               message_bookmark="history_bookmark" in live, remove_bookmark="history_unpin" in live)
+                               message_bookmark="history_bookmark" in live, remove_bookmark="history_unpin" in live,
+                               draft_revisions="history_newer" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1699,6 +1700,54 @@ class SignedTests(unittest.TestCase):
         live["history_stale"].update(base_revision=4, current_revision=5, body_sha256=pinned)
         live["checkpoint"] = self.stale_policy(draft)["live"]["checkpoint"]
         return dict(draft, schema="a2e.linux.probe.v30", live=live)
+
+    def revisions_policy(self, draft):
+        live = self.preserve_policy(draft)["live"]
+        live["history_newer"] = dict(
+            live["history_draft"], base_revision=3, save=["conversations:save"] * 2,
+            draft={"text": "This is a newer unsent message.", "attachments": []},
+            body_sha256="cf849d576929d09309b22b10a4efe81ccfabddf1e8bc4bb16bab978374e21047",
+            delayed_sha256=live["checkpoint"]["body_sha256"],
+        )
+        live["history_fresh"] = dict(
+            live["history_draft"], base_revision=4,
+            draft={"text": "Fresh edit after restart.", "attachments": []},
+            body_sha256="f43646c792466eadf0976ac76a37be9091497fbccb276d5426d0f7b024b729ea",
+        )
+        live["checkpoint"].update(
+            revision=5,
+            body_sha256="a23bdf98a853dacd06988356e5a7cba6e2e9458f6a11034f50a381b369b3b55f",
+            reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
+        )
+        return dict(draft, schema="a2e.linux.probe.v31", live=live)
+
+    def test_v31_binds_both_edits_the_replay_and_the_fresh_checkpoint(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        policy = self.report["linux_probe"] = self.revisions_policy(draft)
+        live = policy["live"]
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        check_live(renderer, live, profile["session"], draft_revisions=True)
+        with self.assertRaisesRegex(ValueError, "draft revisions"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], draft_revisions=True)
+        newer, fresh, replay = (live[k] for k in ("history_newer", "history_fresh", "history_stale"))
+        for changed in [dict(live, checkpoint=self.unpin_policy(draft)["live"]["checkpoint"]),
+                        dict(live, history_newer=dict(newer, delayed_sha256=fresh["body_sha256"])),
+                        dict(live, history_newer=dict(newer, save=fresh["save"])),
+                        dict(live, history_fresh=dict(fresh, base_revision=4.0)),
+                        dict(live, history_fresh=dict(fresh, draft=newer["draft"])),
+                        dict(live, history_fresh=dict(fresh, body_sha256=live["checkpoint"]["body_sha256"])),
+                        dict(live, history_stale=dict(replay, allow_replace=0)),
+                        dict(live, history_stale=dict(replay, current_revision=5)),
+                        dict(live, history_clear=self.clear_policy(draft)["live"]["history_clear"]),
+                        *({k: v for k, v in live.items() if k != omit}
+                          for omit in ("history_draft", "history_newer", "history_stale", "history_fresh"))]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                check_live(renderer, changed, profile["session"], draft_revisions=True)
 
     def test_v30_requires_readback_before_removal_and_the_old_pinned_save_twice(self):
         _, profile, renderer = self.install_profile()
