@@ -104,7 +104,7 @@ class DraftCase:
     record: bytes
     receipt: bytes
     checkpoint: bytes
-    repeat: bool = False
+    second_save: bytes | None = None
 
     @property
     def load(self):
@@ -112,9 +112,24 @@ class DraftCase:
 
 
 DRAFT = DraftCase("draft", 3, DRAFT_BASE, DRAFT_SAVE, DRAFT_FILE, DRAFT_RECEIPT, DRAFT_CHECKPOINT)
-CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, repeat=True)
+CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, CLEAR_SAVE)
 STALE = DraftCase("stale", 5, CLEAR_FILE, DRAFT_CHECKPOINT, STALE_FILE, STALE_RECEIPT, STALE_CHECKPOINT)
-PRESERVE = replace(CLEAR, prior=CLEAR_FILE, save=DRAFT_CHECKPOINT, repeat=False)
+PRESERVE = replace(CLEAR, prior=CLEAR_FILE, save=DRAFT_CHECKPOINT, second_save=None)
+
+
+def bookmark_case():
+    save = json.loads(DRAFT_CHECKPOINT)
+    patch = save["args"][0]
+    patch["pinned"] = [dict(id="pin-note-1", threadId="desk-1", messageId="note-1", createdAt=1700000000002,
+                            snippet="Keep this note after restart.", sourceName="Ada")]
+    first = json.dumps(save, separators=(",", ":")).encode()
+    record = json.dumps(dict(patch, version=1, revision=4), sort_keys=True, separators=(",", ":")).encode()
+    patch.update(revision=4, pinned=json.loads(record)["pinned"])
+    checkpoint = json.dumps(save, separators=(",", ":")).encode()
+    return DraftCase("bookmark", 4, DRAFT_FILE, first, record, CLEAR_RECEIPT, checkpoint, DRAFT_CHECKPOINT)
+
+
+BOOKMARK = bookmark_case()
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -390,7 +405,8 @@ def draft_turns(mode, case):
                 save.insert(-3, (publish, Exchange(probe.WRITE, HISTORY_PATH + case.record,
                                                    len(HISTORY_PATH), 1, value=1)))
             events += save
-        if saving and case.repeat:
+        if saving and case.second_save:
+            request = bridge_post(size=1024, body=case.second_save)
             last = post(3, request, case.name + "_receipt", case.receipt)
         else:
             last = post(3 if saving else 2, bridge_post("conversations:load"), case.name + "_load", case.load)
@@ -477,7 +493,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1240,7 +1256,7 @@ class CatalogGateTests(unittest.TestCase):
 
     def check_draft_sessions(self, case, *, save_mode="history-edit"):
         load = b'{"channel":"conversations:load","args":[]}'
-        last = {save_mode: case.save if case.repeat else load, "history-read": load,
+        last = {save_mode: case.second_save or load, "history-read": load,
                 "checkpoint": case.checkpoint}
         for mode, clients in ((save_mode, 4), ("history-read", 3), ("checkpoint", 5)):
             with self.subTest(mode=mode):
@@ -1257,6 +1273,15 @@ class CatalogGateTests(unittest.TestCase):
                 request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *received, mode=mode,
                                       kind="text", corrupt=choose_slots(*range(clients)))
                 self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], last[mode])
+
+    def test_bookmark_publishes_once_before_the_old_checkpoint_and_read_only_replay(self):
+        self.assertEqual(sha256(BOOKMARK.save).hexdigest(), "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        self.assertEqual(sha256(BOOKMARK.record).hexdigest(), "c077ca9f3ed3137209be015de8fd92fc1c97e18a30231ffa782bc7e582820e5e")
+        self.assertEqual(sha256(BOOKMARK.checkpoint).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+        self.check_draft_replacement(BOOKMARK)
+        self.check_draft_sessions(BOOKMARK)
+        replay = replace(BOOKMARK, prior=BOOKMARK.record, save=DRAFT_CHECKPOINT, second_save=None)
+        self.check_draft_sessions(replay, save_mode="history-replay")
 
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
@@ -1286,7 +1311,7 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(events[write_slot + 1][1].payload, case.receipt)
         self.assertEqual(json.loads(case.receipt)["result"]["revision"], case.revision)
         self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], 2)
-        self.assertEqual(events[-3][1].payload, case.receipt if case.repeat else case.load)
+        self.assertEqual(events[-3][1].payload, case.receipt if case.second_save else case.load)
         self.assertEqual([row.data for _, row in events if row.target == probe.READ],
                          [case.prior, case.prior, case.record])
         self.assertEqual([row.payload for _, row in events if row.target == probe.WRITE],
@@ -1316,6 +1341,9 @@ class CatalogGateTests(unittest.TestCase):
                                ("history-edit", "clear_save", CLEAR_SAVE),
                                ("history-read", "clear_file", CLEAR_FILE),
                                ("checkpoint", "clear_checkpoint", CLEAR_CHECKPOINT),
+                               ("history-edit", "bookmark_save", BOOKMARK.save),
+                               ("history-read", "bookmark_file", BOOKMARK.record),
+                               ("checkpoint", "bookmark_checkpoint", BOOKMARK.checkpoint),
                                ("history-edit", "stale_save", DRAFT_CHECKPOINT),
                                ("history-replay", "stale_save", DRAFT_CHECKPOINT),
                                ("history-read", "stale_file", STALE_FILE),

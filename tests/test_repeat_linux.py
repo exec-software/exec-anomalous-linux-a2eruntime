@@ -468,6 +468,94 @@ class LinuxRendererTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             exchange(change=lambda: path.write_bytes(linux.preference_bytes(linux.STALE_HISTORY)))
 
+    def test_message_bookmark_is_the_only_change_and_replay_keeps_the_same_file(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        path.write_bytes(linux.preference_bytes(linux.DRAFT_HISTORY))
+        os.utime(path, ns=(1, 1))
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+        data = linux.preference_bytes(linux.BOOKMARK_HISTORY)
+        self.assertEqual(len(data), 476)
+        self.assertEqual(sha256(data).hexdigest(), "c077ca9f3ed3137209be015de8fd92fc1c97e18a30231ffa782bc7e582820e5e")
+        payloads = {
+            "publish": (516, "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6"),
+            "replay": (369, "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3"),
+            "checkpoint": (516, "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191"),
+        }
+
+        def replace():
+            staged = path.with_suffix(".new")
+            staged.touch(mode=0o600)
+            staged.write_bytes(data)
+            staged.replace(path)
+
+        def exchange(operation, change=None, reply=linux.CLEAR_REPLY):
+            def respond(port, route, request, limit):
+                self.assertEqual((port, route, limit), (45678, "/api/bridge", 1024))
+                body = request.partition(b"\r\n\r\n")[2]
+                self.assertEqual((len(body), sha256(body).hexdigest()), payloads[operation])
+                if change:
+                    change()
+                return 45679, {b"content-type": [b"application/json"]}, reply, b"headers" + reply
+
+            with patch.object(linux, "_request", side_effect=respond):
+                if operation == "checkpoint":
+                    return linux._renderer_checkpoint(self.root, 45678, os.getpid(), draft=True, message_bookmark=True)
+                return linux._bookmark_save(self.root, 45678, os.getpid(), operation)
+
+        with self.assertRaises(ValueError):
+            exchange("publish")
+        published = exchange("publish", replace)
+        self.assertEqual(published["body_sha256"], "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+        before = linux._snapshot(path)
+        for operation in ("replay", "replay", "checkpoint"):
+            self.assertEqual(exchange(operation)["response_sha256"], published["response_sha256"])
+            self.assertEqual(linux._snapshot(path), before)
+        record = linux._history(self.root, message_bookmark=True)
+        check_repeat.check_history(record, message_bookmark=True)
+        with self.assertRaises(ValueError):
+            check_repeat.check_history(record, cleared=True)
+        for reply in (linux.DRAFT_REPLY, linux.STALE_REPLY, linux.preference_body(linux.BOOKMARK_HISTORY)):
+            with self.assertRaises(ValueError):
+                exchange("replay", reply=reply)
+        for operation in ("replay", "checkpoint"):
+            with self.assertRaises(ValueError):
+                exchange(operation, replace)
+        with self.assertRaises(ValueError):
+            exchange("replay", lambda: path.write_bytes(linux.preference_bytes(linux.STALE_HISTORY)))
+
+    def test_bookmark_workers_publish_a_draft_then_pin_once_and_replay_twice(self):
+        # Exercise the worker dispatch without launching a server for each step.
+        calls = []
+
+        def save(root, port, pid, payload, *, publish, prior, current):
+            calls.append((payload, publish, linux.history_value(edited=True, **prior),
+                          linux.history_value(edited=True, **current)))
+
+        with patch.object(linux, "_save_receipt", side_effect=save), patch.object(
+                linux, "_history_exchange", autospec=True) as read:
+            for phase in ("history_draft", "history_bookmark", "history_stale", "history_read"):
+                turns = linux._history_turns(self.root, 45678, os.getpid(), phase, edited=True, draft=True,
+                                             message_bookmark=phase != "history_draft", cleared=False,
+                                             stale_draft=False, preserve_clear=False)
+                self.assertEqual(len(turns), len(linux.BOOKMARK_PHASES[phase]))
+            self.assertEqual([entry.kwargs["message_bookmark"] for entry in read.call_args_list], [False, True, True])
+            self.assertTrue(all(entry.args[2] == "conversations:load" for entry in read.call_args_list))
+        self.assertEqual(calls, [
+            (linux.DRAFT_PAYLOAD, True, linux.EDITED_HISTORY, linux.DRAFT_HISTORY),
+            (linux.BOOKMARK_PAYLOAD, True, linux.DRAFT_HISTORY, linux.BOOKMARK_HISTORY),
+            (linux.STALE_PAYLOAD, False, linux.BOOKMARK_HISTORY, linux.BOOKMARK_HISTORY),
+            (linux.STALE_PAYLOAD, False, linux.BOOKMARK_HISTORY, linux.BOOKMARK_HISTORY),
+        ])
+
+    def test_message_bookmark_excludes_all_clear_scenarios(self):
+        self.assertEqual(list(linux.BOOKMARK_PHASES), ["history_save", "history_edit", "history_draft",
+                                                       "history_bookmark", "history_stale", "history_read"])
+        for option in ("clear_draft", "stale_draft", "preserve_clear"):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, "different conversation histories"):
+                linux.check_linux(self.root, message_bookmark=True, **{option: True})
+
     def test_renderer_checkpoint_requires_one_post_after_layout_reopen(self):
         asset = "assets/main-9s5300I9.js"
         surface, opened = linux.SURFACE_BODIES
@@ -1009,6 +1097,69 @@ class RendererSessionTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             linux._edit_layout(root, 45678, original)
 
+    def test_bookmark_comparison_requires_the_pin_then_the_old_request_in_wire_order(self):
+        from test_catalog_gate import browser_turn
+
+        layout = sample_layout()
+        member = self.members[0]
+        load = b'{"channel":"conversations:load","args":[]}'
+        post = (linux.BOOKMARK_PAYLOAD, linux.CLEAR_REPLY)
+        replay = (linux.STALE_PAYLOAD, linux.CLEAR_REPLY)
+        read = (load, linux.preference_body(linux.BOOKMARK_HISTORY))
+        restore = (b'{"channel":"surface:open-layout","args":[]}', linux.reopened_body(layout))
+        checkpoint = (linux.BOOKMARK_CHECKPOINT_PAYLOAD, linux.CLEAR_REPLY)
+
+        def compare(phase, *messages):
+            reopened = phase == "restart"
+            assets = ({linux.OPEN_LAYOUT: restore[1], linux.CHECKPOINT: checkpoint[1]} if reopened
+                      else {member: self.assets[member]})
+            rows, exchanges = [], []
+            static = [("/", self.index)] if reopened else [("/", self.index), ("/" + member, self.assets[member])]
+            for i, (target, body) in enumerate([*static, *messages]):
+                if isinstance(target, str):
+                    request = f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:34567\r\nConnection: close\r\n\r\n".encode()
+                else:
+                    query = json.loads(target)
+                    request = linux._post(34567, query["channel"], query["args"])
+                response = b"headers" + body
+                ref = linux._wire_receipt(45678 + i, request, response, body)
+                if isinstance(target, bytes):
+                    ref.update(channel=query["channel"], value=json.loads(body)["result"])
+                exchanges.append(ref)
+                # Reuse the freestanding VM's complete listener/peer sequence.
+                for _, event in browser_turn(i, request):
+                    op = event.target
+                    row = dict(operation=op, value=event.value, error="")
+                    if op == "net.listen":
+                        row.update(port=event.first)
+                    elif op == "net.wait":
+                        row.update(timeout_ms=event.first)
+                    elif op == "net.received":
+                        row.update(value=event.data.decode())
+                    elif op == "net.send_some":
+                        row.update(value=len(response), sha256=ref["response_sha256"], status=200,
+                                   body_bytes=len(body), body_sha256=ref["body_sha256"])
+                    elif op != "net.next_ready":
+                        row.update(handle=event.first, argument=event.second)
+                        if op == "net.peer_address":
+                            row.update(value=f"127.0.0.1:{56789+i}")
+                    rows.append(row)
+            check_repeat.compare_sockets(rows, dict(port=34567, exchanges=exchanges), index=self.index, assets=assets,
+                                         reopen=True, completion=phase, edited_history=True, draft=True,
+                                         message_bookmark=True, renderer_checkpoint=reopened, layout=layout)
+
+        compare("history_bookmark", post, replay)
+        compare("history_stale", replay, read)
+        compare("history_read", read)
+        compare("restart", restore, checkpoint)
+        for phase, messages in (("history_bookmark", (replay, post)), ("history_bookmark", (post, post)),
+                                ("history_bookmark", (post, checkpoint)), ("history_stale", (post, read)),
+                                ("history_stale", (replay, (load, linux.preference_body(linux.CLEARED_HISTORY)))),
+                                ("history_read", ((load, linux.preference_body(linux.STALE_HISTORY)),)),
+                                ("restart", (restore, post)), ("restart", (restore, replay))):
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                compare(phase, *messages)
+
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
         order = ["index.html", "surface:get", *self.members, "surface:open-layout"]
@@ -1205,6 +1356,43 @@ class RendererSessionTests(unittest.TestCase):
                             check_repeat.check_lambda_services(bad, channels, completion=phase, edited_history=draft_save)
             with self.assertRaises(ValueError):
                 check_repeat.check_lambda_services(trace, channels, completion="setup_read")
+
+        # Bookmarking forks after the draft. Only the first request publishes.
+        pin = dict(draft=True, message_bookmark=True)
+        bookmark_read = check_repeat.history_events("history_read", "conversations:load", **pin)
+        for phase in ("history_bookmark", "history_stale", "history_read", "restart"):
+            first = phase == "history_bookmark"
+            recovery = draft_read if first else bookmark_read
+            trace = [*recovery_prefix[:5], *recovery, *recovery_prefix[8:]]
+            if phase == "restart":
+                trace.extend(events)
+                channels = [linux.CHECKPOINT]
+                names = [*order, *channels]
+                options = dict(restored_history=True, edited_history=True, renderer_checkpoint=True, **pin)
+            else:
+                trace.append(acquire)
+                channels = names = linux.BOOKMARK_PHASES[phase]
+                options = dict(completion=phase, **pin)
+            for i, name in enumerate(channels):
+                actions = (check_repeat.history_events("history_edit", name, stale=True, **pin)
+                           if phase == "restart" else
+                           check_repeat.history_events(phase, name, stale=first and i == 1, **pin))
+                trace.extend(events[start:offset] + actions + events[offset+2:])
+            check_repeat.check_lambda_services(trace, names, **options)
+            reads = [row["bytes"] for row in trace if row["operation"] == "file.read_regular_bytes"]
+            self.assertEqual(reads, [329, 329, 476] if first else [476] * (1 + len(channels)))
+            writes = [row for row in trace if row["operation"] == "file.write_bytes_durable"]
+            self.assertEqual(len(writes), int(first))
+            if first:
+                publication, = writes
+                self.assertEqual((publication["bytes"], publication["replace"]), (476, True))
+                with self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services([r for r in trace if r is not publication], names, **options)
+            at = max(i for i, row in enumerate(trace) if row["operation"] == "file.read_regular_bytes")
+            for wrong in ([*trace[:at], dict(trace[at], bytes=329), *trace[at+1:]],
+                          [*trace[:at+1], publication, *trace[at+1:]]):
+                with self.subTest(phase=phase), self.assertRaises(ValueError):
+                    check_repeat.check_lambda_services(wrong, names, **options)
 
         original = sample_layout()
         edited = linux.edited_layout(original)

@@ -547,7 +547,8 @@ class ProbeTests(unittest.TestCase):
     def repeat_report(self, *, renderer_index=False, asset_members=None, renderer_session=False, live_fonts=None,
                       lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                      conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False):
+                      conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
+                      message_bookmark=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -560,7 +561,8 @@ class ProbeTests(unittest.TestCase):
                                         setup_completion=setup_completion, conversation_restart=conversation_restart,
                                         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
                                         conversation_draft=conversation_draft, clear_draft=clear_draft,
-                                        stale_draft=stale_draft, preserve_clear=preserve_clear)
+                                        stale_draft=stale_draft, preserve_clear=preserve_clear,
+                                        message_bookmark=message_bookmark)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -800,6 +802,61 @@ class ProbeTests(unittest.TestCase):
                 policy["live"]["history_edit"].update(change)
             with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, "conversation edit"):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_interrupted_bookmark_reports_the_guest_operation_before_collecting_completion_evidence(self):
+        listener = SimpleNamespace(complete=False)
+        blocked = dict(interop="file.write_bytes_durable", function="save_note", line=611)
+        error = r"history_bookmark stopped at file\.write_bytes_durable in save_note line 611"
+        for complete in (False, True):
+            listener.complete = complete
+            with self.assertRaisesRegex(ValueError, error):
+                probe._check_http_stop({"blocked": blocked}, listener, "history_bookmark")
+            with self.assertRaisesRegex(ValueError, "incomplete HTTP exchange"):
+                probe._check_http_stop({"status": "returned"}, listener, "history_bookmark")
+        waiting = {"blocked": dict(blocked, interop="net.wait")}
+        probe._check_http_stop(waiting, listener, "history_bookmark")
+        listener.complete = False
+        with self.assertRaisesRegex(ValueError, "incomplete HTTP exchange"):
+            probe._check_http_stop(waiting, listener, "history_bookmark")
+
+    def test_bookmark_requires_the_exact_pin_two_delayed_requests_and_reopened_save_before_launch(self):
+        name = "assets/main-12345678.js"
+        for change, error in (("bookmark", "message bookmark"), ("missing", "message bookmark"),
+                              ("initial", "message bookmark"), ("delayed", "message bookmark"),
+                              ("replay", "stale draft"), ("write", "stale draft"),
+                              ("clear", "draft clear"), ("downgrade", "unsigned message bookmark"),
+                              ("checkpoint", "renderer checkpoint")):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, message_bookmark=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            live = policy["live"]
+            turn = live["history_bookmark"]
+            if change == "bookmark":
+                turn["bookmark"]["messageId"] = "note-2"
+            elif change == "missing":
+                del live["history_bookmark"]
+            elif change == "initial":
+                turn["body_sha256"] = turn["delayed_sha256"]
+            elif change == "delayed":
+                turn["delayed_sha256"] = turn["body_sha256"]
+            elif change == "replay":
+                live["history_stale"]["body_sha256"] = turn["body_sha256"]
+            elif change == "write":
+                live["history_stale"]["allow_replace"] = 0
+            elif change == "clear":
+                live["history_clear"] = turn
+            elif change == "downgrade":
+                policy["schema"] = "a2e.linux.probe.v28"
+            else:
+                live["checkpoint"]["body_sha256"] = turn["body_sha256"]
+            with self.subTest(change=change), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, error):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()
