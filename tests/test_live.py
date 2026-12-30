@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import check_live as live
+import check_repeat as repeat
 import repeat_linux as linux
 
 
@@ -28,6 +29,31 @@ ADDRESS = f"http://127.0.0.1:{PORT}/"
 
 
 class LiveLinuxTests(unittest.TestCase):
+    def test_opposite_stale_save_outcomes_are_not_interchangeable(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for version, flag in ((27, "preserve_clear"), (28, "stale_draft"), (27, "message_bookmark"),
+                              (28, "message_bookmark"), (29, "clear_draft"), (29, "stale_draft"),
+                              (29, "preserve_clear")):
+            report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
+            with self.subTest(version=version), patch.object(live.reliquary, "snapshot", return_value=b""), \
+                    patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
+                    self.assertRaisesRegex(ValueError, "package with --" + flag.replace("_", "-")):
+                live.check(root, **{flag: True})
+
+    def test_repeat_checker_recognizes_the_bookmark_schema_without_guessing_future_versions(self):
+        pair = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bundle = pair / "anomalous"
+        (bundle / "libexec").mkdir(parents=True)
+        (bundle / "antimatter-next.re").touch()
+        (bundle / "libexec/reliquary.pub").touch()
+        for version in ("11", "12", "28", "29", "029", "30"):
+            report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
+            # A recognized schema must proceed to the independent session policy check.
+            message = "renderer-session" if version in ("12", "28", "29") else "repeat-health"
+            with self.subTest(version=version), patch.object(repeat.reliquary, "admit", return_value=({}, report, {})), \
+                    self.assertRaisesRegex(ValueError, "package with --" + message):
+                repeat.check(pair, renderer_session=True)
+
     def test_relocated_guest_excludes_hosted_launcher_and_interpreter(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source, guest = root / "bundle", root / "guest"
@@ -559,12 +585,96 @@ class LiveWebViewTests(unittest.TestCase):
         self.assertEqual(verify()[linux.CHECKPOINT], linux.STALE_REPLY)
         for change in (dict(base_revision=4), dict(current_revision=3), dict(thread_revision=5), dict(clients=3),
                        dict(mode="full"), dict(save=scope["save"][::-1]), dict(body_sha256=checkpoint["body_sha256"]),
-                       dict(drafts={}), dict(request_limit=2048)):
+                       dict(drafts={}), dict(request_limit=2048), dict(allow_replace=False)):
             self.policy["history_stale"] = scope | change
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify()
         self.policy["history_stale"] = scope
         self.policy["checkpoint"] = checkpoint | dict(body_sha256=scope["body_sha256"])
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_preserve_clear_requires_signed_no_replacement_and_the_original_clear_checkpoint(self):
+        again, verify = self.clear_desktop()
+        scope = dict(member=SCRIPT, clients=4, waits=8, request_limit=1024, response_limit=1024,
+                     save=["conversations:save", "conversations:load"], base_revision=3, current_revision=4,
+                     thread_revision=2, mode="receipt", allow_replace=False,
+                     body_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+        self.policy["history_stale"] = scope
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v28"
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.CLEAR_REPLY)
+        for change in (dict(allow_replace=True), dict(allow_replace=0), dict(allow_replace=None),
+                       dict(base_revision=4), dict(current_revision=5), dict(thread_revision=3),
+                       dict(body_sha256=self.policy["checkpoint"]["body_sha256"])):
+            self.policy["history_stale"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history_stale"] = {k: v for k, v in scope.items() if k != "allow_replace"}
+        with self.assertRaises(ValueError):
+            verify()
+        self.policy["history_stale"] = scope
+        checkpoint = self.policy["checkpoint"]
+        for change in (dict(revision=5), dict(body_sha256=sha256(linux.STALE_CHECKPOINT_PAYLOAD).hexdigest()),
+                       dict(reply_sha256=sha256(linux.STALE_REPLY).hexdigest())):
+            self.policy["checkpoint"] = checkpoint | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["checkpoint"] = checkpoint
+        again["live_server"]["history"]["value"] = linux.STALE_HISTORY
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_bookmark_requires_two_distinct_saves_and_a_pinned_revision_four_checkpoint(self):
+        again, verify = self.draft_desktop()
+        renderer = again["renderer"]
+        scope = dict(member=SCRIPT, clients=4, waits=8, request_limit=1024, response_limit=1024,
+                     save=["conversations:save"] * 2, base_revision=3, thread_revision=2, mode="receipt",
+                     bookmark=dict(linux.BOOKMARK),
+                     body_sha256="9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6",
+                     delayed_sha256="ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+        replay = dict(member=SCRIPT, clients=4, waits=8, request_limit=1024, response_limit=1024,
+                      save=["conversations:save", "conversations:load"], base_revision=3, current_revision=4,
+                      thread_revision=2, mode="receipt", body_sha256=scope["delayed_sha256"], allow_replace=False)
+        checkpoint = self.policy["checkpoint"] | dict(
+            revision=4, body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
+            reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+        self.policy["history_bookmark"] = scope
+        with self.assertRaises(ValueError):
+            verify()
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v29"
+        self.policy.update(history_stale=replay, checkpoint=checkpoint)
+        with self.assertRaises(ValueError):
+            verify()
+        data = linux.preference_bytes(linux.BOOKMARK_HISTORY)
+        again["live_server"]["history"] = dict(bytes=476, mode=0o600, modified_ms=207,
+                                                 value=linux.BOOKMARK_HISTORY, sha256=sha256(data).hexdigest())
+        renderer["bytes"] += 476 - 329
+        renderer["bridge_sha256"]["conversations:load"] = sha256(linux.preference_body(linux.BOOKMARK_HISTORY)).hexdigest()
+        renderer["bridge_sha256"][linux.CHECKPOINT] = checkpoint["reply_sha256"]
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.CLEAR_REPLY)
+        for change in (dict(base_revision=4), dict(thread_revision=3), dict(save=scope["save"][:1]),
+                       dict(bookmark=dict(linux.BOOKMARK, messageId="note-2")), dict(drafts={}),
+                       dict(body_sha256=scope["delayed_sha256"]), dict(delayed_sha256=scope["body_sha256"]),
+                       dict(body_sha256=checkpoint["body_sha256"])):
+            self.policy["history_bookmark"] = scope | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history_bookmark"] = scope
+        for change in (dict(allow_replace=True), dict(allow_replace=0), dict(body_sha256=scope["body_sha256"])):
+            self.policy["history_stale"] = replay | change
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify()
+        self.policy["history_stale"] = replay
+        self.policy["history_clear"] = {}
+        with self.assertRaises(ValueError):
+            verify()
+        del self.policy["history_clear"]
+        for body in (linux.CLEAR_CHECKPOINT_PAYLOAD, linux.BOOKMARK_PAYLOAD, linux.STALE_PAYLOAD):
+            self.policy["checkpoint"] = checkpoint | dict(body_sha256=sha256(body).hexdigest())
+            with self.assertRaises(ValueError):
+                verify()
+        self.policy["checkpoint"] = checkpoint
+        renderer["bridge_sha256"]["conversations:load"] = sha256(linux.preference_body(linux.DRAFT_HISTORY)).hexdigest()
         with self.assertRaises(ValueError):
             verify()
 
@@ -693,9 +803,47 @@ class LiveWebViewTests(unittest.TestCase):
                        dict(services=draft["services"]), dict(services=replay["services"][:-1])):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 live.check_restart(dict(first, history_stale=replay | change), second)
-        del first["history_clear"]
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second, preserve_clear=True)
+        compact = sha256(linux.CLEAR_REPLY).hexdigest()
+        full = sha256(linux.preference_body(linux.CLEARED_HISTORY)).hexdigest()
+        replay["history"] = second["live_server"]["history"] = first["history_read"]["history"] = cleared
+        first["history_read"]["services"][-1]["body_sha256"] = full
+        replay["services"][-2]["body_sha256"] = compact
+        replay["services"][-1]["body_sha256"] = full
+        sends[1]["body_sha256"] = compact
+        renderer["bridge_sha256"].update({"conversations:load": full, linux.CHECKPOINT: compact})
+        live.check_restart(first, second, preserve_clear=True)
         with self.assertRaises(ValueError):
             live.check_restart(first, second)
+        for phase in ("history_clear", "history_stale", "history_read"):
+            for invalid in (restored, dict(cleared, modified_ms=206)):
+                with self.subTest(phase=phase, invalid=invalid), self.assertRaises(ValueError):
+                    live.check_restart(first | {phase: dict(first[phase], history=invalid)}, second, preserve_clear=True)
+        del first["history_clear"]
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second, preserve_clear=True)
+        with self.assertRaises(ValueError):
+            live.check_restart(first, second)
+
+        full = sha256(linux.preference_body(linux.BOOKMARK_HISTORY)).hexdigest()
+        bookmark = dict(bytes=476, mode=0o600, modified_ms=205, value=linux.BOOKMARK_HISTORY,
+                        sha256=sha256(linux.preference_bytes(linux.BOOKMARK_HISTORY)).hexdigest())
+        first["history_bookmark"] = clear | dict(history=bookmark)
+        replay["history"] = first["history_read"]["history"] = second["live_server"]["history"] = bookmark
+        first["history_read"]["services"][-1]["body_sha256"] = replay["services"][-1]["body_sha256"] = full
+        renderer["bridge_sha256"]["conversations:load"] = full
+        live.check_restart(first, second, message_bookmark=True)
+        for options in ({}, dict(preserve_clear=True), dict(preserve_clear=True, message_bookmark=True)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                live.check_restart(first, second, **options)
+        for phase in ("history_bookmark", "history_stale", "history_read"):
+            for invalid in (cleared, restored, dict(bookmark, modified_ms=206)):
+                with self.subTest(phase=phase, invalid=invalid), self.assertRaises(ValueError):
+                    live.check_restart(first | {phase: dict(first[phase], history=invalid)}, second, message_bookmark=True)
+            missing = {name: row for name, row in first.items() if name != phase}
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                live.check_restart(missing, second, message_bookmark=True)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

@@ -52,7 +52,7 @@ REVISION = b"0123456789abcdef" * 4
 USER_PATH = b"/state/user.json"
 HISTORY_PATH = b"/state/conversations.json"
 HISTORY_RESTART_MODES = ("history-save", "history-read")
-HISTORY_MODES = (*HISTORY_RESTART_MODES, "history-edit")
+HISTORY_MODES = (*HISTORY_RESTART_MODES, "history-edit", "history-replay")
 CHECKPOINT = (
     b'{"channel":"conversations:save","args":[{"revision":2,"threads":[{"createdAt":1700000000000,'
     b'"id":"desk-1","messages":[{"content":"Keep this note after restart.","id":"note-1","role":"user"}],'
@@ -104,7 +104,7 @@ class DraftCase:
     record: bytes
     receipt: bytes
     checkpoint: bytes
-    repeat: bool = False
+    second_save: bytes | None = None
 
     @property
     def load(self):
@@ -112,8 +112,24 @@ class DraftCase:
 
 
 DRAFT = DraftCase("draft", 3, DRAFT_BASE, DRAFT_SAVE, DRAFT_FILE, DRAFT_RECEIPT, DRAFT_CHECKPOINT)
-CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, repeat=True)
+CLEAR = DraftCase("clear", 4, DRAFT_FILE, CLEAR_SAVE, CLEAR_FILE, CLEAR_RECEIPT, CLEAR_CHECKPOINT, CLEAR_SAVE)
 STALE = DraftCase("stale", 5, CLEAR_FILE, DRAFT_CHECKPOINT, STALE_FILE, STALE_RECEIPT, STALE_CHECKPOINT)
+PRESERVE = replace(CLEAR, prior=CLEAR_FILE, save=DRAFT_CHECKPOINT, second_save=None)
+
+
+def bookmark_case():
+    save = json.loads(DRAFT_CHECKPOINT)
+    patch = save["args"][0]
+    patch["pinned"] = [dict(id="pin-note-1", threadId="desk-1", messageId="note-1", createdAt=1700000000002,
+                            snippet="Keep this note after restart.", sourceName="Ada")]
+    first = json.dumps(save, separators=(",", ":")).encode()
+    record = json.dumps(dict(patch, version=1, revision=4), sort_keys=True, separators=(",", ":")).encode()
+    patch.update(revision=4, pinned=json.loads(record)["pinned"])
+    checkpoint = json.dumps(save, separators=(",", ":")).encode()
+    return DraftCase("bookmark", 4, DRAFT_FILE, first, record, CLEAR_RECEIPT, checkpoint, DRAFT_CHECKPOINT)
+
+
+BOOKMARK = bookmark_case()
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -367,8 +383,8 @@ def draft_turns(mode, case):
         events[-3] = net_call("send_some", peer, key, 0), Exchange("net.send_some", reply, first=peer, value=len(reply))
         return events
 
-    editing = mode == "history-edit"
-    events = [read_record(case.prior if editing else case.record)]
+    saving = mode in ("history-edit", "history-replay")
+    events = [read_record(case.prior if saving else case.record)]
     events += browser_turn(0, b"GET /", ("index", b"index.html"))
     events += browser_turn(1, b"GET /" + ASSET_NAME, ("asset", ASSET_NAME))
     if mode == "checkpoint":
@@ -379,18 +395,21 @@ def draft_turns(mode, case):
         request = bridge_post(size=1024, body=case.checkpoint)
         last = post(4, request, case.name + "_receipt", case.receipt)
     else:
-        if editing:
+        if saving:
             request = bridge_post(size=1024, body=case.save)
             save = post(2, request, case.name + "_receipt", case.receipt)
-            publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", case.name + "_file"),
-                       service("text.to_bytes", 1, "array<u8>"), *write(True)[3:]]
-            save[-3:-3] = [read_record(case.prior),
-                           (publish, Exchange(probe.WRITE, HISTORY_PATH + case.record, len(HISTORY_PATH), 1, value=1))]
+            save.insert(-3, read_record(case.prior))
+            if mode == "history-edit":
+                publish = [op("PUSH_CONST_STR", "history"), op("PUSH_CONST_STR", case.name + "_file"),
+                           service("text.to_bytes", 1, "array<u8>"), *write(True)[3:]]
+                save.insert(-3, (publish, Exchange(probe.WRITE, HISTORY_PATH + case.record,
+                                                   len(HISTORY_PATH), 1, value=1)))
             events += save
-        if editing and case.repeat:
+        if saving and case.second_save:
+            request = bridge_post(size=1024, body=case.second_save)
             last = post(3, request, case.name + "_receipt", case.receipt)
         else:
-            last = post(3 if editing else 2, bridge_post("conversations:load"), case.name + "_load", case.load)
+            last = post(3 if saving else 2, bridge_post("conversations:load"), case.name + "_load", case.load)
     last.insert(-3, read_record(case.record))
     return events + last
 
@@ -474,7 +493,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -790,7 +809,7 @@ class CatalogGateTests(unittest.TestCase):
         for mode, capacity in ((None, 8192), ("session", 8192), ("live", 8192), ("lambda", 10240), ("layout", 10240),
                                ("layout-reopen", 10240), ("layout-edit", 10240), ("checkpoint", 10240),
                                ("setup-save", 10240), ("setup-read", 10240),
-                               ("history-save", 10240), ("history-read", 10240), ("history-edit", 10240)):
+                               *((mode, 10240) for mode in HISTORY_MODES)):
             with self.subTest(mode=mode):
                 # The return instruction is appended by edition().
                 body = [padding] * (capacity - 2) + [op("PUSH_CONST", "1")]
@@ -1042,7 +1061,7 @@ class CatalogGateTests(unittest.TestCase):
     def test_history_recovery_reads_once_before_listen_without_authorizing_a_send(self):
         reply = Exchange(probe.READ, HISTORY_PATH, 32505856, data=b"x" * 768)
         read_length = [*history_read(), op("UNWRAP_VARIANT", "1", BYTES_RESULT, "array<u8>"), op("LEN")]
-        for mode in ("layout-reopen", "history-read", "history-edit", "checkpoint"):
+        for mode in ("layout-reopen", "history-read", "history-edit", "history-replay", "checkpoint"):
             self.assertEqual(self.invoke(read_length, reply, mode=mode), 768)
             self.invoke(history_read(32505855), mode=mode, failure=15)
             self.invoke([*read_length, *history_read()], reply, mode=mode, failure=15)
@@ -1184,11 +1203,62 @@ class CatalogGateTests(unittest.TestCase):
     def test_stale_draft_load_and_reopened_checkpoint_read_only_the_restored_record(self):
         self.check_draft_sessions(STALE)
 
-    def check_draft_sessions(self, case):
+    def test_history_replay_keeps_revision_four_during_load_and_checkpoint(self):
+        self.check_draft_sessions(PRESERVE, save_mode="history-replay")
+
+    def test_history_replay_only_accepts_a_long_first_post_in_a_fixed_four_client_session(self):
+        mode = "history-replay"
+        events = draft_turns(mode, PRESERVE)
+        body, replies = health_program(events)
+        self.invoke(body, mode=mode, role="desktop", denied="startup requires server role")
+        self.invoke(body, mode=mode, session_names=(b"index.html", ASSET_NAME, FONT_NAME),
+                    denied="bad renderer session")
+        self.invoke([*body, *net_call("wait", 100)], *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+        save, load = [i for i, (_, row) in enumerate(events)
+                      if row.target == "net.received" and row.data.startswith(b"POST")]
+        self.assertEqual([len(events[i][1].data) for i in (save, load)], [1024, 256])
+        body, replies = health_program(events[:save + 1])
+        request = self.invoke([*body, op("LOAD_LOCAL", "net.received")], *replies, mode=mode,
+                              kind="text", corrupt=choose_slots(0, 1, 2))
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], DRAFT_CHECKPOINT)
+        self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 1, 3), failure=15)
+        for index, size in ((save, 1025), (load, 257)):
+            body, replies = health_program(events[:index])
+            replies[-1] = replace(replies[-1], value=size)
+            if index == load:
+                # 257 passes the overall receive cap, then fails once the
+                # controller selects the short load slot at net.received.
+                call, row = events[index]
+                body.extend(call)
+                replies.append(replace(row, data=bridge_post("conversations:load", size)))
+            self.invoke(body, *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+
+    def test_history_replay_reads_on_recovery_and_before_both_replies_without_a_write(self):
+        mode = "history-replay"
+        events = draft_turns(mode, PRESERVE)
+        reads = [i for i, (_, row) in enumerate(events) if row.target == probe.READ]
+        self.assertEqual([events[i][1].data for i in reads], [CLEAR_FILE] * 3)
+        self.assertFalse(any(row.target == probe.WRITE for _, row in events))
+        self.assertEqual(events[reads[1] + 1][1].payload, CLEAR_RECEIPT)
+        self.assertEqual(events[reads[2] + 1][1].payload, CLEAR.load)
+        for i in reads[1:]:
+            before, replies = health_program(events[:i])
+            after, answers = health_program(events[:i + 1])
+            for call in (events[i + 1][0], history_read(32505855), history_write(), history_write(replace=True)):
+                self.invoke([*before, *call], *replies, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+            for call in (history_read(), history_write(), history_write(replace=True),
+                         net_call("send_some", events[i + 1][1].first, "oversize", 0)):
+                self.invoke([*after, *call], *answers, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+            reply = answers.pop()
+            for bad in (replace(reply, data=b""), replace(reply, data=b"x" * 769),
+                        replace(reply, status=3, data=b"unavailable")):
+                self.invoke(after, *answers, bad, mode=mode, corrupt=choose_slots(0, 1, 2, 3), failure=15)
+
+    def check_draft_sessions(self, case, *, save_mode="history-edit"):
         load = b'{"channel":"conversations:load","args":[]}'
-        last = {"history-edit": case.save if case.repeat else load, "history-read": load,
+        last = {save_mode: case.second_save or load, "history-read": load,
                 "checkpoint": case.checkpoint}
-        for mode, clients in (("history-edit", 4), ("history-read", 3), ("checkpoint", 5)):
+        for mode, clients in ((save_mode, 4), ("history-read", 3), ("checkpoint", 5)):
             with self.subTest(mode=mode):
                 events = draft_turns(mode, case)
                 body, replies = health_program(events)
@@ -1203,6 +1273,15 @@ class CatalogGateTests(unittest.TestCase):
                 request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *received, mode=mode,
                                       kind="text", corrupt=choose_slots(*range(clients)))
                 self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], last[mode])
+
+    def test_bookmark_publishes_once_before_the_old_checkpoint_and_read_only_replay(self):
+        self.assertEqual(sha256(BOOKMARK.save).hexdigest(), "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        self.assertEqual(sha256(BOOKMARK.record).hexdigest(), "c077ca9f3ed3137209be015de8fd92fc1c97e18a30231ffa782bc7e582820e5e")
+        self.assertEqual(sha256(BOOKMARK.checkpoint).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+        self.check_draft_replacement(BOOKMARK)
+        self.check_draft_sessions(BOOKMARK)
+        replay = replace(BOOKMARK, prior=BOOKMARK.record, save=DRAFT_CHECKPOINT, second_save=None)
+        self.check_draft_sessions(replay, save_mode="history-replay")
 
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
@@ -1232,7 +1311,7 @@ class CatalogGateTests(unittest.TestCase):
         self.assertEqual(events[write_slot + 1][1].payload, case.receipt)
         self.assertEqual(json.loads(case.receipt)["result"]["revision"], case.revision)
         self.assertEqual(json.loads(case.receipt)["result"]["threads"][0]["revision"], 2)
-        self.assertEqual(events[-3][1].payload, case.receipt if case.repeat else case.load)
+        self.assertEqual(events[-3][1].payload, case.receipt if case.second_save else case.load)
         self.assertEqual([row.data for _, row in events if row.target == probe.READ],
                          [case.prior, case.prior, case.record])
         self.assertEqual([row.payload for _, row in events if row.target == probe.WRITE],
@@ -1262,7 +1341,11 @@ class CatalogGateTests(unittest.TestCase):
                                ("history-edit", "clear_save", CLEAR_SAVE),
                                ("history-read", "clear_file", CLEAR_FILE),
                                ("checkpoint", "clear_checkpoint", CLEAR_CHECKPOINT),
+                               ("history-edit", "bookmark_save", BOOKMARK.save),
+                               ("history-read", "bookmark_file", BOOKMARK.record),
+                               ("checkpoint", "bookmark_checkpoint", BOOKMARK.checkpoint),
                                ("history-edit", "stale_save", DRAFT_CHECKPOINT),
+                               ("history-replay", "stale_save", DRAFT_CHECKPOINT),
                                ("history-read", "stale_file", STALE_FILE),
                                ("checkpoint", "stale_checkpoint", STALE_CHECKPOINT)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
@@ -1324,7 +1407,7 @@ class CatalogGateTests(unittest.TestCase):
                     replace(reply, status=3, data=b"unavailable")):
             self.invoke(before, *replies, bad, mode="checkpoint", corrupt=choose_slots(0, 2, 3, 4), failure=15)
 
-    def test_checkpoint_and_edit_are_the_only_seven_level_message_modes(self):
+    def test_checkpoint_edit_and_replay_are_the_only_seven_level_message_modes(self):
         self.assertEqual(len(CHECKPOINT), 316)
         self.assertEqual(sha256(CHECKPOINT).hexdigest(), "912fc2e069e007523be7ad263010ba04f13c15e4ca69ec4eff53171d517eb231")
 
@@ -1333,7 +1416,7 @@ class CatalogGateTests(unittest.TestCase):
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX"), op("STRLEN")]
 
-        for mode in ("checkpoint", "history-edit"):
+        for mode in ("checkpoint", "history-edit", "history-replay"):
             self.assertEqual(self.invoke(parse("checkpoint"), mode=mode), len(CHECKPOINT))
             self.invoke(parse("deeper"), mode=mode, failure=15)
         for mode in (None, "session", "layout", "layout-reopen", "history-save", "history-read"):
@@ -1605,9 +1688,7 @@ class CatalogGateTests(unittest.TestCase):
 
     def test_extended_clocks_and_local_storage_do_not_change_earlier_probes(self):
         clock = op("INTEROP_CALL", "std_time", "monotonic_milliseconds", "0", "i64")
-        for mode, count, limit in (("checkpoint", 1920, 288), ("history-edit", 1920, 288),
-                                   ("history-read", 1920, 288),
-                                   ("history-save", 1920, 288),
+        for mode, count, limit in (("checkpoint", 1920, 288), *((mode, 1920, 288) for mode in HISTORY_MODES),
                                    ("setup-read", 1920, 288), ("setup-save", 1920, 288),
                                    ("layout-edit", 1920, 288), ("layout-reopen", 1920, 288), ("layout", 1920, 288),
                                     ("lambda", 1920, 288), ("live", 1920, 288), ("session", 1920, 288),
@@ -1845,7 +1926,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 51200), ("live", 51200), ("lambda", 51200), ("layout", 51200),
                             ("layout-reopen", 51200), ("layout-edit", 51200), ("checkpoint", 51200),
                             ("setup-save", 51200), ("setup-read", 51200),
-                            ("history-save", 51200), ("history-read", 51200), ("history-edit", 51200)):
+                            *((mode, 51200) for mode in HISTORY_MODES)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(calls(limit), mode=mode, helpers=(helper,)), 0)
                 self.invoke(calls(limit + 1), mode=mode, helpers=(helper,), failure=12)
@@ -1864,7 +1945,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 3276800), ("live", 3276800), ("lambda", 3276800), ("layout", 3276800),
                             ("layout-reopen", 3276800), ("layout-edit", 3276800), ("checkpoint", 3276800),
                             ("setup-save", 3276800), ("setup-read", 3276800),
-                            ("history-save", 3276800), ("history-read", 3276800), ("history-edit", 3276800)):
+                            *((mode, 3276800) for mode in HISTORY_MODES)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.invoke(steps(limit), mode=mode), 0)
                 self.invoke(steps(limit + 1), mode=mode, failure=17)
@@ -1877,7 +1958,7 @@ class CatalogGateTests(unittest.TestCase):
                             ("session", 32768), ("live", 32768), ("lambda", 32768), ("layout", 32768),
                             ("layout-reopen", 32768), ("layout-edit", 32768), ("checkpoint", 32768),
                             ("setup-save", 32768), ("setup-read", 32768),
-                            ("history-save", 32768), ("history-read", 32768), ("history-edit", 32768)):
+                            *((mode, 32768) for mode in HISTORY_MODES)):
             with self.subTest(mode=mode):
                 # One aggregate header precedes the contiguous byte cells.
                 self.assertEqual(self.invoke(array(cells - 1), mode=mode), cells - 1)

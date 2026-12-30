@@ -10,6 +10,9 @@ import tempfile
 import unittest
 
 
+APPEND_OPS = ("append", "bounded_json:32505856:append")
+
+
 class Span(c.Structure):
     _fields_ = [("p", c.c_void_p), ("n", c.c_uint32)]
 
@@ -132,6 +135,80 @@ class NilDataTests(unittest.TestCase):
                          ["source exceeds the caller's JSON byte limit", ""])
         self.assertEqual(self.reply("bounded_json:6:optional_at", r'["\n"]'),
                          ["JSON output exceeds the caller's JSON byte limit", ""])
+
+    def test_append_preserves_order_and_adds_one_canonical_value(self):
+        # Match the six fields of an Antimatter message bookmark.
+        bookmark = dict(id="pin-note-1", threadId="desk-1", messageId="note-1", snippet="Keep this note after restart.",
+                        sourceName="Ada", createdAt=1700000000002)
+        pin = json.dumps(bookmark)
+        pinned = json.dumps([bookmark], separators=(",", ":"), sort_keys=True)
+        for op in APPEND_OPS:
+            with self.subTest(op=op):
+                self.assertEqual(self.reply(op, " [ ] ", pin, capacity=len(pinned)), ["", pinned])
+                self.assertIsNone(self.reply(op, "[]", pin, capacity=len(pinned)-1))
+                self.assertEqual(self.reply(op, pinned, pin), ["", pinned[:-1] + "," + pinned[1:]])
+                self.assertEqual(self.reply(op, ' [1, true, [] ] ', ' [false, null] '), ["", "[1,true,[],[false,null]]"])
+                self.assertEqual(self.reply(op, r'[{"z":1,"\u0061":-0},{}]', r' {"z":"\/\n","a":{"y":1E-2,"x":0}} '),
+                                 ["", r'[{"a":-0,"z":1},{},{"a":{"x":0,"y":1E-2},"z":"/\u000a"}]'])
+                for value in ("null", "false", "true", "-0", "2.00e+3", '""', '"[]"', "[]", "{}"):
+                    self.assertEqual(self.reply(op, "[0]", value), ["", "[0," + value + "]"])
+
+    def test_append_checks_both_complete_inputs_and_requires_zero_index(self):
+        for op in APPEND_OPS:
+            with self.subTest(op=op):
+                for source in ("{}", '{"child":[]}', "true", "null", "2", '"[]"'):
+                    self.assertEqual(self.reply(op, source, "0"), ["expected array", ""])
+                # The SDK checks the source shape before parsing the value.
+                self.assertEqual(self.reply(op, "{}", "["), ["expected array", ""])
+                for bad in ("", " ", "[", "[0,]", "[01]", "[1]x", "[] []", "{}x",
+                            r'[{"a":0,"\u0061":1}]', '[{"x":1,"y":}]', '["é"]', r'["\u0000"]'):
+                    self.assertIsNone(self.reply(op, bad, "0"), bad)
+                    self.assertIsNone(self.reply(op, "[0]", bad), bad)
+                for bad in ("1 2", "null,", "true]", "01", '{"x":2} trailing', r'{"a":1,"\u0061":2}', r'"\uD800"'):
+                    self.assertIsNone(self.reply(op, "[]", bad), bad)
+                for index in (-2**63, -1, 1, 2**32, 2**63-1):
+                    self.assertIsNone(self.reply(op, "[0]", "1", index=index))
+
+    def test_append_shares_the_node_and_depth_limits_with_the_source(self):
+        # The root array and 4,092 existing elements leave three nodes for the new item.
+        source = "[" + "0," * 4091 + "0]"
+        for op in APPEND_OPS:
+            with self.subTest(op=op):
+                self.assertEqual(self.reply(op, source, "[1,2]", capacity=16384), ["", source[:-1] + ",[1,2]]"])
+                self.assertIsNone(self.reply(op, source, "[1,2,3]", capacity=16384))
+                self.assertIsNone(self.reply(op, "[]", json.dumps(dict.fromkeys(range(17)))))
+                for envelope in (False, True):
+                    depth = 5 + int(envelope)
+                    item = "[" * depth + "0" + "]" * depth
+                    nested = "[" + item + "]"
+                    self.assertEqual(self.reply(op, "[]", item, message_envelope=envelope), ["", nested])
+                    self.assertEqual(self.reply(op, nested, "1", message_envelope=envelope), ["", nested[:-1] + ",1]"])
+                    self.assertIsNone(self.reply(op, "[]", nested, message_envelope=envelope))
+                    self.assertIsNone(self.reply(op, "[" + nested + "]", "1", message_envelope=envelope))
+
+    def test_append_enforces_guest_input_and_arena_bounds_independently(self):
+        for op in APPEND_OPS:
+            with self.subTest(op=op):
+                source, argument = " " * 65534 + "[]", "0" + " " * 65535
+                self.assertEqual(self.reply(op, source, argument, capacity=3), ["", "[0]"])
+                self.assertIsNone(self.reply(op, source + " ", "0"))
+                self.assertIsNone(self.reply(op, "[]", argument + " "))
+                for capacity in range(5):
+                    self.assertIsNone(self.reply(op, "[0]", "1", capacity=capacity))
+                self.assertEqual(self.reply(op, "[0]", "1", capacity=5), ["", "[0,1]"])
+                self.assertIsNone(self.reply(op, "{}", "1", capacity=len("expected array")-1))
+
+    def test_bounded_append_charges_input_bytes_then_the_canonical_output(self):
+        why = " exceeds the caller's JSON byte limit"
+        for limit, source, item, field in ((2, " []", "true", "source"), (3, "[]", "0   ", "argument"),
+                                           (2, "[]", "1", "JSON output"), (4, "[0]", "1", "JSON output"),
+                                           (9, "[]", r'"\n"', "JSON output")):
+            op = f"bounded_json:{limit}:append"
+            with self.subTest(op=op):
+                self.assertEqual(self.reply(op, source, item), [field + why, ""])
+                self.assertIsNone(self.reply(op, source, item, capacity=len(field + why)-1))
+        self.assertEqual(self.reply("bounded_json:3:append", "[]", "1"), ["", "[1]"])
+        self.assertEqual(self.reply("bounded_json:10:append", "[]", r'"\n"'), ["", r'["\u000a"]'])
 
     def test_array_items_returns_total_and_limited_prefix(self):
         op = "bounded_json:8388608:array_items"

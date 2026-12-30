@@ -21,14 +21,14 @@ typedef struct {
 /* Decode once. The bounded_json subset is deliberately smaller than the
  * ordinary NILData surface. The SDK only exposes key without a budget prefix. */
 enum Action {
-    ARRAY_ITEMS, OPTIONAL_AT, FROM_JSON, OPTIONAL_GET, KIND, SET, SIZE, SET_FIELDS, ERASE, HAS, TEXT,
+    ARRAY_ITEMS, OPTIONAL_AT, FROM_JSON, OPTIONAL_GET, KIND, SET, SIZE, SET_FIELDS, ERASE, HAS, APPEND, TEXT,
     KEY, TO_JSON, GET, BOOLEAN, NUMBER, FLAG, INTEGER, STRING, NULL_VALUE, OBJECT, ARRAY
 };
 static const char *const actions[] = {
     [ARRAY_ITEMS]="array_items", [OPTIONAL_AT]="optional_at", [FROM_JSON]="from_json",
     [OPTIONAL_GET]="optional_get", [KIND]="kind", [SET]="set", [SIZE]="size",
     [SET_FIELDS]="set_fields", [ERASE]="erase_key", [KEY]="key", [TO_JSON]="to_json",
-    [HAS]="has", [GET]="get", [TEXT]="text",
+    [APPEND]="append", [HAS]="has", [GET]="get", [TEXT]="text",
     [BOOLEAN]="boolean", [NUMBER]="number", [FLAG]="flag", [INTEGER]="integer",
     [STRING]="string", [NULL_VALUE]="null", [OBJECT]="object", [ARRAY]="array"
 };
@@ -415,7 +415,7 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
                 if (!argument.p[i] || argument.p[i] >= 127) return 0;
             p.member = &argument;
         } else if (action == SET || action == SET_FIELDS) p.assignment = &argument;
-        else if (argument.n) return 0;
+        else if (action != APPEND && argument.n) return 0;
         space(&p);
         int first = peek(&p);
         int size = action == SIZE;
@@ -426,8 +426,17 @@ int nil_data_request(Span op, Span source, Span argument, int64_t index,
         if (!(text && first == '"' ? quoted(&p, -1) : value(&p, 0))) return 0;
         space(&p);
         if (p.input.n) return 0;
+        if (action == APPEND && first == '[') {
+            /* Replace the canonical closing bracket. Count the argument as a
+             * child of this array under the same node and depth budgets. */
+            --p.pos;
+            p.input = argument;
+            if ((p.total && !put(&p, ',')) || !value(&p, 1) || !put(&p, ']')) return 0;
+            space(&p);
+            if (p.input.n) return 0;
+        }
         if (action == OPTIONAL_AT) p.items = 0;
-        const char *error = action == OPTIONAL_AT && first != '[' ? "expected array" :
+        const char *error = (action == OPTIONAL_AT || action == APPEND) && first != '[' ? "expected array" :
                             action == OPTIONAL_AT && index < 0 ? "array index out of range" :
                             size && first != '[' && first != '{' ? "expected array or object" :
                             (lookup || p.assignment || action == KEY) && first != '{' ? "expected object" :

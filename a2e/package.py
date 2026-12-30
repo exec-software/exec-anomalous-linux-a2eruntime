@@ -83,7 +83,8 @@ def build_loader(stage, scratch, records, *, vm=False):
         if b"__GNUC__" in macros and b"__clang__" not in macros:
             guest_flags.extend(["-fno-tree-dominator-opts", "-fno-tree-forwprop", "-fno-tree-fre",
                                 "-fno-tree-tail-merge", "-fno-tree-pta", "-fno-delete-null-pointer-checks",
-                                "-fno-if-conversion", "-fno-optimize-sibling-calls", "-fno-shrink-wrap"])
+                                "-fno-if-conversion", "-fno-optimize-sibling-calls", "-fno-shrink-wrap",
+                                "-fno-inline-small-functions"])
     # Only the delivery guest uses Dimension. Its driver supplies the
     # freestanding target flags. The VM needs the host compiler's LTO link.
     compiler = [cc, *flags, *guest_flags]
@@ -172,9 +173,10 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
                   lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
                   conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-                  conversation_draft=False, clear_draft=False, stale_draft=False):
+                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
+    stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
-    conversation_draft = conversation_draft or clear_draft
+    conversation_draft = conversation_draft or clear_draft or message_bookmark
     renderer_checkpoint = renderer_checkpoint or conversation_draft
     conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
@@ -243,7 +245,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         first_run_profile=first_run_profile, lambda_desktop=lambda_desktop, lambda_layout=lambda_layout,
         lambda_edit=lambda_edit, setup_completion=setup_completion, conversation_restart=conversation_restart,
         conversation_edit=conversation_edit, renderer_checkpoint=renderer_checkpoint,
-        conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft)
+        conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft,
+        preserve_clear=preserve_clear, message_bookmark=message_bookmark)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -312,7 +315,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             renderer_assets=False, renderer_session=False, live_renderer=False, first_run_profile=False,
             lambda_desktop=False, lambda_layout=False, lambda_edit=False, setup_completion=False,
             conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
-            conversation_draft=False, clear_draft=False, stale_draft=False):
+            conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -382,7 +385,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       lambda_layout=lambda_layout, lambda_edit=lambda_edit, setup_completion=setup_completion,
                       conversation_restart=conversation_restart, conversation_edit=conversation_edit,
                       renderer_checkpoint=renderer_checkpoint, conversation_draft=conversation_draft,
-                      clear_draft=clear_draft, stale_draft=stale_draft)
+                      clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
+                      message_bookmark=message_bookmark)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -428,6 +432,10 @@ if __name__ == "__main__":
                           help="sign v26 to clear a draft, retry and verify the saved note after restart")
     variants.add_argument("--stale-draft", action="store_true",
                           help="sign v27 to reproduce a cleared draft reappearing after a delayed WebView save")
+    variants.add_argument("--preserve-clear", action="store_true",
+                          help="sign v28 to verify a delayed save cannot restore a cleared draft")
+    variants.add_argument("--message-bookmark", action="store_true",
+                          help="sign v29 to keep a new message bookmark and draft through delayed saves and restart")
     args = parser.parse_args()
     package(args.source, args.destination, args.key, wide_locals=args.wide_locals,
             repeat_health=args.repeat_health, renderer_index=args.renderer_index,
@@ -436,4 +444,5 @@ if __name__ == "__main__":
             lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout, lambda_edit=args.lambda_edit,
             setup_completion=args.setup_completion, conversation_restart=args.conversation_restart,
             conversation_edit=args.conversation_edit, renderer_checkpoint=args.renderer_checkpoint,
-            conversation_draft=args.conversation_draft, clear_draft=args.clear_draft, stale_draft=args.stale_draft)
+            conversation_draft=args.conversation_draft, clear_draft=args.clear_draft, stale_draft=args.stale_draft,
+            preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark)

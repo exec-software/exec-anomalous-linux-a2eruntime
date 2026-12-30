@@ -44,7 +44,7 @@ def _unique(pairs):
     return obj
 
 
-def _read(client, host, setup, profile=None, guest_channels=(), history=None):
+def _read(client, host, setup, profile=None, guest_channels=(), history=None, *, checkpoint=None):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
 
@@ -89,7 +89,11 @@ def _read(client, host, setup, profile=None, guest_channels=(), history=None):
         raise ValueError("unknown resource")
 
     length = fields.get("content-length", "")
-    limit = 4096 if "surface:commit-layout" in guest_channels else _BODY
+    # Only a verified, canonical checkpoint may use the signed 1 KiB save
+    # allowance. Other bridge requests keep the ordinary 512-byte ceiling.
+    if history is None or "conversations:save" not in guest_channels or not checkpoint or len(checkpoint) > 1024:
+        checkpoint = None
+    limit = 4096 if "surface:commit-layout" in guest_channels else max(_BODY, len(checkpoint or b""))
     if (method != "POST" or not setup or target != "/api/bridge" or fields.get("origin") != origin
             or fields.get("content-type", "").lower() != "application/json"
             or not re.fullmatch("[1-9][0-9]{0,3}", length) or int(length) > limit):
@@ -110,6 +114,8 @@ def _read(client, host, setup, profile=None, guest_channels=(), history=None):
         if len(data) > 3072:
             raise ValueError("initial layout is too large")
         return "surface:commit-layout", data
+    if (body == checkpoint and type(query) is dict and query.get("channel") == "conversations:save"):
+        return "conversations:save", body
     if len(body) > _BODY:
         raise ValueError("unexpected bridge size")
     if query == {"channel": "setup:get", "args": []}:
@@ -118,11 +124,6 @@ def _read(client, host, setup, profile=None, guest_channels=(), history=None):
         return _PROFILE
     if history is not None and query == {"channel": "conversations:load", "args": []}:
         return _HISTORY
-    # Retain the original wire bytes. LiveRenderer compares the entire
-    # body with the one signed checkpoint before reserving a guest slot.
-    if (history is not None and "conversations:save" in guest_channels and type(query) is dict
-            and query.get("channel") == "conversations:save"):
-        return "conversations:save", body
     for channel in guest_channels:
         if channel not in ("surface:commit-layout", "conversations:save") and query == {"channel": channel, "args": []}:
             return channel
@@ -152,7 +153,7 @@ class Renderer:
         self._setup = self._profile = None
         self._guest_channels = ()
         self._profile_requests = self._history_requests = 0
-        self._history = None
+        self._history = self._checkpoint = None
         self._bridge_sha256 = {}
         if setup is not None:
             if not isinstance(setup, dict) or type(setup.get("showOnStartup")) is not bool:
@@ -231,7 +232,8 @@ class Renderer:
         status = None
         try:
             try:
-                name = _read(client, self._host, self._setup, self._profile, self._guest_channels, self._history)
+                name = _read(client, self._host, self._setup, self._profile, self._guest_channels, self._history,
+                             checkpoint=self._checkpoint[0] if self._checkpoint else None)
                 if name is None:
                     mime, data = "application/json", self._setup
                 elif name is _PROFILE:

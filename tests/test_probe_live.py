@@ -6,13 +6,14 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.client import RemoteDisconnected
 import json
+from queue import Queue
 import socket
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from a2e.probe_live import EditListener, LiveRenderer, SetupListener
-from a2e.probe_state import checkpoint_exchange, clear_request, draft_request
+from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
+from a2e.probe_state import bookmark_request, checkpoint_exchange, clear_request, draft_request
 from test_probe_renderer import request, setup_request
 
 
@@ -246,17 +247,31 @@ class LiveTests(unittest.TestCase):
                 client.close()
 
     def test_scripted_clear_retries_the_identical_base_and_requires_both_receipts(self):
-        save = "conversations:save"
-        plan = dict(member=SCRIPT, save=[save, save])
         body = clear_request()
         self.assertEqual(len(body), 316)
         self.assertEqual(sha256(body).hexdigest(), "433af46d5b81463779464de9d4c9f82762a1d347ff3089b9e2c831ba04336a9f")
         patch, mode = json.loads(body)["args"]
         self.assertEqual((patch["revision"], patch["threads"][0]["revision"], patch["drafts"], mode),
                          (3, 2, {}, "receipt"))
+        self.check_two_saves("history_clear", body, body)
+
+    def test_bookmark_then_exact_delayed_save_require_both_revision_four_receipts(self):
+        body = bookmark_request()
+        old = checkpoint_exchange(revision=3)[0]
+        self.assertEqual((len(body), len(old)), (516, 369))
+        self.assertEqual(sha256(body).hexdigest(), "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6")
+        self.assertEqual(sha256(old).hexdigest(), "ed7c055655887fa4abb2a8a3ac93b7e967352ca984defc8492bafccad46b2fc3")
+        patch, mode = json.loads(body)["args"]
+        self.assertEqual((patch["revision"], patch["threads"][0]["revision"], mode), (3, 2, "receipt"))
+        self.assertEqual(json.loads(old)["args"][0], dict(patch, pinned=[]))
+        self.check_two_saves("history_bookmark", body, old)
+
+    def check_two_saves(self, phase, first, second):
+        save = "conversations:save"
+        plan = dict(member=SCRIPT, save=[save, save])
         receipt = b'{"revision":4,"threads":[{"id":"desk-1","revision":2,"title":"A2E notebook"}]}'
         for wrong in (None, 0, 1):
-            state = Mock(setup_phase="history_clear", readback={})
+            state = Mock(setup_phase=phase, readback={})
             state.history_response.return_value = b'{"ok":true,"result":' + receipt + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -265,7 +280,7 @@ class LiveTests(unittest.TestCase):
                 start(client)
                 for name in ("index.html", SCRIPT):
                     exchange(client, name)
-                for attempt in range(2):
+                for attempt, body in enumerate((first, second)):
                     if wrong == attempt:
                         with self.assertRaisesRegex(ValueError, "unexpected health response"):
                             exchange(client, save, commit=body, result=receipt.replace(b"4", b"3"))
@@ -561,19 +576,82 @@ class LiveTests(unittest.TestCase):
     def test_renderer_must_keep_the_draft_cleared_at_store_revision_four(self):
         self.check_renderer_checkpoint(4)
 
+    def test_renderer_must_preserve_the_message_bookmark_and_draft_at_revision_four(self):
+        self.check_renderer_checkpoint(4, bookmark=True)
+
+    def test_renderer_rejects_a_bookmark_without_a_revision_four_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "requires a renderer checkpoint"):
+            LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, message_bookmark=True)
+        for rev, flag in ((2, True), (3, True), (5, True), (4, 1)):
+            with self.subTest(rev=rev, flag=flag), self.assertRaisesRegex(ValueError, "bookmark checkpoint"):
+                checkpoint_exchange(revision=rev, message_bookmark=flag)
+
     def test_renderer_requires_revision_five_even_when_the_draft_equals_revision_three(self):
         self.check_renderer_checkpoint(5)
+
+    def test_checkpoint_can_queue_after_the_last_layout_byte_before_guest_close(self):
+        close = LiveListener._close_peer
+
+        class ObservedQueue(Queue):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.queued = Event()
+
+            def put_nowait(self, item):
+                super().put_nowait(item)
+                if item[0] == "conversations:save":
+                    self.queued.set()
+
+        def delay_close(listener):
+            if listener.restoring:
+                # The client can read the complete response while the
+                # guest is still finishing its previous socket turn.
+                self.assertTrue(listener.browser.pending.queued.wait(3), "checkpoint did not reach the guest queue")
+                self.assertNotIn("surface:open-layout", listener.browser._order)
+            return close(listener)
+
+        with patch.object(LiveListener, "_close_peer", delay_close), patch("a2e.probe_live.Queue", ObservedQueue):
+            self.check_renderer_checkpoint(4)
+
+    def test_partial_layout_response_cannot_enable_a_checkpoint(self):
+        server = LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None)
+        server._checkpoint = checkpoint_exchange(revision=4)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            listener = LiveListener(reservation, server, [SCRIPT, FONT])
+            listener.restoring = True
+            listener.bridge_call = "surface:open-layout"
+            listener.index = SURFACE[listener.bridge_call]
+            reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                     + str(len(listener.index)).encode() + b"\r\n\r\n" + listener.index)
+            listener._peer = Mock(spec=socket.socket)
+
+            def short_send(data):
+                self.assertTrue(server._lock.locked())
+                self.assertFalse(server._layout_sent)
+                return len(data) - 1
+
+            listener._peer.send.side_effect = short_send
+            with self.assertRaisesRegex(ValueError, "closed during response"):
+                listener._send_response(reply)
+            self.assertFalse(server._lock.locked())
+            self.assertFalse(server._layout_sent)
+            listener.close()
 
     def test_checkpoint_requires_a_known_integer_revision(self):
         for rev in (1, 6, 3.0, 5.0, True, "4", None):
             with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
                 checkpoint_exchange(revision=rev)
 
-    def check_renderer_checkpoint(self, revision):
+    def check_renderer_checkpoint(self, revision, *, bookmark=False):
         name = "conversations:save"
-        body, reply = checkpoint_exchange(revision=revision)
-        self.assertEqual((len(body), len(reply)), (369 if revision in (3, 5) else 316, 99))
-        if revision == 5:
+        body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark)
+        self.assertEqual((len(body), len(reply)), (516 if bookmark else 369 if revision in (3, 5) else 316, 99))
+        if bookmark:
+            self.assertEqual(sha256(body).hexdigest(), "dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191")
+            self.assertEqual(sha256(reply).hexdigest(), "8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f")
+            self.assertEqual(json.loads(body)["args"][0], dict(json.loads(bookmark_request())["args"][0], revision=4))
+        elif revision == 5:
             self.assertEqual(sha256(body).hexdigest(), "5ed1aaad03aea11a5edb47d0e366b8595674c4d492838404b171bf3d36cb1c0e")
             self.assertEqual(sha256(reply).hexdigest(), "109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c")
             self.assertEqual(body, checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":5'))
@@ -612,7 +690,8 @@ class LiveTests(unittest.TestCase):
 
         def renderer(loaded):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
-                                restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded)
+                                restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded,
+                                message_bookmark=bookmark)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
@@ -630,8 +709,18 @@ class LiveTests(unittest.TestCase):
         with renderer(readback) as server:
             navigate(server)
             if revision == 4:
+                other, _ = checkpoint_exchange(revision=4, message_bookmark=not bookmark)
+                self.assertEqual(setup_request(server, other)[0], 403)
                 resurrected = checkpoint_exchange(revision=3)[0].replace(b'"revision":3', b'"revision":4')
                 self.assertEqual(setup_request(server, resurrected)[0], 403)
+            if bookmark:
+                # The first save orders bookmark fields differently from the
+                # WebView after loading the canonical stored document.
+                reordered = bookmark_request().replace(b'"revision":3', b'"revision":4')
+                self.assertEqual(json.loads(reordered), json.loads(body))
+                for invalid in (bookmark_request(), reordered, body.replace(b"pin-note-1", b"pin-note-2"),
+                                body.replace(b"Ada", b"Eve"), body.replace(b"this draft.", b"that draft.")):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
             if revision in (3, 5):
                 for invalid in (body.replace(b"this draft.", b"that draft."), body.replace(b'[]}}', b'[1]}}'),
                                 body.replace(f'"revision":{revision}'.encode(), b'"revision":2')):

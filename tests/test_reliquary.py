@@ -1414,17 +1414,20 @@ class SignedTests(unittest.TestCase):
             edited = self.message_policy(history)
             checkpoint = self.checkpoint_policy(edited)
             draft = self.draft_policy(checkpoint)
+            clear = self.clear_policy(draft)
             for candidate, posts in ((static, 0), (surface, 2), (layout, 3), (self.edit_policy(layout), 3),
                                      (completion, 3), (history, 3), (edited, 3), (checkpoint, 3),
-                                     (draft, 3), (self.clear_policy(draft), 3),
-                                     (self.stale_policy(self.clear_policy(draft)), 3)):
+                                     (draft, 3), (clear, 3), (self.stale_policy(clear), 3),
+                                     (self.preserve_policy(clear), 3), (self.bookmark_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
                                lambda_edit="edit" in live, setup_completion="completion" in live,
                                conversation_restart="history" in live, conversation_edit="history_edit" in live,
                                renderer_checkpoint="checkpoint" in live, conversation_draft="history_draft" in live,
-                               clear_draft="history_clear" in live, stale_draft="history_stale" in live)
+                               clear_draft="history_clear" in live, stale_draft="history_clear" in live and "history_stale" in live,
+                               preserve_clear=candidate["schema"] == "a2e.linux.probe.v28",
+                               message_bookmark="history_bookmark" in live)
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1655,6 +1658,99 @@ class SignedTests(unittest.TestCase):
             reply_sha256="109977333b13e18bd2a6b68fab897677a087a81a3676ef44a72147ba5d2dee6c",
         )
         return dict(cleared, schema="a2e.linux.probe.v27", live=live)
+
+    def preserve_policy(self, cleared):
+        live = deepcopy(cleared["live"])
+        live["history_stale"] = dict(self.stale_policy(cleared)["live"]["history_stale"], allow_replace=False)
+        return dict(cleared, schema="a2e.linux.probe.v28", live=live)
+
+    def bookmark_policy(self, draft):
+        live = deepcopy(draft["live"])
+        live["history_bookmark"] = {
+            "save": ["conversations:save", "conversations:save"], "clients": 4, "waits": 8,
+            "member": live["members"][0], "base_revision": 3, "thread_revision": 2, "mode": "receipt",
+            "request_limit": 1024, "response_limit": 1024,
+            "bookmark": {"id": "pin-note-1", "threadId": "desk-1", "messageId": "note-1",
+                         "createdAt": 1700000000002, "snippet": "Keep this note after restart.", "sourceName": "Ada"},
+            "body_sha256": "9d3386ff7d41dd3ba3b922ae72dcaaf6db8728b0474e3402e2ba240188a5daa6",
+            "delayed_sha256": draft["live"]["checkpoint"]["body_sha256"],
+        }
+        live["history_stale"] = dict(self.stale_policy(draft)["live"]["history_stale"], allow_replace=False)
+        live["checkpoint"].update(
+            revision=4,
+            body_sha256="dab371ec6819bc4558807c2608334436d25921ac9906f082a672f8fbffcf5191",
+            reply_sha256="8527661799ad217da740bb3d979694288d25a523f1a30d745f8359293ce3303f",
+        )
+        return dict(draft, schema="a2e.linux.probe.v29", live=live)
+
+    def test_v29_binds_the_bookmark_both_delayed_saves_and_the_reopened_checkpoint(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        previous = self.preserve_policy(self.clear_policy(draft))
+        policy = self.report["linux_probe"] = self.bookmark_policy(draft)
+        live = policy["live"]
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        check_live(renderer, live, profile["session"], message_bookmark=True)
+        with self.assertRaisesRegex(ValueError, "bookmark requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], message_bookmark=True)
+        turn = live["history_bookmark"]
+        pin, replay, checkpoint = turn["bookmark"], live["history_stale"], live["checkpoint"]
+        mutations = [dict(turn, bookmark=dict(pin, **{key: value})) for key, value in (
+            ("id", "desk-1"), ("messageId", "note-2"), ("threadId", "desk-2"), ("sourceName", ""),
+            ("snippet", "edited"), ("createdAt", float(pin["createdAt"])), ("pinnedAt", 1))]
+        mutations.extend(dict(turn, **{key: value}) for key, value in (
+            ("delayed_sha256", turn["body_sha256"]), ("body_sha256", checkpoint["body_sha256"]),
+            ("base_revision", 4), ("thread_revision", 2.0), ("save", replay["save"]), ("waits", 10),
+            ("request_limit", 1025), ("response_limit", 1025), ("mode", "snapshot"), ("drafts", {})))
+        for changed in [previous["live"], dict(live, history_clear=previous["live"]["history_clear"]),
+                        dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        dict(live, checkpoint=dict(checkpoint, body_sha256=turn["body_sha256"])),
+                        dict(live, history_stale=dict(replay, allow_replace=0)),
+                        dict(live, history_stale=dict(replay, body_sha256=turn["body_sha256"])),
+                        *(dict(live, history_bookmark=change) for change in mutations),
+                        *({k: v for k, v in live.items() if k != omit}
+                          for omit in ("history_bookmark", "history_draft", "history_stale"))]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(changed=changed):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], message_bookmark=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], preserve_clear=True)
+
+    def test_v28_replay_cannot_replace_the_clear_or_claim_a_new_checkpoint(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        cleared = self.clear_policy(self.draft_policy(self.checkpoint_policy(self.message_policy(history))))
+        previous = self.stale_policy(cleared)
+        policy = self.report["linux_probe"] = self.preserve_policy(cleared)
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], policy)
+        live = policy["live"]
+        check_live(renderer, live, profile["session"], preserve_clear=True)
+        with self.assertRaisesRegex(ValueError, "preserving a clear requires"):
+            re.probe_policy("", self.files[re.DATA + "desktop.anpg"], preserve_clear=True)
+        stale = live["history_stale"]
+        mutations = [dict(stale, allow_replace=value) for value in (True, 0, 0.0, None, "false")]
+        mutations.extend([previous["live"]["history_stale"], dict(stale, current_revision=5),
+                          dict(stale, body_sha256=live["checkpoint"]["body_sha256"])])
+        for changed in [cleared["live"], previous["live"], dict(live, checkpoint=previous["live"]["checkpoint"]),
+                        *(dict(live, history_stale=change) for change in mutations)]:
+            self.report["linux_probe"] = dict(policy, live=changed)
+            with self.subTest(stale=changed.get("history_stale"), checkpoint=changed["checkpoint"]):
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaises(AssertionError):
+                    check_live(renderer, changed, profile["session"], preserve_clear=True)
+        self.report["linux_probe"] = dict(previous, live=live)
+        with self.assertRaises(ValueError):
+            re.admit(self.signed(), self.public)
+        with self.assertRaises(AssertionError):
+            check_live(renderer, live, profile["session"], stale_draft=True)
 
     def test_v27_binds_the_delayed_save_to_the_cleared_revision(self):
         _, profile, renderer = self.install_profile()
@@ -2263,6 +2359,18 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(stale, self.stale_policy(cleared))
             self.assertEqual(stale["operations"], cleared["operations"])
             check_live(stage / re.DATA / "renderer", stale["live"], session["session"], stale_draft=True)
+            install_probe(stage, self.report, preserve_clear=True)
+            preserved = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(preserved, self.preserve_policy(cleared))
+            self.assertEqual(preserved["operations"], cleared["operations"])
+            check_live(stage / re.DATA / "renderer", preserved["live"], session["session"], preserve_clear=True)
+            install_probe(stage, self.report, message_bookmark=True)
+            bookmarked = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(bookmarked, self.bookmark_policy(draft))
+            self.assertEqual(bookmarked["operations"], preserved["operations"])
+            check_live(stage / re.DATA / "renderer", bookmarked["live"], session["session"], message_bookmark=True)
+            with self.assertRaisesRegex(ValueError, "bookmark requires"):
+                install_probe(stage, self.report, message_bookmark=True, preserve_clear=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))

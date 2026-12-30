@@ -14,12 +14,12 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import (HISTORY_EDITS, checkpoint_exchange, clear_request, draft_request,
+    from .probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
                               history_edit_patch, history_patch)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import (HISTORY_EDITS, checkpoint_exchange, clear_request, draft_request,
+    from probe_state import (HISTORY_EDITS, bookmark_request, checkpoint_exchange, clear_request, draft_request,
                              history_edit_patch, history_patch)
 
 
@@ -141,8 +141,10 @@ class SetupListener(HealthListener):
         self.bridge_call = self.names[self.slot]
         if self._phase == "history_clear":
             self._request = _post(self.port, clear_request())
-        elif self._phase == "history_stale" and self.slot == 2:
-            # Resubmit the exact save from the earlier WebView after clearing.
+        elif self._phase == "history_bookmark" and self.slot == 2:
+            self._request = _post(self.port, bookmark_request())
+        elif self._phase == "history_bookmark" or (self._phase == "history_stale" and self.slot == 2):
+            # Replay the original revision 3 WebView save, which has no message pins.
             self._request = _post(self.port, checkpoint_exchange(revision=3)[0])
         elif self._phase == "history_draft" and self.slot == 2:
             self._request = _post(self.port, draft_request())
@@ -253,6 +255,18 @@ class LiveListener(HealthListener):
         self._validate_response(payload, self.index)
         # Validate before releasing bytes to WebView. Never replace a guest
         # response with bytes from the package or a generated HTTP header.
+        if self.restoring and self.browser._checkpoint:
+            # WebView can send a checkpoint as soon as the last layout
+            # byte arrives, before the guest unwatches and closes its peer.
+            # Only a successful bounded send can make the save eligible.
+            with self.browser._lock:
+                self._send_all(payload)
+                self.browser._layout_sent = True
+        else:
+            self._send_all(payload)
+        return len(payload)
+
+    def _send_all(self, payload):
         left = memoryview(payload)
         deadline = monotonic() + 3
         while left:
@@ -266,7 +280,6 @@ class LiveListener(HealthListener):
             if not n:
                 raise ValueError("live browser closed during response")
             left = left[n:]
-        return len(payload)
 
     def _close_peer(self):
         self._peer.shutdown(socket.SHUT_WR)
@@ -283,7 +296,7 @@ class LiveRenderer(Renderer):
 
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
-                 checkpoint_revision=None):
+                 checkpoint_revision=None, message_bookmark=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -315,11 +328,14 @@ class LiveRenderer(Renderer):
             if not self._profile:
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
-        self._checkpoint = None
+        self._layout_sent = False
+        if message_bookmark and checkpoint_revision is None:
+            raise ValueError("bookmark requires a renderer checkpoint")
         if checkpoint_revision is not None:
             if not history or not self._guest_channels or layout_version != 1:
                 raise ValueError("checkpoint requires a reopened conversation")
-            self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision)
+            self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
+                                                   message_bookmark=message_bookmark)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
@@ -381,7 +397,7 @@ class LiveRenderer(Renderer):
                 raise ValueError("live request outside renderer session")
             if name == _CHECKPOINT:
                 if (not self._checkpoint or payload != self._checkpoint[0] or self._history_requests != 1
-                        or "surface:open-layout" not in self._order):
+                        or not self._layout_sent):
                     raise ValueError("unexpected renderer checkpoint")
             if name == _COMMIT:
                 self._layout = payload

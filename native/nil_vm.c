@@ -411,7 +411,8 @@ static int request(Machine *m) {
     if (left > (1u << 20)) left = 1u << 20;
     if (!nil_data_request(span(op), span(source), span(arg), index.num, m->strings + m->used,
                           left, &used, m->reply, REPLY, &count,
-                          PROBE_LIVE == PROBE_HISTORY_EDIT || PROBE_LIVE == PROBE_CHECKPOINT) ||
+                          PROBE_LIVE == PROBE_HISTORY_EDIT || PROBE_LIVE == PROBE_CHECKPOINT ||
+                          PROBE_LIVE == PROBE_HISTORY_REPLAY) ||
         used > left || count > REPLY) return 0;
     m->used += used;
     for (uint32_t i = 0; i < count; ++i)
