@@ -392,6 +392,22 @@ class LiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fresh multiline edit"):
             SetupListener(None, {}, state, {}, unicode_escapes=True)
 
+    def test_delayed_pre_rename_save_returns_the_current_title_and_both_revisions(self):
+        delayed, old_reply = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
+        latest, reply = checkpoint_exchange(revision=6, draft_revisions=True, multiline_draft=True, thread_rename=True)
+        self.assertEqual(len(delayed), 400)
+        self.assertEqual(sha256(delayed).hexdigest(),
+                         "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354")
+        self.assertIn(b'"title":"A2E notebook"', delayed)
+        self.assertNotEqual(old_reply, reply)
+        self.assertEqual(json.loads(reply)["result"], dict(revision=6, threads=[
+            dict(id="desk-1", revision=3, title="Café 東京 📝")]))
+        self.check_save_then_load("history_rename_replay", delayed, reply[len(b'{"ok":true,"result":'):-1],
+                                  self.stored_document(latest), multiline=True)
+        state = Mock(setup_phase="history_rename_replay", multiline_draft=True, thread_rename=True)
+        with self.assertRaisesRegex(ValueError, "fresh multiline edit"):
+            SetupListener(None, {}, state, {}, unicode_escapes=True)
+
     @staticmethod
     def wrong_rename_bytes(data):
         # The same title text starts the draft, so target only the title field.
@@ -412,7 +428,7 @@ class LiveTests(unittest.TestCase):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
-        renaming = phase == "history_rename"
+        renaming = phase in ("history_rename", "history_rename_replay")
         cases = [(None, None)]
         for channel, result in results.items():
             if renaming:

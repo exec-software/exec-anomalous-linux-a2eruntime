@@ -1371,6 +1371,25 @@ class CatalogGateTests(unittest.TestCase):
         self.check_draft_replacement(RENAME, thread_revision=3)
         self.check_draft_sessions(RENAME)
 
+    def test_delayed_checkpoint_reads_the_renamed_thread_without_republishing_it(self):
+        replay = replace(RENAME, prior=RENAME.record, save=ESCAPED.checkpoint)
+        self.assertEqual((len(replay.save), sha256(replay.save).hexdigest()),
+                         (400, "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"))
+        events = draft_turns("history-replay", replay)
+        self.assertFalse(any(row.target == probe.WRITE for _, row in events))
+        reads = [i for i, (_, row) in enumerate(events) if row.target == probe.READ]
+        self.assertEqual([events[i][1].data for i in reads], [RENAME.record] * 3)
+        save_read = reads[1]
+        self.assertEqual(events[save_read + 1][1].payload, RENAME.receipt)
+        self.assertEqual(events[-3][1].payload, RENAME.load)
+        before, replies = health_program(events[:save_read + 1])
+        request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *replies, mode="history-replay",
+                              kind="text", corrupt=choose_slots(0, 1, 2))
+        self.assertEqual(request.encode().split(b"\r\n\r\n", 1)[1], replay.save)
+        self.invoke([*before, *history_write(replace=True)], *replies, mode="history-replay",
+                    corrupt=choose_slots(0, 1, 2), failure=15)
+        self.check_draft_sessions(replay, save_mode="history-replay")
+
     def test_draft_replacement_requires_a_read_and_preserves_the_exact_receipt(self):
         self.check_draft_replacement(DRAFT)
 

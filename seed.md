@@ -190,9 +190,15 @@ The 104-byte receipt carries the new title, store revision 6 and thread
 revision 3. The draft, pin, note and selection survive an independent
 read and the reopened WebView checkpoint.
 
-Next, replay a delayed pre-rename save on both paths. Check that the
-new title survives without another write and that the reply reports
-both current revisions. Establish the Linux result before signing it.
+[ADR 0046](docs/adr/0046-stale-rename.md) adds v35. The original
+400-byte checkpoint from before the rename runs on a read-only
+server. It returns the current title and revisions without replacing
+the saved file. An independent reader and the reopened WebView must
+still see the renamed thread and its draft.
+
+Next, compare two threads. Select a second conversation and replay
+a checkpoint saved when only the first thread existed. Track selection
+and ordering separately from thread contents and store revision.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

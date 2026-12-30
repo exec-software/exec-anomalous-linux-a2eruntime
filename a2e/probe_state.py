@@ -136,7 +136,7 @@ MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 
 
 HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
-                 "history_newer", "history_stale", "history_fresh", "history_rename")
+                 "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay")
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -223,7 +223,7 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline
 def _receipt_request(stored, drafts, *, unicode_escapes=False):
     patch = {key: stored[key] for key in ("revision", "threads", "activeThreadId", "pinned")}
     patch["drafts"] = drafts
-    # Only the v33 and v34 scripted draft edit uses ASCII JSON. The browser always
+    # Only the scripted fresh edit can use ASCII JSON. The browser always
     # checkpoints with UTF-8, even when that edit used a surrogate pair.
     return json.dumps({"channel": "conversations:save", "args": [patch, "receipt"]},
                       ensure_ascii=unicode_escapes, separators=(",", ":")).encode()
@@ -503,13 +503,16 @@ class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                 multiline_draft=False, thread_rename=False):
+                 multiline_draft=False, thread_rename=False, stale_rename=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
         if type(thread_rename) is not bool:
             raise ValueError("invalid thread rename flag")
-        self.thread_rename = thread_rename
-        multiline_draft = multiline_draft or thread_rename
+        if type(stale_rename) is not bool:
+            raise ValueError("invalid stale rename flag")
+        self.stale_rename = stale_rename
+        self.thread_rename = thread_rename or stale_rename
+        multiline_draft = multiline_draft or self.thread_rename
         if type(draft_revisions) is not bool or ((draft_revisions or multiline_draft) and
                 (message_bookmark or clear_draft or stale_draft or preserve_clear)):
             raise ValueError("invalid draft revisions scope")
@@ -648,7 +651,8 @@ class StateGrant:
                            clear_draft=self.clear_draft, stale_draft=self.stale_draft,
                            preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
-                           multiline_draft=self.multiline_draft, thread_rename=self.thread_rename)
+                           multiline_draft=self.multiline_draft, thread_rename=self.thread_rename,
+                           stale_rename=self.stale_rename)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -672,7 +676,8 @@ class StateGrant:
                                  "history_newer": "history_stale",
                                  "history_stale": "history_fresh" if self.draft_revisions else "history_read",
                                  "history_fresh": "history_rename" if self.thread_rename else "history_read",
-                                 "history_rename": "history_read", "history_read": "complete"}[self.setup_phase]
+                                 "history_rename": "history_rename_replay" if self.stale_rename else "history_read",
+                                 "history_rename_replay": "history_read", "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
         if self._layout:
@@ -697,7 +702,7 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not (self.clear_draft or self.message_bookmark or self.draft_revisions):
             return 3
-        if self.thread_rename and self.setup_phase in ("history_rename", "history_read", "complete"):
+        if self.thread_rename and self.setup_phase in ("history_rename", "history_rename_replay", "history_read", "complete"):
             return 6
         if self.draft_revisions:
             return 4 if self.setup_phase in ("history_newer", "history_stale") else 5
@@ -709,6 +714,8 @@ class StateGrant:
 
     @property
     def replay_read_only(self):
+        if self.setup_phase == "history_rename_replay":
+            return True
         return self.setup_phase == "history_stale" and (self.preserve_clear or self.message_bookmark or self.draft_revisions)
 
     @property
@@ -762,6 +769,7 @@ class StateGrant:
                              "history_newer": ["conversations:save", "conversations:save"],
                              "history_fresh": ["conversations:save", "conversations:load"],
                              "history_rename": ["conversations:save", "conversations:load"],
+                             "history_rename_replay": ["conversations:save", "conversations:load"],
                              "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
