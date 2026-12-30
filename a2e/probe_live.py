@@ -253,6 +253,18 @@ class LiveListener(HealthListener):
         self._validate_response(payload, self.index)
         # Validate before releasing bytes to WebView. Never replace a guest
         # response with bytes from the package or a generated HTTP header.
+        if self.restoring and self.browser._checkpoint:
+            # WebView can send a checkpoint as soon as the last layout
+            # byte arrives, before the guest unwatches and closes its peer.
+            # Only a successful bounded send can make the save eligible.
+            with self.browser._lock:
+                self._send_all(payload)
+                self.browser._layout_sent = True
+        else:
+            self._send_all(payload)
+        return len(payload)
+
+    def _send_all(self, payload):
         left = memoryview(payload)
         deadline = monotonic() + 3
         while left:
@@ -266,7 +278,6 @@ class LiveListener(HealthListener):
             if not n:
                 raise ValueError("live browser closed during response")
             left = left[n:]
-        return len(payload)
 
     def _close_peer(self):
         self._peer.shutdown(socket.SHUT_WR)
@@ -315,6 +326,7 @@ class LiveRenderer(Renderer):
             if not self._profile:
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
+        self._layout_sent = False
         self._checkpoint = None
         if checkpoint_revision is not None:
             if not history or not self._guest_channels or layout_version != 1:
@@ -381,7 +393,7 @@ class LiveRenderer(Renderer):
                 raise ValueError("live request outside renderer session")
             if name == _CHECKPOINT:
                 if (not self._checkpoint or payload != self._checkpoint[0] or self._history_requests != 1
-                        or "surface:open-layout" not in self._order):
+                        or not self._layout_sent):
                     raise ValueError("unexpected renderer checkpoint")
             if name == _COMMIT:
                 self._layout = payload

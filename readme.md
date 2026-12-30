@@ -92,7 +92,8 @@ See [the loader design](docs/adr/0002-antimatter-next.md),
 [unsent drafts](docs/adr/0033-conversation-draft.md),
 [clearing a draft](docs/adr/0034-clear-draft.md),
 [replaying a stale draft](docs/adr/0035-stale-draft.md)
-and [preserving a clear](docs/adr/0036-preserve-clear.md).
+[preserving a clear](docs/adr/0036-preserve-clear.md)
+and [layout delivery before a checkpoint](docs/adr/0037-layout-delivery.md).
 
 A second [direct compatibility test](docs/native-program.md) executes the
 upstream Anomalous program client on Linux. Its original machine code
