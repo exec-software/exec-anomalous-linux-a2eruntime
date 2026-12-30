@@ -21,13 +21,15 @@ import time
 if __package__:
     from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
-    from .probe_state import (HISTORY_EDITS, StateGrant, bookmark_request, checkpoint_exchange,
-                              clear_request, draft_request, message_bookmark, rename_request, revised_draft_request, unpin_request)
+    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
+                              clear_request, draft_request, message_bookmark, rename_request,
+                              revised_draft_request, selection_request, unpin_request)
 else:
     from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
-    from probe_state import (HISTORY_EDITS, StateGrant, bookmark_request, checkpoint_exchange,
-                             clear_request, draft_request, message_bookmark, rename_request, revised_draft_request, unpin_request)
+    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
+                             clear_request, draft_request, message_bookmark, rename_request,
+                             revised_draft_request, selection_request, unpin_request)
 
 
 # This is a private exchange with the A2E interpreter, outside the ANPG ABI.
@@ -677,7 +679,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                            stale_draft=version in (27, 28), preserve_clear=version == 28,
                            message_bookmark=version in (29, 30), remove_bookmark=version == 30,
                            draft_revisions=version >= 31, multiline_draft=version >= 32,
-                           thread_rename=version >= 34, stale_rename=version == 35)
+                           thread_rename=version >= 34, stale_rename=version >= 35, stale_selection=version == 36)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -722,8 +724,10 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                     phases.append("history_fresh")
                 if version >= 34:
                     phases.append("history_rename")
-                if version == 35:
+                if version >= 35:
                     phases.append("history_rename_replay")
+                if version == 36:
+                    phases.extend(SELECTION_PHASES)
                 phases.append("history_read")
             for phase in phases:
                 policy = live[phase if phase in HISTORY_EDITS else
@@ -774,7 +778,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 36)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 37)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -979,7 +983,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         "invalid stale draft")
             else:
                 require("history_stale" not in limits, "unsigned stale draft")
-            if version == 35:
+            if version >= 35:
                 old, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
                 replay = dict(stale, base_revision=5, current_revision=6, current_thread_revision=3,
                               body_sha256=sha256(old).hexdigest())
@@ -987,13 +991,24 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                         == json.dumps(replay, sort_keys=True), "invalid stale rename")
             else:
                 require("history_rename_replay" not in limits, "unsigned stale rename")
+            for turn in SELECTION_PHASES:
+                if version != 36:
+                    require(turn not in limits, "unsigned selection test")
+                    continue
+                select = turn == "history_select"
+                expected_turn = dict(replay, base_revision=6 if select else 5,
+                                     current_revision=6 if select else 7, allow_replace=select,
+                                     active_thread_id="desk-2", body_sha256=sha256(selection_request(turn)).hexdigest())
+                del expected_turn["thread_revision"], expected_turn["current_thread_revision"]
+                require(json.dumps(limits.get(turn), sort_keys=True) == json.dumps(expected_turn, sort_keys=True),
+                        "invalid selection test")
             if version >= 24:
                 revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5,
-                            31: 5, 32: 5, 33: 5, 34: 6, 35: 6}[version]
+                            31: 5, 32: 5, 33: 5, 34: 6, 35: 6, 36: 7}[version]
                 request_body, reply_body = checkpoint_exchange(revision=revision, message_bookmark=version == 29,
                                                                draft_revisions=version >= 31,
                                                                multiline_draft=version >= 32,
-                                                               thread_rename=version >= 34)
+                                                               thread_rename=version >= 34, stale_selection=version == 36)
                 expected = {
                     "channel": "conversations:save", "mode": "receipt", "revision": revision,
                     "requests": 1,
@@ -1184,6 +1199,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                                          draft_revisions=checkpoint and version >= 31,
                                          multiline_draft=checkpoint and version >= 32,
                                          thread_rename=checkpoint and version >= 34,
+                                         stale_selection=checkpoint and version == 36,
                                          layout_version=2 if restored_layout and version == 20 else 1))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))

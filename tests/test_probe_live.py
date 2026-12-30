@@ -13,8 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from a2e.probe_live import EditListener, LiveListener, LiveRenderer, SetupListener
-from a2e.probe_state import (bookmark_request, checkpoint_exchange, clear_request, draft_request,
-                             rename_request, revised_draft_request, unpin_request)
+from a2e.probe_state import (SELECTION_PHASES, bookmark_request, checkpoint_exchange, clear_request,
+                             draft_request, rename_request, revised_draft_request, selection_request, unpin_request)
 from test_probe_renderer import request, setup_request
 
 
@@ -417,6 +417,29 @@ class LiveTests(unittest.TestCase):
                 data.replace(title, '"title":"Cafe\u0301 東京 📝"'.encode()),
                 data.replace(title, b'"title":' + json.dumps("Café 東京 📝").encode()))
 
+    def test_selection_requests_and_readbacks_bind_both_threads(self):
+        expected = {
+            "history_select": (556, "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a"),
+            "history_selection_replay": (400, "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"),
+            "history_selection_omitted": (374, "c866731d5674006d27b658db573083fd4dabe54476b68e2c29c81d4e816ec00e"),
+            "history_selection_only": (92, "b3b6b24dc7fadefb3d8564b641e5de6bae2ef0893eee79faee665077c794e925"),
+            "history_selection_ordered": (448, "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb"),
+        }
+        self.assertEqual(tuple(expected), SELECTION_PHASES)
+        checkpoint, reply = checkpoint_exchange(revision=7, draft_revisions=True, multiline_draft=True,
+                                                thread_rename=True, stale_selection=True)
+        data = self.stored_document(checkpoint)
+        self.assertEqual(sha256(data).hexdigest(), "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
+        self.assertEqual(json.loads(reply)["result"], dict(revision=7, threads=[
+            dict(id="desk-2", revision=1, title="Second notebook"),
+            dict(id="desk-1", revision=3, title="Café 東京 📝")]))
+        for phase, identity in expected.items():
+            body = selection_request(phase)
+            self.assertEqual((len(body), sha256(body).hexdigest()), identity)
+            self.check_save_then_load(phase, body, reply[len(b'{"ok":true,"result":'):-1], data, multiline=True)
+        with self.assertRaises(ValueError):
+            selection_request("history_rename_replay")
+
     @staticmethod
     def stored_document(checkpoint):
         snapshot = dict(json.loads(checkpoint)["args"][0], version=1)
@@ -431,7 +454,10 @@ class LiveTests(unittest.TestCase):
         renaming = phase in ("history_rename", "history_rename_replay")
         cases = [(None, None)]
         for channel, result in results.items():
-            if renaming:
+            if phase in SELECTION_PHASES:
+                cases.extend((channel, changed) for changed in (
+                    result.replace(b'"revision":7', b'"revision":6'), result.replace(b"desk-2", b"desk-1")))
+            elif renaming:
                 cases.extend((channel, changed) for changed in self.wrong_rename_bytes(result))
             else:
                 cases.append((channel, result.replace(b'"revision":5', b'"revision":3')))
@@ -776,7 +802,7 @@ class LiveTests(unittest.TestCase):
             listener.close()
 
     def test_checkpoint_requires_a_known_integer_revision(self):
-        for rev in (1, 7, 3.0, 5.0, 6.0, True, "4", None):
+        for rev in (1, 8, 3.0, 5.0, 6.0, 7.0, True, "4", None):
             with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
                 checkpoint_exchange(revision=rev)
 
@@ -822,14 +848,29 @@ class LiveTests(unittest.TestCase):
     def test_renamed_renderer_accepts_only_the_reopened_revision_six_and_thread_three(self):
         self.check_renderer_checkpoint(6, revised=True, multiline=True, thread_rename=True)
 
+    def test_selection_checkpoint_is_a_current_two_thread_webview_save(self):
+        flags = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
+        for change in (dict(revision=6), dict(stale_selection=False), dict(thread_rename=False),
+                       dict(multiline_draft=False), dict(stale_selection=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                checkpoint_exchange(**(flags | change))
+        for flag in (True, 1, 0, None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "selection"):
+                LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, stale_selection=flag)
+        self.check_renderer_checkpoint(7, revised=True, multiline=True, thread_rename=True, selection=True)
+
     def check_renderer_checkpoint(self, revision, *, bookmark=False, revised=False, multiline=False,
-                                  thread_rename=False):
+                                  thread_rename=False, selection=False):
         name = "conversations:save"
         body, reply = checkpoint_exchange(revision=revision, message_bookmark=bookmark, draft_revisions=revised,
-                                          multiline_draft=multiline, thread_rename=thread_rename)
+                                          multiline_draft=multiline, thread_rename=thread_rename,
+                                          stale_selection=selection)
         size = 400 if multiline else 378 if revised else 516 if bookmark else 369 if revision in (3, 5) else 316
-        self.assertEqual((len(body), len(reply)), (405, 104) if thread_rename else (size, 99))
-        if thread_rename:
+        self.assertEqual((len(body), len(reply)), (556, 159) if selection else (405, 104) if thread_rename else (size, 99))
+        if selection:
+            self.assertEqual(sha256(body).hexdigest(), "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d")
+            self.assertEqual(sha256(reply).hexdigest(), "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4")
+        elif thread_rename:
             self.assertEqual(sha256(body).hexdigest(),
                              "e925458ca5645bff3b4273b8e27f69f82aeb0bce3af4cdee00e0faa293c98c5f")
             self.assertEqual(sha256(reply).hexdigest(),
@@ -886,7 +927,7 @@ class LiveTests(unittest.TestCase):
             return LiveRenderer(FILES, SETUP, [SCRIPT, FONT], launch, profile=PROFILE, lambda_layout=True,
                                 restored_layout=layout, history=True, checkpoint_revision=revision, readback=loaded,
                                 message_bookmark=bookmark, draft_revisions=revised, multiline_draft=multiline,
-                                thread_rename=thread_rename)
+                                thread_rename=thread_rename, stale_selection=selection)
 
         with self.assertRaisesRegex(ValueError, "requires the verified revision"):
             renderer({**readback, "conversations:load": readback["conversations:load"].replace(b"note-1", b"note-2")})
@@ -897,7 +938,13 @@ class LiveTests(unittest.TestCase):
             other_load = b'{"ok":true,"result":' + self.stored_document(other_body) + b'}'
             with self.assertRaisesRegex(ValueError, "requires the verified revision"):
                 renderer({**readback, "conversations:load": other_load})
-        if thread_rename:
+        if selection:
+            load = readback["conversations:load"]
+            self.assertEqual(len(load), 541)
+            self.assertEqual(sha256(load).hexdigest(), "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab")
+            with self.assertRaisesRegex(ValueError, "requires the verified revision"):
+                renderer({**readback, "conversations:load": load.replace(b"desk-2", b"desk-1")})
+        elif thread_rename:
             load = readback["conversations:load"]
             self.assertEqual(len(load), 390)
             self.assertEqual(sha256(load).hexdigest(),
@@ -937,11 +984,17 @@ class LiveTests(unittest.TestCase):
                 for invalid in (bookmark_request(), reordered, body.replace(b"pin-note-1", b"pin-note-2"),
                                 body.replace(b"Ada", b"Eve"), body.replace(b"this draft.", b"that draft.")):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
-            if thread_rename:
+            if selection:
+                for phase in SELECTION_PHASES:
+                    self.assertEqual(setup_request(server, selection_request(phase))[0], 403)
+                for invalid in (body.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
+                                body.replace(b"note-2", b"note-1"), body.replace(b'"revision":7', b'"revision":6')):
+                    self.assertEqual(setup_request(server, invalid)[0], 403)
+            elif thread_rename:
                 for invalid in (rename_request(), *self.wrong_rename_bytes(body)):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
             if revised:
-                for invalid in (checkpoint_exchange(revision=5)[0], other_body, body.replace(b'[]}}', b'[1]}}'),
+                for invalid in (checkpoint_exchange(revision=5)[0], other_body, body.replace(b'"attachments":[]', b'"attachments":[1]'),
                                 revised_draft_request(4, multiline_draft=multiline)):
                     self.assertEqual(setup_request(server, invalid)[0], 403)
                 if multiline:

@@ -549,7 +549,8 @@ class ProbeTests(unittest.TestCase):
                       conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                       message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                      multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False):
+                      multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
+                      stale_selection=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -566,7 +567,7 @@ class ProbeTests(unittest.TestCase):
                                         message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                         draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                         unicode_escapes=unicode_escapes, thread_rename=thread_rename,
-                                        stale_rename=stale_rename)
+                                        stale_rename=stale_rename, stale_selection=stale_selection)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -923,6 +924,36 @@ class ProbeTests(unittest.TestCase):
                 report["linux_probe"]["live"][phase][field] = value
             with self.subTest(phase=phase, field=field), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_stale_selection_replays_are_bound_before_opening_the_loopback(self):
+        name = "assets/main-12345678.js"
+        for turn, field, value in (
+                ("history_select", "allow_replace", False), ("history_select", "base_revision", 5),
+                ("history_selection_replay", "allow_replace", True),
+                ("history_selection_replay", "current_revision", 7.0),
+                ("history_selection_omitted", "active_thread_id", "desk-1"),
+                ("history_selection_only", "body_sha256", "a" * 64),
+                ("history_selection_ordered", "save", ["conversations:save"] * 2),
+                ("history_selection_ordered", "allow_replace", 0),
+                ("history_selection_only", "missing", None), ("history_select", "schema", "a2e.linux.probe.v35")):
+            report = self.repeat_report(renderer_index=True, asset_members=[name], renderer_session=True,
+                                        live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                                        conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                                        conversation_draft=True, draft_revisions=True, multiline_draft=True,
+                                        unicode_escapes=True, thread_rename=True, stale_rename=True, stale_selection=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            policy = report["linux_probe"]
+            if field == "missing":
+                del policy["live"][turn]
+            elif field == "schema":
+                policy["schema"] = value
+            else:
+                policy["live"][turn][field] = value
+            with self.subTest(turn=turn, field=field), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, "selection test"):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()

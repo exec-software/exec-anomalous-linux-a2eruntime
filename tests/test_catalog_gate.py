@@ -170,6 +170,39 @@ def rename_case():
 
 
 RENAME = rename_case()
+
+
+def selection_case():
+    def compact(value, *, sort=False):
+        return json.dumps(value, ensure_ascii=False, sort_keys=sort, separators=(",", ":")).encode()
+
+    request = json.loads(RENAME.checkpoint)
+    patch = request["args"][0]
+    patch["activeThreadId"] = "desk-2"
+    patch["threads"].insert(0, dict(id="desk-2", title="Second notebook",
+                                    messages=[dict(content="A second note.", id="note-2", role="user")],
+                                    createdAt=1700000000002, revision=0))
+    create = compact(request)
+    patch["threads"][0]["revision"] = 1
+    patch["revision"] = 7
+    record = compact(dict(patch, version=1), sort=True).replace(MULTILINE_BROWSER, MULTILINE_STORED)
+    stored = json.loads(record)
+    patch.update(threads=stored["threads"], drafts=stored["drafts"])
+    receipt = json.loads(RENAME.receipt)
+    receipt["result"]["revision"] = 7
+    receipt["result"]["threads"].insert(0, dict(id="desk-2", revision=1, title="Second notebook"))
+    selected = DraftCase("selection", 7, RENAME.record, create, record, compact(receipt), compact(request))
+
+    omitted = json.loads(ESCAPED.checkpoint)
+    del omitted["args"][0]["activeThreadId"]
+    only = dict(revision=5, activeThreadId="desk-1")
+    ordered = dict(revision=5, threads=stored["threads"], activeThreadId="desk-1")
+    return selected, (ESCAPED.checkpoint, compact(omitted),
+                      compact(dict(channel="conversations:save", args=[only, "receipt"])),
+                      compact(dict(channel="conversations:save", args=[ordered, "receipt"])))
+
+
+SELECTED, SELECTION_REPLAYS = selection_case()
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -533,7 +566,7 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED, RENAME):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED, RENAME, SELECTED):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1375,13 +1408,35 @@ class CatalogGateTests(unittest.TestCase):
         replay = replace(RENAME, prior=RENAME.record, save=ESCAPED.checkpoint)
         self.assertEqual((len(replay.save), sha256(replay.save).hexdigest()),
                          (400, "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"))
+        self.check_read_only_replay(replay)
+
+    def test_selected_thread_survives_all_four_delayed_saves_and_restart(self):
+        for raw, size, digest in (
+                (SELECTED.save, 556, "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a"),
+                (SELECTED.record, 520, "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c"),
+                (SELECTED.receipt, 159, "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4"),
+                (SELECTED.load, 541, "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab"),
+                (SELECTED.checkpoint, 556, "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d")):
+            self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+        self.check_draft_replacement(SELECTED, thread_revision=1)
+        self.check_draft_sessions(SELECTED)
+        controls = ((400, "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354"),
+                    (374, "c866731d5674006d27b658db573083fd4dabe54476b68e2c29c81d4e816ec00e"),
+                    (92, "b3b6b24dc7fadefb3d8564b641e5de6bae2ef0893eee79faee665077c794e925"),
+                    (448, "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb"))
+        for request, expected in zip(SELECTION_REPLAYS, controls, strict=True):
+            with self.subTest(size=len(request)):
+                self.assertEqual((len(request), sha256(request).hexdigest()), expected)
+                self.check_read_only_replay(replace(SELECTED, prior=SELECTED.record, save=request))
+
+    def check_read_only_replay(self, replay):
         events = draft_turns("history-replay", replay)
         self.assertFalse(any(row.target == probe.WRITE for _, row in events))
         reads = [i for i, (_, row) in enumerate(events) if row.target == probe.READ]
-        self.assertEqual([events[i][1].data for i in reads], [RENAME.record] * 3)
+        self.assertEqual([events[i][1].data for i in reads], [replay.record] * 3)
         save_read = reads[1]
-        self.assertEqual(events[save_read + 1][1].payload, RENAME.receipt)
-        self.assertEqual(events[-3][1].payload, RENAME.load)
+        self.assertEqual(events[save_read + 1][1].payload, replay.receipt)
+        self.assertEqual(events[-3][1].payload, replay.load)
         before, replies = health_program(events[:save_read + 1])
         request = self.invoke([*before, op("LOAD_LOCAL", "net.received")], *replies, mode="history-replay",
                               kind="text", corrupt=choose_slots(0, 1, 2))
@@ -1461,7 +1516,10 @@ class CatalogGateTests(unittest.TestCase):
                                ("checkpoint", "multiline_checkpoint", MULTILINE.checkpoint),
                                ("history-edit", "rename_save", RENAME.save),
                                ("history-read", "rename_file", RENAME.record),
-                               ("checkpoint", "rename_checkpoint", RENAME.checkpoint)):
+                               ("checkpoint", "rename_checkpoint", RENAME.checkpoint),
+                               ("history-edit", "selection_save", SELECTED.save),
+                               ("history-read", "selection_file", SELECTED.record),
+                               ("checkpoint", "selection_checkpoint", SELECTED.checkpoint)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX")]

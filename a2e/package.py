@@ -175,9 +175,11 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
                   conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                   message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                  unicode_escapes=False, thread_rename=False, stale_rename=False):
-    if any(type(flag) is not bool for flag in (draft_revisions, multiline_draft, unicode_escapes, thread_rename, stale_rename)):
+                  unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
+    if any(type(flag) is not bool for flag in (
+            draft_revisions, multiline_draft, unicode_escapes, thread_rename, stale_rename, stale_selection)):
         raise ValueError("invalid draft revision flags")
+    stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
@@ -257,7 +259,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         conversation_draft=conversation_draft, clear_draft=clear_draft, stale_draft=stale_draft,
         preserve_clear=preserve_clear, message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
         draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-        unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename)
+        unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename,
+        stale_selection=stale_selection)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -328,7 +331,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
             conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
             message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-            unicode_escapes=False, thread_rename=False, stale_rename=False):
+            unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -401,7 +404,8 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       clear_draft=clear_draft, stale_draft=stale_draft, preserve_clear=preserve_clear,
                       message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                       draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                      unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename)
+                      unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename,
+                      stale_selection=stale_selection)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -457,6 +461,8 @@ if __name__ == "__main__":
                           help="sign v31 to preserve a newer draft through delayed saves and accept a fresh edit")
     variants.add_argument("--multiline-draft", action="store_true",
                           help="sign v32 to verify UTF-8 and JSON escapes in the edited draft across restart")
+    variants.add_argument("--stale-selection", action="store_true",
+                          help="sign v36 to check thread selection and order after four stale saves")
     variants.add_argument("--stale-rename", action="store_true",
                           help="sign v35 to replay the old checkpoint after a thread rename without replacing the file")
     variants.add_argument("--thread-rename", action="store_true",
@@ -475,4 +481,5 @@ if __name__ == "__main__":
             preserve_clear=args.preserve_clear, message_bookmark=args.message_bookmark,
             remove_bookmark=args.remove_bookmark, draft_revisions=args.draft_revisions,
             multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes,
-            thread_rename=args.thread_rename, stale_rename=args.stale_rename)
+            thread_rename=args.thread_rename, stale_rename=args.stale_rename,
+            stale_selection=args.stale_selection)
