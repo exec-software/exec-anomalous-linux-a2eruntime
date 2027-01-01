@@ -20,7 +20,10 @@ enum { SURFACE_POSTS = 3, EDIT_POSTS = 4, LAYOUT_BYTES = 3072, LAYOUT_REQUEST = 
 enum { NEED_SNAPSHOT, COMMIT_PENDING, REOPEN_PENDING, STORE_PENDING, REMOVE_PENDING, UNLINK_PENDING,
        HISTORY_PENDING, STATE_PENDING, VERSION_PENDING, REPLACE_PENDING, SNAPSHOT_READY, POST_READY, RESTORED };
 typedef struct {
-    uint32_t clients, post_mask, receive_limit, long_posts;
+    /* After the history read only this pinned POST may replace the file.
+     * UINT8_MAX disables replacement. Asset order does not affect slots. */
+    uint8_t clients, history_replace_slot;
+    uint32_t post_mask, receive_limit, long_posts;
     uint8_t initial[EDIT_POSTS];
 } ProbeNetwork;
 #define PROBE_NETWORK ((ProbeNetwork *)(uintptr_t)0x8000ac)

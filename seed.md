@@ -209,9 +209,16 @@ deleted the empty row at revision 8. It could leave it missing or add
 it back in second place at revision 9. The corrected renderer keeps
 the same 464-byte document at revision 7.
 
-Next, distinguish a saved null selection from an omitted selection.
-Compare a delayed request with a current selection change, checking
-the stored ID and the WebView's fallback separately.
+[ADR 0049](docs/adr/0049-selection-fallback.md) adds v38. A current
+save records an explicit null selection. Four delayed saves preserve
+it at revision 7, including one that omits the field. The WebView
+then chooses the first stored chat. Only its checkpoint can replace
+the file during reopen. An independent server reads revision 8
+after the desktop closes.
+
+Next, compare a current selection-only change with a delayed one
+while keeping the row order fixed. Check which chat the WebView
+restores when the saved ID differs from the first stored row.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

@@ -30,6 +30,7 @@ programs feed two launch paths.
 | Replay a delayed save in the v35 test | After the rename, a client sends the exact old title and revisions | A read-only guest returns the current title and revisions, then the next server and the WebView reopen the same file |
 | Reopen two chats in the v36 test | After selecting a second chat, four delayed saves try older selections or thread lists | Linux and A2E keep the second chat active, the same order and both notes through restart |
 | Reopen a selected empty chat in the v37 test | The second chat has no messages when the WebView first saves it | The first save keeps both chats at revision 7 and leaves the first chat’s draft untouched |
+| Restore a null selection in the v38 test | A current save creates two populated chats with no active ID. The WebView chooses the first stored chat on restart | Four older saves preserve the null selection. One browser save advances the store to 8, then a fresh server reads the same selection |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -850,6 +851,30 @@ A renderer that omits the empty chat sends 405 bytes on its first save
 instead of the signed 500. A2E refuses that request and fails the run
 even if the browser retries. A final screenshot alone can miss the
 earlier deletion.
+
+## Restore a null selection
+
+Use the same Antimatter build as the v37 test in a fresh pair. Run
+the [v38 comparison](docs/adr/0049-selection-fallback.md) with
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --selection-fallback
+python3 -B tests/check_live.py --selection-fallback "$PAIR" > "$PAIR/selection-fallback.json"
+```
+
+Both chats contain a note. A current save explicitly sets
+`activeThreadId` to `null`. The four delayed saves include one that
+omits the field. All four must leave the same 516-byte file at
+revision 7. The WebView reads that state and selects `desk-2`, the
+first stored chat. Its save advances the store to 8 while keeping the
+thread revisions at 1 and 3. A fresh server must then load those same
+520 bytes without rewriting them.
+
+Require `matches_linux`, `stale_selection_preserved` and
+`selection_fallback_applied`. Compare `history_read`,
+`reopen.live_server` and `history_fallback_read` in the guest report.
+The last server runs after the WebView closes. The reference run has
+19 launches and 110 HTTP exchanges per side.
 
 ## Execute a function without the Linux VM
 

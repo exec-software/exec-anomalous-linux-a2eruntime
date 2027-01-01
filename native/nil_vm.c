@@ -949,7 +949,7 @@ static int probe(Machine *m, const Span *a, uint32_t available) {
         if (m->send_state == HISTORY_PENDING) {
             if (state != 2 || page->length - 1 >= STATE_BYTES) return 0;
             m->send_state = !m->network_step ? NEED_SNAPSHOT :
-                            PROBE_LIVE == PROBE_HISTORY_EDIT && m->turn == 2 ? STORE_PENDING : POST_READY;
+                            m->slot == PROBE_NETWORK->history_replace_slot ? STORE_PENDING : POST_READY;
         }
         if (page->first || first < page->length || !bytes_array(m,page->text,page->length,0)) return 0;
         result = m->stack[--m->sp];

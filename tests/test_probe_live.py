@@ -440,6 +440,36 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             selection_request("history_rename_replay")
 
+    def test_fallback_creates_explicit_null_and_reuses_the_populated_checkpoint_with_a_new_reply(self):
+        args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
+        full, previous = checkpoint_exchange(**args)
+        stored = self.stored_document(full).replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":null')
+        self.assertEqual(sha256(stored).hexdigest(), "d71672cff8eebddad7437e53a7a3a1b5bd24b3951d47c1a4805a5a5929d96712")
+        load = b'{"ok":true,"result":' + stored + b'}'
+        body, receipt = checkpoint_exchange(load, **args, selection_fallback=True)
+        self.assertEqual(body, full)
+        self.assertEqual(receipt, previous.replace(b'"revision":7', b'"revision":8'))
+        self.assertEqual(sha256(receipt).hexdigest(), "1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1")
+        for phase in SELECTION_PHASES:
+            message = selection_request(phase, selection_fallback=True)
+            if phase == "history_select":
+                self.assertIsNone(json.loads(message)["args"][0]["activeThreadId"])
+                self.assertEqual((len(message), sha256(message).hexdigest()),
+                                 (552, "995f94a7af4ec2368089698e182c2cf3d97afb178c82d497fd5c47b766d2dd8b"))
+            else:
+                self.assertEqual(message, selection_request(phase))
+            self.check_save_then_load(phase, message, previous[len(b'{"ok":true,"result":'):-1], stored,
+                                      multiline=True, selection_fallback=True)
+        for wrong in (load.replace(b'"activeThreadId":null,', b''), load.replace(b'null', b'"desk-2"'),
+                      load.replace(b'"revision":7', b'"revision":8')):
+            with self.assertRaisesRegex(ValueError, "verified revision 7"):
+                checkpoint_exchange(wrong, **args, selection_fallback=True)
+        for flags in (dict(selection_fallback=1), dict(selection_fallback=True, empty_selection=True)):
+            with self.assertRaises(ValueError):
+                checkpoint_exchange(**args, **flags)
+            with self.assertRaises(ValueError):
+                selection_request("history_select", **flags)
+
     def test_empty_selection_requests_change_only_the_two_complete_thread_lists(self):
         args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
         full, receipt = checkpoint_exchange(**args)
@@ -479,7 +509,7 @@ class LiveTests(unittest.TestCase):
         return data.replace(rb"\nSave", rb"\u000aSave")
 
     def check_save_then_load(self, phase, body, receipt, data, *, multiline=False, unicode_escapes=False,
-                             empty_selection=False):
+                             empty_selection=False, selection_fallback=False):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
@@ -498,7 +528,7 @@ class LiveTests(unittest.TestCase):
                           (load, data.replace("cafe\u0301".encode(), "café".encode()))))
         for wrong, prior in cases:
             state = Mock(setup_phase=phase, readback={}, remove_bookmark=False, multiline_draft=multiline,
-                         thread_rename=renaming, empty_selection=empty_selection)
+                         thread_rename=renaming, empty_selection=empty_selection, selection_fallback=selection_fallback)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -890,6 +920,57 @@ class LiveTests(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "selection"):
                 LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, stale_selection=flag)
         self.check_renderer_checkpoint(7, revised=True, multiline=True, thread_rename=True, selection=True)
+
+    def test_fallback_validates_first_choice_and_the_replaced_document_separately(self):
+        args = dict(draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True,
+                    selection_fallback=True)
+        body, reply = checkpoint_exchange(revision=7, **args)
+        data = self.stored_document(body)
+        initial = data.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":null')
+        after = data.replace(b'"revision":7', b'"revision":8')
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        layout = b'{"antimatter.lambda.views":"desk"}'
+        readback = {k: b'{"ok":true,"result":' + v + b'}' for k, v in
+                    (("setup:get", setup), ("user:get", user), ("conversations:load", initial))}
+
+        def launch(listener):
+            start(listener)
+            for item in ("index.html", SCRIPT, *SURFACE):
+                exchange(listener, item, restored=layout if item == "surface:open-layout" else None)
+            exchange(listener, "conversations:save", commit=body, result=reply[len(b'{"ok":true,"result":'):-1])
+            return dict(user_json_absent=False,
+                        preferences={"user": {"sha256": sha256(user).hexdigest()},
+                                     "setup": {"sha256": sha256(setup + b"\n").hexdigest()}},
+                        surface_files_absent=["/state/desktop-surface.json", "/state/lambda-layout.json"],
+                        layout={"version": 1, "bytes": len(layout), "sha256": sha256(layout).hexdigest()},
+                        history={"value": json.loads(after), "sha256": sha256(after).hexdigest()})
+
+        def renderer():
+            files = {name: FILES[name] for name in ("index.html", SCRIPT)}
+            return LiveRenderer(files, SETUP, [SCRIPT], launch, profile=PROFILE, lambda_layout=True,
+                                restored_layout=layout, history=True, checkpoint_revision=7, readback=readback, **args)
+
+        def navigate(server):
+            for path in ("/", "/" + SCRIPT):
+                self.assertEqual(request(server, path)[0], 200)
+            for channel in (*SURFACE, "setup:get", "user:get", "conversations:load"):
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+
+        with self.assertRaisesRegex(ValueError, "first WebView save.*selection fallback"), renderer() as server:
+            navigate(server)
+            self.assertEqual(setup_request(server, body.replace(b'"activeThreadId":"desk-2"',
+                                                                b'"activeThreadId":"desk-1"'))[0], 403)
+            self.assertEqual(setup_request(server, body)[0], 403)
+        with renderer() as server:
+            navigate(server)
+            self.assertEqual(setup_request(server, body)[2], reply)
+            self.assertEqual(setup_request(server, body)[0], 403)
+        self.assertEqual(server.receipt()["checkpoint_requests"], 1)
+        for wrong in (initial, data, after.replace(b'pin', b'bin'), after.replace(b"note-2", b"note-1")):
+            server.server["history"] = {"value": json.loads(wrong), "sha256": sha256(wrong).hexdigest()}
+            with self.assertRaisesRegex(ValueError, "wrong selection after WebView fallback"):
+                server.receipt()
 
     def test_empty_selection_requires_the_first_save_to_keep_the_active_chat(self):
         args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)

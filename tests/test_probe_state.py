@@ -229,7 +229,8 @@ class StateGrantTests(unittest.TestCase):
             thread_rename=getattr(self, "thread_rename", False),
             stale_rename=getattr(self, "stale_rename", False),
             stale_selection=getattr(self, "stale_selection", False),
-            empty_selection=getattr(self, "empty_selection", False)))
+            empty_selection=getattr(self, "empty_selection", False),
+            selection_fallback=getattr(self, "selection_fallback", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1676,8 +1677,8 @@ class StateGrantTests(unittest.TestCase):
                              modified_ms=record.stat().st_mtime_ns // 1_000_000, sha256=sha256(body).hexdigest()))
         return saver.reopen()
 
-    def read_history(self, reader):
-        self.assertEqual(reader.setup_phase, "history_read")
+    def read_history(self, reader, *, after_fallback=False):
+        self.assertEqual(reader.setup_phase, "history_fallback_read" if after_fallback else "history_read")
         self.start_live_restart(reader)
         path = self.history_file
         self.http_request(reader, "conversations:load")
@@ -1764,6 +1765,20 @@ class StateGrantTests(unittest.TestCase):
     def test_empty_selection_survives_all_replays_readback_and_checkpoint(self):
         self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True,
                                   stale_rename=True, stale_selection=True, empty_selection=True)
+
+    def test_fallback_allows_only_the_first_live_row_on_the_checkpoint_then_reads_it_back(self):
+        self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True,
+                                  stale_rename=True, stale_selection=True, selection_fallback=True)
+
+    def test_selection_fallback_cannot_be_mixed_with_empty_or_non_live_profiles(self):
+        for flags in (dict(empty_selection=True), dict(clear_draft=True), dict(message_bookmark=True)):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", selection_fallback=True, **flags)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "startup", selection_fallback=True)
+        for flag in (0, 1, None):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", selection_fallback=flag)
 
     def test_empty_selection_implies_the_live_selection_sequence(self):
         grant = StateGrant(self.parent, "live", empty_selection=True)
@@ -1920,6 +1935,8 @@ class StateGrantTests(unittest.TestCase):
         b'"revision":6,"threads":[', b'"revision":7,"threads":[{"createdAt":1700000000002,"id":"desk-2",'
         b'"messages":[{"content":"A second note.","id":"note-2","role":"user"}],'
         b'"revision":1,"title":"Second notebook"},')
+    null_selection = selected_body.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":null')
+    applied_selection = selected_body.replace(b'"revision":7', b'"revision":8')
     empty_selected_body = selected_body.replace(b'{"content":"A second note.","id":"note-2","role":"user"}', b'')
     selected_receipt = renamed_receipt.replace(
         b'"revision":6,"threads":[', b'"revision":7,"threads":[{"id":"desk-2","revision":1,"title":"Second notebook"},')
@@ -1951,7 +1968,8 @@ class StateGrantTests(unittest.TestCase):
             self.assertEqual(sha256(body).hexdigest(), "e9c3eb5e0f6916e754e75386728cfd66cd69c4c338d155a5eaaf7a2755451e6b")
         if select:
             previous, body, receipt = self.renamed_body, self.selection_body, self.selected_receipt
-            digest = ("5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757" if self.empty_selection else
+            digest = ("d71672cff8eebddad7437e53a7a3a1b5bd24b3951d47c1a4805a5a5929d96712" if self.selection_fallback else
+                      "5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757" if self.empty_selection else
                       "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
             self.assertEqual(sha256(body).hexdigest(), digest)
         self.assertEqual(self.history_body, previous)
@@ -1981,7 +1999,8 @@ class StateGrantTests(unittest.TestCase):
                 different_notes = ((self.selected_body,) if self.empty_selection else
                                    (self.empty_selected_body, body.replace(b"note-2", b"note-1"),
                                     body.replace(b"A second note.", b"A third note.")))
-                for other in (body.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
+                active = b'null' if self.selection_fallback else b'"desk-2"'
+                for other in (body.replace(b'"activeThreadId":' + active, b'"activeThreadId":"desk-1"'),
                               body.replace(b'"revision":7', b'"revision":6'), history_json(changed), *different_notes):
                     with self.subTest(body=other), self.assertRaises(ValueError):
                         writer.write_history(target, other, True)
@@ -2040,7 +2059,8 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                size = (464 if select and self.empty_selection else 520 if select else 369 if rename else 476 if pin else
+                size = (516 if select and self.selection_fallback else 464 if select and self.empty_selection else
+                        520 if select else 369 if rename else 476 if pin else
                         364 if fresh and self.multiline_draft else 338 if fresh else 329)
                 self.assertEqual(self.history, dict(value=json.loads(body), bytes=size, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
@@ -2192,9 +2212,11 @@ class StateGrantTests(unittest.TestCase):
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
                              remove=False, revisions=False, multiline=False, rename=False, stale_rename=False,
-                             stale_selection=False, empty_selection=False):
+                             stale_selection=False, empty_selection=False, selection_fallback=False):
+        self.selection_fallback = selection_fallback
         self.empty_selection = empty_selection
-        self.selection_body = self.empty_selected_body if empty_selection else self.selected_body
+        self.selection_body = (self.null_selection if selection_fallback else
+                               self.empty_selected_body if empty_selection else self.selected_body)
         self.stale_selection = stale_selection
         self.stale_rename = stale_rename
         self.thread_rename = rename
@@ -2269,14 +2291,18 @@ class StateGrantTests(unittest.TestCase):
                 wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
                                      for data in (self.newer_body, self.stale_body))
                 if stale_selection:
-                    self.assertEqual(len(reply), 485 if empty_selection else 541)
+                    self.assertEqual(len(reply), 537 if selection_fallback else 485 if empty_selection else 541)
                     digest = ("34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13" if empty_selection else
                               "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab")
+                    if selection_fallback:
+                        digest = "7728573f2ce3e0a68764b48dfdff1472fbc0a4ecfe90d258125be04a63fb4ca7"
+                        wrong_replies.append(b'{"ok":true,"result":' + self.selected_body + b'}')
                     self.assertEqual(sha256(reply).hexdigest(), digest)
                     other = self.selected_body if empty_selection else self.empty_selected_body
                     wrong_replies.append(b'{"ok":true,"result":' + other + b'}')
                     wrong_replies.extend((self.selected_receipt, b'{"ok":true,"result":' + self.renamed_body + b'}',
-                                          reply.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
+                                          reply.replace(b'"activeThreadId":null' if selection_fallback else
+                                                        b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
                                           reply.replace(b"Second notebook", b"First notebook")))
                 elif rename:
                     self.assertEqual(len(reply), 390)
@@ -2305,7 +2331,30 @@ class StateGrantTests(unittest.TestCase):
             self.start_live_restart(final, full=True)
             self.restore_desk(final, self.desk_path, self.desk())
             self.assertEqual(final.checkpoint, checkpoint)
-            if checkpoint:
+            if selection_fallback:
+                self.assertTrue(final.fallback_checkpoint)
+                with self.assertRaises(ValueError):
+                    final.write_history(self.history_file, self.applied_selection, True)
+                self.begin_history_edit(final)
+                for wrong in (self.history_body, self.selected_body, self.applied_selection.replace(b"desk-2", b"desk-1", 1),
+                              self.applied_selection.replace(b"note-1", b"note-3"),
+                              self.applied_selection.replace(b'"revision":3', b'"revision":4')):
+                    with self.assertRaises(ValueError):
+                        final.write_history(self.history_file, wrong, True)
+                with self.assertRaises(ValueError):
+                    final.write_history(self.history_file, self.applied_selection, False)
+                self.assertTrue(os.path.samestat(saved, path.stat()))
+                self.assertEqual(final.write_history(self.history_file, self.applied_selection, True), (1, ""))
+                self.assertFalse(os.path.samestat(saved, path.stat()))
+                saved = path.stat()
+                self.history_body = self.applied_selection
+                with self.assertRaises(ValueError):
+                    final.write_history(self.history_file, self.applied_selection, True)
+                self.http_response(final)
+                self.history = final.history_evidence()
+                self.assertEqual(self.history["value"], dict(json.loads(self.null_selection), activeThreadId="desk-2",
+                                                             revision=8))
+            elif checkpoint:
                 with self.assertRaisesRegex(ValueError, "incomplete live renderer"):
                     final.settings_evidence()
                 with patch("os.write", side_effect=AssertionError("checkpoint rewrote history")):
@@ -2317,6 +2366,14 @@ class StateGrantTests(unittest.TestCase):
                     self.http_response(final)
             self.assertEqual(final.settings_evidence(), self.settings)
             self.assertEqual(final.history_evidence(), self.history)
+        if selection_fallback:
+            with final.reopen() as reader:
+                self.assertFalse(reader.checkpoint)
+                self.read_history(reader, after_fallback=True)
+                with self.assertRaises(ValueError):
+                    reader.write_history(self.history_file, self.history_body, True)
+            with self.assertRaises(ValueError):
+                reader.reopen()
         current = path.stat()
         self.assertTrue(os.path.samestat(saved, current))
         self.assertEqual((current.st_mtime_ns, current.st_ctime_ns), (saved.st_mtime_ns, saved.st_ctime_ns))

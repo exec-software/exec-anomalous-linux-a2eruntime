@@ -49,7 +49,10 @@ class LiveLinuxTests(unittest.TestCase):
                               (35, "stale_selection"), (36, "stale_rename"), (36, "thread_rename"),
                               (36, "unicode_escapes"), (36, "stale_draft"), (36, "message_bookmark"),
                               (36, "empty_selection"), (37, "stale_selection"), (37, "stale_rename"),
-                              (37, "thread_rename"), (37, "clear_draft"), (37, "message_bookmark")):
+                              (37, "thread_rename"), (37, "clear_draft"), (37, "message_bookmark"),
+                              (36, "selection_fallback"), (37, "selection_fallback"),
+                              (38, "empty_selection"), (38, "stale_selection"), (38, "stale_rename"),
+                              (38, "thread_rename"), (38, "clear_draft"), (38, "message_bookmark")):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             with self.subTest(version=version, flag=flag), patch.object(live.reliquary, "snapshot", return_value=b""), \
                     patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
@@ -63,10 +66,10 @@ class LiveLinuxTests(unittest.TestCase):
         (bundle / "antimatter-next.re").touch()
         (bundle / "libexec/reliquary.pub").touch()
         for version in ("11", "12", "28", "29", "029", "30", "030", "31", "031", "32", "032", "33", "033",
-                        "34", "034", "35", "035", "36", "036", "37", "037", "38"):
+                        "34", "034", "35", "035", "36", "036", "37", "037", "38", "038", "39"):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             # A recognized schema must proceed to the independent session policy check.
-            recognized = version in ("12", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37")
+            recognized = version in ("12", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38")
             message = "renderer-session" if recognized else "repeat-health"
             with self.subTest(version=version), patch.object(repeat.reliquary, "admit", return_value=({}, report, {})), \
                     self.assertRaisesRegex(ValueError, "package with --" + message):
@@ -1063,6 +1066,59 @@ class LiveWebViewTests(unittest.TestCase):
                                                           sha256=sha256(data).hexdigest()), \
                     self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
                 verify()
+        return again, verify
+
+    def test_fallback_loads_a_null_selection_before_one_signed_revision_eight_receipt(self):
+        again, verify = self.check_selected_desktop(empty=False)
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v38"
+        history, renderer = again["live_server"]["history"], again["renderer"]
+        old = history.copy()
+        load = renderer["bridge_sha256"]["conversations:load"]
+        with self.assertRaisesRegex(ValueError, "wrong signed history_select"):
+            verify()
+        for phase in linux.SELECTION_PAYLOADS:
+            self.policy[phase]["active_thread_id"] = None
+        self.policy["history_select"]["body_sha256"] = (
+            "995f94a7af4ec2368089698e182c2cf3d97afb178c82d497fd5c47b766d2dd8b")
+        checkpoint = self.policy["checkpoint"]
+        old_receipt = checkpoint["reply_sha256"]
+        with self.assertRaisesRegex(ValueError, "wrong signed renderer checkpoint"):
+            verify()
+        checkpoint.update(allow_replace=True, result_revision=8, active_thread_id="desk-2",
+                          reply_sha256="1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1")
+        with self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
+            verify()
+        history.update(value=linux.FALLBACK_HISTORY,
+                       sha256="3629a0f36a434e1da52883d6663087de6a5ec70f1266c87bc97d5861e331a93c")
+        renderer["bridge_sha256"].update({
+            "conversations:load": "7728573f2ce3e0a68764b48dfdff1472fbc0a4ecfe90d258125be04a63fb4ca7",
+            linux.CHECKPOINT: checkpoint["reply_sha256"]})
+        renderer["bytes"] -= 4  # null takes four fewer bytes than the string "desk-2".
+        self.assertEqual(verify()[linux.CHECKPOINT], linux.FALLBACK_REPLY)
+        with patch.dict(renderer, history_requests=2, requests=renderer["requests"] + 1,
+                        bytes=renderer["bytes"] + 537), self.assertRaisesRegex(ValueError, "expected one load"):
+            verify()
+        for phase in linux.SELECTION_PAYLOADS:
+            for replacement in ("desk-2", "desk-1", False):
+                with self.subTest(phase=phase, replacement=replacement), \
+                        patch.dict(self.policy[phase], active_thread_id=replacement), \
+                        self.assertRaisesRegex(ValueError, "wrong signed " + phase):
+                    verify()
+            with patch.dict(self.policy[phase]), self.assertRaisesRegex(ValueError, "wrong signed " + phase):
+                del self.policy[phase]["active_thread_id"]
+                verify()
+        for change in (dict(revision=8), dict(result_revision=7), dict(result_revision=8.0),
+                       dict(active_thread_id="desk-1"), dict(allow_replace=False), dict(allow_replace=1),
+                       dict(reply_sha256=old_receipt)):
+            with self.subTest(change=change), patch.dict(checkpoint, change), \
+                    self.assertRaisesRegex(ValueError, "wrong signed renderer checkpoint"):
+                verify()
+        for digest in (load, "f48d3fb3151f98d0429d522a60f098292b35641e8808b8227b444c4b0f8aa17a"):
+            with patch.dict(renderer["bridge_sha256"], {"conversations:load": digest}), \
+                    self.assertRaisesRegex(ValueError, "wrong delivered first-run bridge digests"):
+                verify()
+        with patch.dict(history, old), self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
+            verify()
 
     def test_conversation_and_setup_servers_preserve_the_checkpoint_until_restart(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",
@@ -1232,7 +1288,7 @@ class LiveWebViewTests(unittest.TestCase):
                 live.check_restart(missing, second, message_bookmark=True)
 
     def revision_restart(self, *, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                         stale_rename=False, stale_selection=False, empty_selection=False):
+                         stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False):
         directory = dict(operation="file.inspect_verified_rooted_directory",
                          path="/state/dimension-settings", value="12:34", error="")
         base = dict(settings={}, layout={}, preferences={})
@@ -1252,7 +1308,7 @@ class LiveWebViewTests(unittest.TestCase):
             return sha256(linux.preference_body(value)).hexdigest()
 
         receipt = sha256(linux.UNPIN_REPLY).hexdigest()
-        stale_selection = stale_selection or empty_selection
+        stale_selection = stale_selection or empty_selection or selection_fallback
         stale_rename = stale_rename or stale_selection
         thread_rename = thread_rename or stale_rename
         multiline_draft = multiline_draft or thread_rename
@@ -1288,19 +1344,25 @@ class LiveWebViewTests(unittest.TestCase):
             if stale_rename:
                 phases.append(("history_rename_replay", [receipt, final], last))
         if stale_selection:
-            last = linux.EMPTY_SELECTED_HISTORY if empty_selection else linux.SELECTED_HISTORY
+            last = (linux.FALLBACK_PENDING_HISTORY if selection_fallback else
+                    linux.EMPTY_SELECTED_HISTORY if empty_selection else linux.SELECTED_HISTORY)
             final = body(last)
             receipt = sha256(linux.SELECTION_REPLY).hexdigest()
             phases.extend((phase, [receipt, final], last) for phase in linux.SELECTION_PAYLOADS)
         phases.append(("history_read", [final], last))
         for i, (phase, replies, history) in enumerate(phases):
             first[phase] = server(4 + 2 * i, ["html", "js", *replies], history)
+        if selection_fallback:
+            last = linux.FALLBACK_HISTORY
+            receipt = sha256(linux.FALLBACK_REPLY).hexdigest()
         renderer = dict(checkpoint_requests=1, order=[linux.OPEN_LAYOUT, linux.CHECKPOINT],
                         bridge_sha256={"user:get": "user", "setup:get": "setup", "conversations:load": final,
                                        linux.CHECKPOINT: receipt})
         reopened = 4 + 2 * len(phases)
         second = dict(renderer=renderer, anpg=dict(monotonic_ms=[reopened, reopened + 2]),
                       live_server=server(reopened, ["desk", receipt], last))
+        if selection_fallback:
+            first["history_fallback_read"] = server(reopened + 3, ["html", "js", body(last)], last)
         return first, second
 
     def test_restart_requires_the_pinned_file_before_removal_and_no_later_rewrite(self):
@@ -1468,6 +1530,34 @@ class LiveWebViewTests(unittest.TestCase):
             with patch.dict(second["live_server"]["history"], value=wrong, bytes=len(raw),
                             sha256=sha256(raw).hexdigest()), self.assertRaises(ValueError):
                 live.check_restart(first, second, empty_selection=True)
+
+    def test_fallback_must_follow_the_null_replays_and_precede_a_separate_unchanged_read(self):
+        first, second = self.revision_restart(selection_fallback=True)
+        old, reopened = self.revision_restart(stale_selection=True)
+        live.check_restart(first, second, selection_fallback=True)
+        with self.assertRaisesRegex(ValueError, "wrong fallback read phase"):
+            live.check_restart(first, second, stale_selection=True)
+        with patch.dict(first), self.assertRaisesRegex(ValueError, "wrong fallback read phase"):
+            del first["history_fallback_read"]
+            live.check_restart(first, second, selection_fallback=True)
+        for phase in (*linux.SELECTION_PAYLOADS, "history_read"):
+            for changed in (old[phase], first["history_fallback_read"]):
+                with self.subTest(phase=phase), patch.dict(first[phase], history=changed["history"]), \
+                        self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
+                    live.check_restart(first, second, selection_fallback=True)
+        reader, saved = first["history_fallback_read"], second["live_server"]
+        with patch.dict(saved["history"], modified_ms=207), self.assertRaisesRegex(ValueError, "did not advance"):
+            live.check_restart(first, second, selection_fallback=True)
+        with patch.dict(saved["services"][-1], reopened["live_server"]["services"][-1]), \
+                self.assertRaisesRegex(ValueError, "incorrect compact reply"):
+            live.check_restart(first, second, selection_fallback=True)
+        for change in (dict(history=first["history_read"]["history"]),
+                       dict(history=dict(saved["history"], modified_ms=209)),
+                       dict(services=first["history_read"]["services"]), dict(services=reader["services"][:-1]),
+                       dict(anpg=second["anpg"]), dict(settings={"changed": True}),
+                       dict(preferences={"changed": True})):
+            with self.subTest(field=next(iter(change))), patch.dict(reader, change), self.assertRaises(ValueError):
+                live.check_restart(first, second, selection_fallback=True)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",
