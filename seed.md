@@ -216,9 +216,15 @@ then chooses the first stored chat. Only its checkpoint can replace
 the file during reopen. An independent server reads revision 8
 after the desktop closes.
 
-Next, compare a current selection-only change with a delayed one
-while keeping the row order fixed. Check which chat the WebView
-restores when the saved ID differs from the first stored row.
+[ADR 0050](docs/adr/0050-selection-switch.md) adds v39. A selection-only
+save based on revision 7 activates the second stored row at revision 8.
+The old browser save, a new reader and the reopened WebView preserve
+the order and restore the selected chat’s own multiline draft.
+
+Next, follow a second real browser save in the same guest session.
+After the v38 fallback advances the store, the browser must use the
+new revision on its next save. Check that a second save without edits
+leaves both the file and its metadata unchanged.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

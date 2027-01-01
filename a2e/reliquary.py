@@ -222,7 +222,7 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                  conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                  message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
                  unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
-                 empty_selection=False, selection_fallback=False):
+                 empty_selection=False, selection_fallback=False, selection_switch=False):
     # The separate listener and timed desktop descriptors never change
     # ordinary grants. Omitting the listener retains the exact v2 policy.
     loopback = listener is not None
@@ -275,7 +275,11 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
             "empty selection requires the stale selection sequence")
     require(type(selection_fallback) is bool and (not selection_fallback or (stale_selection and not empty_selection)),
             "selection fallback requires two populated chats")
-    version = (38 if selection_fallback else 37 if empty_selection else 36 if stale_selection else 35 if stale_rename else
+    require(type(selection_switch) is bool and (not selection_switch or
+            (stale_selection and not empty_selection and not selection_fallback)),
+            "selection switch requires the populated selection sequence")
+    version = (39 if selection_switch else 38 if selection_fallback else 37 if empty_selection else
+               36 if stale_selection else 35 if stale_rename else
                34 if thread_rename else 33 if unicode_escapes else
                32 if multiline_draft else 31 if draft_revisions else
                30 if remove_bookmark else 29 if message_bookmark else
@@ -554,6 +558,21 @@ def probe_policy(adapter, desktop, *, listener=None, startup=False, catalog=Fals
                     allow_replace=True, result_revision=8, active_thread_id="desk-2",
                     reply_sha256="1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1",
                 )
+            if selection_switch:
+                # Reuse the old browser request verbatim, under the read-only replay grant.
+                live = policy["live"]
+                live["history_switch"] = dict(
+                    live["history_selection_only"], base_revision=7, active_thread_id="desk-1", allow_replace=True,
+                    body_sha256="2613071c73ecdc16bd66dcf7b65e187908017f8e9154bb9ac6b30e6a81786f6d",
+                )
+                live["history_switch_replay"] = dict(
+                    live["history_switch"], current_revision=8, allow_replace=False, body_sha256=checkpoint,
+                )
+                live["checkpoint"].update(
+                    revision=8,
+                    body_sha256="3ea99ea4b12ab02e5fd63c89dd22e3944ab384c63132307b4e6dfc5c4f51baaa",
+                    reply_sha256="1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1",
+                )
     return policy
 
 
@@ -641,7 +660,7 @@ def check_roles(report, spans):
                  "a2e.linux.probe.v24", "a2e.linux.probe.v25", "a2e.linux.probe.v26", "a2e.linux.probe.v27",
                  "a2e.linux.probe.v28", "a2e.linux.probe.v29", "a2e.linux.probe.v30", "a2e.linux.probe.v31",
                  "a2e.linux.probe.v32", "a2e.linux.probe.v33", "a2e.linux.probe.v34", "a2e.linux.probe.v35",
-                 "a2e.linux.probe.v36", "a2e.linux.probe.v37", "a2e.linux.probe.v38"),
+                 "a2e.linux.probe.v36", "a2e.linux.probe.v37", "a2e.linux.probe.v38", "a2e.linux.probe.v39"),
                 "unknown Linux probe profile")
         adapter = probe["adapter_sha256"]
         require(adapter == "" or is_digest(adapter),
@@ -650,7 +669,9 @@ def check_roles(report, spans):
             lambda_edit = probe["schema"] == "a2e.linux.probe.v20"
             empty_selection = probe["schema"] == "a2e.linux.probe.v37"
             selection_fallback = probe["schema"] == "a2e.linux.probe.v38"
-            stale_selection = empty_selection or selection_fallback or probe["schema"] == "a2e.linux.probe.v36"
+            selection_switch = probe["schema"] == "a2e.linux.probe.v39"
+            stale_selection = (empty_selection or selection_fallback or selection_switch
+                               or probe["schema"] == "a2e.linux.probe.v36")
             stale_rename = stale_selection or probe["schema"] == "a2e.linux.probe.v35"
             thread_rename = stale_rename or probe["schema"] == "a2e.linux.probe.v34"
             unicode_escapes = thread_rename or probe["schema"] == "a2e.linux.probe.v33"
@@ -720,7 +741,8 @@ def check_roles(report, spans):
                                   draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                   unicode_escapes=unicode_escapes, thread_rename=thread_rename,
                                   stale_rename=stale_rename, stale_selection=stale_selection,
-                                  empty_selection=empty_selection, selection_fallback=selection_fallback)
+                                  empty_selection=empty_selection, selection_fallback=selection_fallback,
+                                  selection_switch=selection_switch)
             if renderer_index:
                 require(0 < len(spans[DATA + "renderer/index.html"]) <= INDEX_POLICY["snapshot"]["max_bytes"],
                         "invalid signed renderer index size")

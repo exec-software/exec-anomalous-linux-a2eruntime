@@ -14,14 +14,14 @@ from time import monotonic
 if __package__:
     from .probe_listener import HealthListener, _handles
     from .probe_renderer import Renderer, _unique
-    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, bookmark_request, checkpoint_exchange,
+    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, SWITCH_PHASES, bookmark_request, checkpoint_exchange,
                               clear_request, draft_request,
                               history_edit_patch, history_json, history_patch, rename_request,
                               revised_draft_request, selection_request, unpin_request)
 else:
     from probe_listener import HealthListener, _handles
     from probe_renderer import Renderer, _unique
-    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, bookmark_request, checkpoint_exchange,
+    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, SWITCH_PHASES, bookmark_request, checkpoint_exchange,
                              clear_request, draft_request,
                              history_edit_patch, history_json, history_patch, rename_request,
                              revised_draft_request, selection_request, unpin_request)
@@ -155,9 +155,10 @@ class SetupListener(HealthListener):
             self._request = _post(self.port, bookmark_request())
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
-        elif self._phase in SELECTION_PHASES and self.slot == 2:
+        elif self._phase in (*SELECTION_PHASES, *SWITCH_PHASES) and self.slot == 2:
             body = selection_request(self._phase, empty_selection=self.state.empty_selection,
-                                     selection_fallback=self.state.selection_fallback)
+                                     selection_fallback=self.state.selection_fallback,
+                                     selection_switch=self.state.selection_switch)
             self._request = _post(self.port, body)
         elif self._phase == "history_rename_replay" and self.slot == 2:
             delayed, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
@@ -327,7 +328,8 @@ class LiveRenderer(Renderer):
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
                  checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 thread_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False):
+                 thread_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False,
+                 selection_switch=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -362,6 +364,10 @@ class LiveRenderer(Renderer):
         self._layout_sent = False
         if type(selection_fallback) is not bool or (selection_fallback and (not stale_selection or empty_selection)):
             raise ValueError("fallback requires a populated selection checkpoint")
+        if (type(selection_switch) is not bool or
+                (selection_switch and (checkpoint_revision != 8 or empty_selection or selection_fallback))):
+            raise ValueError("invalid selection switch")
+        self._selection_switch = selection_switch
         self._selection_fallback = selection_fallback
         self._empty_selection = empty_selection
         self.checkpoint_error = None
@@ -386,7 +392,8 @@ class LiveRenderer(Renderer):
                                                    message_bookmark=message_bookmark, draft_revisions=draft_revisions,
                                                    multiline_draft=multiline_draft, thread_rename=thread_rename,
                                                    stale_selection=stale_selection, empty_selection=empty_selection,
-                                                   selection_fallback=selection_fallback)
+                                                   selection_fallback=selection_fallback,
+                                                   selection_switch=selection_switch)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
@@ -440,10 +447,12 @@ class LiveRenderer(Renderer):
 
     def _checkpoint_refused(self, size):
         # A later retry can put a dropped row back. Once layout and history
-        # have been delivered, check the very first save for both selection cases.
-        if ((self._empty_selection or self._selection_fallback) and self._layout_sent and self._history_requests == 1
+        # have been delivered, check the very first save for these selection cases.
+        if ((self._empty_selection or self._selection_fallback or self._selection_switch)
+                and self._layout_sent and self._history_requests == 1
                 and _CHECKPOINT in self._unused and self.checkpoint_error is None):
-            case = "selection fallback" if self._selection_fallback else "empty chat"
+            case = ("selection switch" if self._selection_switch else
+                    "selection fallback" if self._selection_fallback else "empty chat")
             self.checkpoint_error = (f"first WebView save differed from the signed {case} "
                                      f"({size} bytes received, {len(self._checkpoint[0])} expected)")
 

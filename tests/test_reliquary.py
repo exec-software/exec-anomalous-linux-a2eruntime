@@ -1423,7 +1423,7 @@ class SignedTests(unittest.TestCase):
                                      (self.multiline_policy(draft), 3), (self.escaped_policy(draft), 3),
                                      (self.renamed_policy(draft), 3), (self.stale_rename_policy(draft), 3),
                                      (self.stale_selection_policy(draft), 3), (self.empty_selection_policy(draft), 3),
-                                     (self.fallback_policy(draft), 3)):
+                                     (self.fallback_policy(draft), 3), (self.switch_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1440,7 +1440,8 @@ class SignedTests(unittest.TestCase):
                                stale_rename=candidate["schema"] == "a2e.linux.probe.v35",
                                stale_selection=candidate["schema"] == "a2e.linux.probe.v36",
                                empty_selection=candidate["schema"] == "a2e.linux.probe.v37",
-                               selection_fallback=candidate["schema"] == "a2e.linux.probe.v38")
+                               selection_fallback=candidate["schema"] == "a2e.linux.probe.v38",
+                               selection_switch=candidate["schema"] == "a2e.linux.probe.v39")
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1810,6 +1811,55 @@ class SignedTests(unittest.TestCase):
         live["history_selection_ordered"]["body_sha256"] = "bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"
         live["checkpoint"]["body_sha256"] = "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
         return policy
+
+    def switch_policy(self, draft):
+        policy = self.stale_selection_policy(draft)
+        policy["schema"] = "a2e.linux.probe.v39"
+        live = policy["live"]
+        live["history_switch"] = dict(
+            live["history_select"], current_revision=7, base_revision=7, active_thread_id="desk-1",
+            body_sha256="2613071c73ecdc16bd66dcf7b65e187908017f8e9154bb9ac6b30e6a81786f6d",
+        )
+        live["history_switch_replay"] = dict(
+            live["history_selection_only"], current_revision=8, base_revision=7, active_thread_id="desk-1",
+            body_sha256=live["checkpoint"]["body_sha256"],
+        )
+        live["checkpoint"].update(
+            revision=8,
+            body_sha256="3ea99ea4b12ab02e5fd63c89dd22e3944ab384c63132307b4e6dfc5c4f51baaa",
+            reply_sha256="1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1",
+        )
+        return policy
+
+    def test_v39_binds_both_selection_edits_and_allows_only_the_current_one_to_publish(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        source = self.switch_policy(draft)
+        self.report["linux_probe"] = source
+        self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], source)
+        check_live(renderer, source["live"], profile["session"], selection_switch=True)
+        live = source["live"]
+        for phase, field, value in (
+                ("history_switch", "base_revision", 5), ("history_switch", "current_revision", 7.0),
+                ("history_switch", "body_sha256", live["history_selection_only"]["body_sha256"]),
+                ("history_switch", "active_thread_id", "desk-2"), ("history_switch", "allow_replace", False),
+                ("history_switch_replay", "allow_replace", True), ("history_switch_replay", "base_revision", 8),
+                ("history_switch_replay", "body_sha256", live["checkpoint"]["body_sha256"]),
+                ("history_switch_replay", "active_thread_id", "desk-2"), ("checkpoint", "revision", 7),
+                ("checkpoint", "allow_replace", True), ("checkpoint", "result_revision", 8),
+                ("checkpoint", "body_sha256", live["history_switch_replay"]["body_sha256"])):
+            changed = self.report["linux_probe"] = deepcopy(source)
+            changed["live"][phase][field] = value
+            with self.subTest(phase=phase, field=field), self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                check_live(renderer, changed["live"], profile["session"], selection_switch=True)
+        for prior in (self.stale_selection_policy(draft), self.empty_selection_policy(draft), self.fallback_policy(draft)):
+            for old, new in ((prior, source), (source, prior)):
+                self.report["linux_probe"] = dict(old, schema=new["schema"])
+                with self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
 
     def fallback_policy(self, draft):
         policy = self.stale_selection_policy(draft)
@@ -2822,6 +2872,11 @@ class SignedTests(unittest.TestCase):
                     install_probe(stage, self.report, empty_selection=invalid)
                 with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
                     install_probe(stage, self.report, selection_fallback=invalid)
+                with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
+                    install_probe(stage, self.report, selection_switch=invalid)
+            for options in (dict(empty_selection=True), dict(selection_fallback=True)):
+                with self.assertRaisesRegex(ValueError, "selection switch"):
+                    install_probe(stage, self.report, selection_switch=True, **options)
             with self.assertRaisesRegex(ValueError, "two populated chats"):
                 install_probe(stage, self.report, selection_fallback=True, empty_selection=True)
             install_probe(stage, self.report, multiline_draft=True)
@@ -2858,6 +2913,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(fallback, self.fallback_policy(draft))
             self.assertEqual(fallback["operations"], selected["operations"])
             check_live(stage / re.DATA / "renderer", fallback["live"], session["session"], selection_fallback=True)
+            install_probe(stage, self.report, selection_switch=True)
+            switched = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(switched, self.switch_policy(draft))
+            self.assertEqual(switched["operations"], selected["operations"])
+            check_live(stage / re.DATA / "renderer", switched["live"], session["session"], selection_switch=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))
