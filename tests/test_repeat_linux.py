@@ -620,7 +620,7 @@ class LinuxRendererTests(unittest.TestCase):
         ])
         for mode in ("clear_draft", "stale_draft", "preserve_clear", "message_bookmark", "remove_bookmark"):
             for flag in ("draft_revisions", "multiline_draft", "unicode_escapes", "thread_rename",
-                         "stale_rename", "stale_selection", "empty_selection"):
+                         "stale_rename", "stale_selection", "empty_selection", "selection_fallback"):
                 with self.subTest(mode=mode, flag=flag):
                     with self.assertRaisesRegex(ValueError, "different conversation histories"):
                         linux.check_linux(self.root, **{flag: True, mode: True})
@@ -637,6 +637,10 @@ class LinuxRendererTests(unittest.TestCase):
         for flag in (0, 1, None, "true"):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "boolean empty selection"):
                 linux.check_linux(self.root, empty_selection=flag)
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "boolean selection fallback"):
+                linux.check_linux(self.root, selection_fallback=flag)
+        with self.assertRaisesRegex(ValueError, "populated threads"):
+            linux.check_linux(self.root, empty_selection=True, selection_fallback=True)
         with self.assertRaisesRegex(ValueError, "boolean stale selection"):
             linux.check_linux(self.root, stale_selection=1, empty_selection=True)
 
@@ -764,15 +768,65 @@ class LinuxRendererTests(unittest.TestCase):
             self.assertEqual((len(value), sha256(value).hexdigest()), (size, digest))
         self.check_revision_saves(empty_selection=True)
 
+    def test_selection_fallback_preserves_null_until_the_webview_selects_the_first_thread(self):
+        pending = linux.history_value(selection_fallback=True)
+        applied = linux.history_value(selection_fallback=True, fallback_applied=True)
+        self.assertEqual(pending, dict(linux.SELECTED_HISTORY, activeThreadId=None))
+        self.assertEqual(applied, dict(pending, revision=8, activeThreadId="desk-2"))
+        self.assertEqual(list(linux.FALLBACK_PHASES), [*linux.STALE_SELECTION_PHASES, "history_fallback_read"])
+        self.assertEqual(linux.FALLBACK_PHASES["history_fallback_read"], ["conversations:load"])
+        self.assertEqual(linux.compact_reply(selection_fallback=True), linux.SELECTION_REPLY)
+        self.assertEqual(linux.checkpoint_payload(selection_fallback=True), linux.SELECTION_CHECKPOINT_PAYLOAD)
+        self.assertEqual([name for name, body in linux.FALLBACK_PAYLOADS.items()
+                          if body != linux.SELECTION_PAYLOADS[name]], ["history_select"])
+        for value, size, digest in (
+                (linux.FALLBACK_PAYLOADS["history_select"], 552,
+                 "995f94a7af4ec2368089698e182c2cf3d97afb178c82d497fd5c47b766d2dd8b"),
+                (linux.preference_bytes(pending), 516,
+                 "d71672cff8eebddad7437e53a7a3a1b5bd24b3951d47c1a4805a5a5929d96712"),
+                (linux.preference_body(pending), 537,
+                 "7728573f2ce3e0a68764b48dfdff1472fbc0a4ecfe90d258125be04a63fb4ca7"),
+                (linux.compact_reply(selection_fallback=True, fallback_applied=True), 159,
+                 "1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1"),
+                (linux.preference_bytes(applied), 520,
+                 "3629a0f36a434e1da52883d6663087de6a5ec70f1266c87bc97d5861e331a93c"),
+                (linux.preference_body(applied), 541,
+                 "f48d3fb3151f98d0429d522a60f098292b35641e8808b8227b444c4b0f8aa17a")):
+            self.assertEqual((len(value), sha256(value).hexdigest()), (size, digest))
+        self.check_revision_saves(selection_fallback=True)
+
+    def test_selection_fallback_rejects_in_place_changes_and_the_old_receipt(self):
+        path = self.root / "state/conversations.json"
+        path.parent.mkdir()
+        path.touch(mode=0o600)
+        self.enterContext(patch.object(linux, "_history_locks", return_value=[(1, 2), (1, 3)]))
+
+        def reply(*args):
+            target = path if in_place else path.with_suffix(".new")
+            target.touch(mode=0o600)
+            target.write_bytes(linux.preference_bytes(linux.FALLBACK_HISTORY))
+            os.utime(target, ns=(2_000_000, 2_000_000))
+            if not in_place:
+                target.replace(path)
+            return 45679, {b"content-type": [b"application/json"]}, receipt, b"headers" + receipt
+
+        for in_place, receipt, failure in ((True, linux.FALLBACK_REPLY, "did not replace"),
+                                           (False, linux.SELECTION_REPLY, "required receipt")):
+            path.write_bytes(linux.preference_bytes(linux.FALLBACK_PENDING_HISTORY))
+            os.utime(path, ns=(1_000_000, 1_000_000))
+            with patch.object(linux, "_request", side_effect=reply), self.assertRaisesRegex(ValueError, failure):
+                linux._renderer_checkpoint(self.root, 45678, os.getpid(), selection_fallback=True)
+
     def check_revision_saves(self, *, multiline=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
-                             stale_selection=False, empty_selection=False):
-        stale_selection = stale_selection or empty_selection
+                             stale_selection=False, empty_selection=False, selection_fallback=False):
+        stale_selection = stale_selection or empty_selection or selection_fallback
         stale_rename = stale_rename or stale_selection
         thread_rename = thread_rename or stale_rename
         unicode_escapes = unicode_escapes or thread_rename
         multiline = multiline or unicode_escapes
         mode = dict(multiline_draft=True) if multiline else dict(draft_revisions=True)
-        worker_mode = (dict(empty_selection=True) if empty_selection else
+        worker_mode = (dict(selection_fallback=True) if selection_fallback else
+                       dict(empty_selection=True) if empty_selection else
                        dict(stale_selection=True) if stale_selection else
                        dict(stale_rename=True) if stale_rename else dict(thread_rename=True) if thread_rename else
                        dict(unicode_escapes=True) if unicode_escapes else mode)
@@ -869,8 +923,9 @@ class LinuxRendererTests(unittest.TestCase):
                 run("restart", (body, linux.UNPIN_REPLY, None))
         if stale_selection:
             mode = worker_mode
-            selected = linux.EMPTY_SELECTED_HISTORY if empty_selection else linux.SELECTED_HISTORY
-            payloads = linux.EMPTY_SELECTION_PAYLOADS if empty_selection else linux.SELECTION_PAYLOADS
+            selected = linux.history_value(**mode)
+            payloads = (linux.FALLBACK_PAYLOADS if selection_fallback else
+                        linux.EMPTY_SELECTION_PAYLOADS if empty_selection else linux.SELECTION_PAYLOADS)
             fresh = linux.preference_bytes(selected)
             final = (load, linux.preference_body(selected), None)
             for phase, payload in payloads.items():
@@ -890,15 +945,33 @@ class LinuxRendererTests(unittest.TestCase):
             checkpoint = (body, linux.SELECTION_REPLY, None)
             with self.assertRaisesRegex(ValueError, "Wrong Linux conversation bytes"):
                 linux._history(self.root, stale_selection=True, empty_selection=not empty_selection)
-            with self.assertRaisesRegex(ValueError, "required receipt"):
-                run("restart", (body, linux.RENAME_REPLY, None))
+            if selection_fallback:
+                with self.assertRaisesRegex(ValueError, "Wrong Linux conversation bytes"):
+                    run("restart", (body, linux.FALLBACK_REPLY, None))
+                with self.assertRaisesRegex(ValueError, "Wrong Linux conversation bytes"):
+                    run("history_fallback_read", final)
+                checkpoint = (body, linux.FALLBACK_REPLY, linux.preference_bytes(linux.FALLBACK_HISTORY))
+            else:
+                with self.assertRaisesRegex(ValueError, "required receipt"):
+                    run("restart", (body, linux.RENAME_REPLY, None))
             with self.assertRaises(ValueError):
                 linux._history(self.root, stale_rename=True)
         run("history_read", final)
         run("restart", checkpoint)
-        record = linux._history(self.root, **mode)
+        if selection_fallback:
+            before = linux._snapshot(path), path.stat().st_ctime_ns
+            run("history_fallback_read", (load, linux.preference_body(linux.FALLBACK_HISTORY), None))
+            self.assertEqual((linux._snapshot(path), path.stat().st_ctime_ns), before)
+            with self.assertRaisesRegex(ValueError, "stored snapshot"):
+                run("history_fallback_read", final)
+            with self.assertRaisesRegex(ValueError, "changed conversations"):
+                run("history_fallback_read", (load, linux.preference_body(linux.FALLBACK_HISTORY), checkpoint[2]))
+            with self.assertRaises(ValueError):
+                linux._history(self.root, **mode)
+        record = linux._history(self.root, fallback_applied=selection_fallback, **mode)
         check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline, thread_rename=thread_rename,
-                                   stale_selection=stale_selection, empty_selection=empty_selection)
+                                   stale_selection=stale_selection, empty_selection=empty_selection,
+                                   selection_fallback=selection_fallback, fallback_applied=selection_fallback)
         if stale_selection:
             with self.assertRaises(ValueError):
                 check_repeat.check_history(record, stale_selection=True, empty_selection=not empty_selection)
@@ -1408,6 +1481,68 @@ class RendererSessionTests(unittest.TestCase):
                       "extra blob", "bad mode", "wrong reference"):
             with self.subTest(change=alter), self.assertRaises(ValueError):
                 linux.check_linux(self.root, **options)
+
+    def test_selection_fallback_runs_a_fresh_reader_after_the_checkpoint(self):
+        layout = sample_layout()
+        first = [*self.members, *linux.SURFACE_BODIES, linux.COMMIT]
+        second = [*self.members, *linux.SURFACE_BODIES, linux.CHECKPOINT]
+        options = dict(setup=self.setup, members=first, reopen_members=second, live=True,
+                       first_run_profile=True, lambda_desktop=True, layout=layout, selection_fallback=True)
+        launch = self.enterContext(patch.object(linux.subprocess, "Popen"))
+        with self.assertRaisesRegex(ValueError, "one Linux port per launch"):
+            linux.check_linux(self.root, ports=list(range(4100, 4118)), **options)
+        launch.assert_not_called()
+        stores = [linux.SAVED_HISTORY, linux.EDITED_HISTORY, linux.DRAFT_HISTORY, linux.NEWER_HISTORY,
+                  linux.NEWER_HISTORY, linux.MULTILINE_HISTORY, linux.RENAMED_HISTORY, linux.RENAMED_HISTORY,
+                  *[linux.FALLBACK_PENDING_HISTORY] * 6, linux.FALLBACK_HISTORY, linux.FALLBACK_HISTORY]
+
+        def worker(command, *, cwd, **kwargs):
+            def replace(path, data):
+                stage = path.with_suffix(".new")
+                stage.touch(mode=0o600)
+                stage.write_bytes(data)
+                stage.replace(path)
+
+            state = cwd / "state"
+            settings = state / "dimension-settings"
+            history = state / "conversations.json"
+            slot = launch.call_count - 1
+            result = {}
+            if slot == 0:
+                settings.mkdir()
+                replace(settings / "settings.bin", linux.layout_store(layout))
+                replace(cwd / linux.layout_evidence(layout)["path"].lstrip("/"), layout)
+                replace(state / "setup.json", self.setup)
+            elif slot == 1:
+                replace(state / "setup.json", self.setup)
+                replace(state / "user.json", b"{}")
+            elif slot >= 3:
+                if slot == 3:
+                    (settings / "settings.lock").touch(mode=0o600)
+                    (state / ".server.lock").touch(mode=0o600)
+                value = stores[slot - 3]
+                if slot == 3 or value != stores[slot - 4] or (slot == 18 and rewrite):
+                    replace(history, linux.preference_bytes(value))
+                result["history"] = linux._preference(cwd, "conversations")
+            launch.return_value.communicate.return_value = json.dumps(result).encode(), b""
+            return launch.return_value
+
+        launch.side_effect = worker
+        launch.return_value.returncode = 0
+        rewrite = False
+        runs = linux.check_linux(self.root, ports=list(range(4100, 4119)), **options)
+        self.assertEqual([r["phase"] for r in runs], ["fresh", *linux.COMPLETION, *linux.STALE_SELECTION_PHASES,
+                                                      "restart", "history_fallback_read"])
+        self.assertEqual([call.args[0][4] for call in launch.call_args_list[-8:]],
+                         [f"--revisions-selection-fallback-{mode}-worker"
+                          for mode in ("create", "replay", "omitted", "only", "ordered", "read", "restart", "verify")])
+        self.assertEqual(launch.call_args_list[-2].args[0][7:], second)
+        self.assertEqual(launch.call_args_list[-1].args[0][7:], [min(self.members)])
+        self.assertEqual(runs[-2]["history"], runs[-1]["history"])
+        launch.reset_mock()
+        rewrite = True
+        with self.assertRaisesRegex(ValueError, "history_fallback_read changed conversations"):
+            linux.check_linux(self.root, **options)
 
     def test_linux_edit_retires_one_blob_and_conflict_never_replaces_either_file(self):
         original = sample_layout()

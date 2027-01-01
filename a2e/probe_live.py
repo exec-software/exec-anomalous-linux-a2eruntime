@@ -129,9 +129,11 @@ class SetupListener(HealthListener):
         self._unicode_escapes = unicode_escapes
         self.state = state
         member = policy["member"]
-        self._history = state.setup_phase in ("history_save", *HISTORY_EDITS, "history_read")
+        self._history = state.setup_phase in ("history_save", *HISTORY_EDITS, "history_read", "history_fallback_read")
         self._phase = state.setup_phase
         operation = "save" if state.setup_phase in HISTORY_EDITS else state.setup_phase.removeprefix("history_")
+        if self._phase == "history_fallback_read":
+            operation = "read"
         self.names = ["index.html", member, *policy[operation]]
         self.slot = 0
         super().__init__(reservation, index=bytes(files["index.html"]), session={member: bytes(files[member])})
@@ -154,7 +156,8 @@ class SetupListener(HealthListener):
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
         elif self._phase in SELECTION_PHASES and self.slot == 2:
-            body = selection_request(self._phase, empty_selection=self.state.empty_selection)
+            body = selection_request(self._phase, empty_selection=self.state.empty_selection,
+                                     selection_fallback=self.state.selection_fallback)
             self._request = _post(self.port, body)
         elif self._phase == "history_rename_replay" and self.slot == 2:
             delayed, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
@@ -189,7 +192,7 @@ class SetupListener(HealthListener):
         _check_json(data)
         check = self.state.history_response if self._history else self.state.preference_response
         size = super()._validate_response(data, check(self.bridge_call))
-        if self.state.setup_phase in ("read", "history_read"):
+        if self.state.setup_phase in ("read", "history_read", "history_fallback_read"):
             self.state.readback[self.bridge_call] = bytes(data.partition(b"\r\n\r\n")[2])
         return size
 
@@ -324,7 +327,7 @@ class LiveRenderer(Renderer):
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
                  checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 thread_rename=False, stale_selection=False, empty_selection=False):
+                 thread_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -357,6 +360,9 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._layout_sent = False
+        if type(selection_fallback) is not bool or (selection_fallback and (not stale_selection or empty_selection)):
+            raise ValueError("fallback requires a populated selection checkpoint")
+        self._selection_fallback = selection_fallback
         self._empty_selection = empty_selection
         self.checkpoint_error = None
         if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
@@ -379,7 +385,8 @@ class LiveRenderer(Renderer):
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
                                                    message_bookmark=message_bookmark, draft_revisions=draft_revisions,
                                                    multiline_draft=multiline_draft, thread_rename=thread_rename,
-                                                   stale_selection=stale_selection, empty_selection=empty_selection)
+                                                   stale_selection=stale_selection, empty_selection=empty_selection,
+                                                   selection_fallback=selection_fallback)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
@@ -433,10 +440,11 @@ class LiveRenderer(Renderer):
 
     def _checkpoint_refused(self, size):
         # A later retry can put a dropped row back. Once layout and history
-        # have been delivered, v37 requires the first save to preserve it.
-        if (self._empty_selection and self._layout_sent and self._history_requests == 1
+        # have been delivered, check the very first save for both selection cases.
+        if ((self._empty_selection or self._selection_fallback) and self._layout_sent and self._history_requests == 1
                 and _CHECKPOINT in self._unused and self.checkpoint_error is None):
-            self.checkpoint_error = (f"first WebView save differed from the signed empty chat "
+            case = "selection fallback" if self._selection_fallback else "empty chat"
+            self.checkpoint_error = (f"first WebView save differed from the signed {case} "
                                      f"({size} bytes received, {len(self._checkpoint[0])} expected)")
 
     def _dispatch(self, client, name):
@@ -500,7 +508,15 @@ class LiveRenderer(Renderer):
         if self._history is not None:
             snapshot = self.server.get("history", {})
             data = history_json(snapshot.get("value"))
-            if (self._history_requests != 1 or self._history != b'{"ok":true,"result":' + data + b'}'
+            # Only the fallback checkpoint changes what the browser originally read.
+            loaded = data
+            if self._selection_fallback:
+                before = json.loads(self._history)["result"]
+                loaded = history_json(before)
+                expected = dict(before, activeThreadId=before["threads"][0]["id"], revision=8)
+                if history_json(expected) != data:
+                    raise ValueError("wrong selection after WebView fallback")
+            if (self._history_requests != 1 or self._history != b'{"ok":true,"result":' + loaded + b'}'
                     or snapshot.get("sha256") != sha256(data).hexdigest()):
                 raise ValueError("missing or incorrect WebView history read")
             record["history_requests"] = self._history_requests

@@ -56,23 +56,29 @@ def capture(role, descriptor, fd=None, mode="", *, default=None, phase=None):
              "relay": 7, "relay-pattern": 8, "engine": 9, "movie": 10, "health": 11, "repeat": 12,
              "index": 13, "asset": 14, "session": 15, "live": 15, "lambda": 15,
              "layout": 15, "layout-reopen": 15, "layout-edit": 15, "setup-save": 15, "setup-read": 15,
-             "history-save": 15, "history-read": 15, "history-edit": 15, "checkpoint": 15, "history-replay": 15}
+             "history-save": 15, "history-read": 15, "history-edit": 15, "checkpoint": 15, "fallback": 15, "history-replay": 15}
     active = modes[mode.removeprefix("wide-")]
     wide = mode.startswith("wide-") or active >= 12
     live = {"live": 1, "lambda": 2, "layout": 3, "layout-reopen": 4, "layout-edit": 5,
             "setup-save": 6, "setup-read": 7, "history-save": 8, "history-read": 9, "history-edit": 10,
-            "checkpoint": 11, "history-replay": 12}.get(mode, 0)
+            "checkpoint": 11, "fallback": 11, "history-replay": 12}.get(mode, 0)
     expected = active | (int(wide) << 32) | (live << 64)
     if int.from_bytes(Path(label + ".active").read_bytes(), "little") != expected:
         raise ValueError(f"wrong probe activation mode for {label}")
     # Clients, POST mask, maximum receive, mask of POSTs above 256 bytes.
     network = {"history-save": (4, 0b1100, 1024, 0b1000), "history-read": (3, 0b100, 256, 0),
                "history-edit": (4, 0b1100, 1024, 0b1100), "history-replay": (4, 0b1100, 1024, 0b0100)}
-    if mode == "checkpoint":
+    if mode in ("checkpoint", "fallback"):
         gets = len(policy["live"]["members"]) + 1
         network[mode] = (gets + 3, 0b111 << gets, 1024, 0b100 << gets)
-    if mode in network and struct.unpack("<4I", Path(label + ".network").read_bytes()) != network[mode]:
-        raise ValueError(f"wrong conversation history network limits for {label}")
+    if mode in network:
+        clients, slot, reserved, posts, limit, long_posts = struct.unpack("<BBH3I", Path(label + ".network").read_bytes())
+        # Older loaders used the entire first word for the client count.
+        # Identify that layout once from history-save and require it throughout.
+        legacy = revision < 38 and Path("history-save-server.network").read_bytes()[1] == 0
+        replacement = 0 if legacy else clients - 1 if mode == "fallback" else 2 if mode == "history-edit" else 255
+        if reserved or (clients, posts, limit, long_posts) != network[mode] or slot != replacement:
+            raise ValueError(f"wrong conversation network limits or replacement slot for {label}")
     if revision >= 19:
         limits = (51200 if active == 15 else 10240 if active >= 12 else 8192 if active >= 10 else 4096,
                   3276800 if active == 15 else 327680 if active >= 12 else 250000,
@@ -107,7 +113,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 38)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 39)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -312,12 +318,15 @@ for role in ("server", "desktop"):
                                         Path(f"{reference}-server.{field}").read_bytes()):
                                     raise ValueError(f"changed launch contract for conversation {name}: {field}")
                         if revision >= 36:
-                            selection = dict(policy["live"]["history_rename_replay"], active_thread_id="desk-2")
+                            selection = dict(policy["live"]["history_rename_replay"],
+                                             active_thread_id=None if revision == 38 else "desk-2")
                             del selection["thread_revision"], selection["current_thread_revision"]
                             for name, digest in {
                                 "history_select":
                                     ("3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"
                                      if revision == 37 else
+                                     "995f94a7af4ec2368089698e182c2cf3d97afb178c82d497fd5c47b766d2dd8b"
+                                     if revision == 38 else
                                      "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a"),
                                 "history_selection_replay":
                                     "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354",
@@ -356,7 +365,9 @@ for role in ("server", "desktop"):
                                      if revision == 37 else
                                      "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d") or
                                     checkpoint["reply_sha256"] !=
-                                    "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4"):
+                                    ("1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1"
+                                     if revision == 38 else
+                                     "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4")):
                                 raise ValueError("wrong selection checkpoint")
                             if revision in (34, 35) and (
                                     checkpoint["body_sha256"] !=
@@ -371,12 +382,25 @@ for role in ("server", "desktop"):
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
                                     checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4,
                                                                30: 5, 31: 5, 32: 5, 33: 5, 34: 6, 35: 6,
-                                                               36: 7, 37: 7}[revision] or
+                                                               36: 7, 37: 7, 38: 7}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
+                            extras = {k: checkpoint[k] for k in ("result_revision", "allow_replace", "active_thread_id")
+                                      if k in checkpoint}
+                            expected = (dict(result_revision=8, active_thread_id="desk-2", allow_replace=True)
+                                        if revision == 38 else {})
+                            if json.dumps(extras, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                                raise ValueError("wrong WebView replacement permission")
                             with channel(session=live) as checkpoint_fd:
                                 capture(role, base, checkpoint_fd, "checkpoint")
+                            if revision == 38:
+                                with channel(session=live) as fallback_fd:
+                                    capture(role, base, fallback_fd, "fallback")
+                                for field in ("wire", "active", "limits"):
+                                    if (Path(f"fallback-server.{field}").read_bytes() !=
+                                            Path(f"checkpoint-server.{field}").read_bytes()):
+                                        raise ValueError(f"changed fallback launch contract: {field}")
 PY
 src="$kernel/crates/native-runtime/src/lib.rs"
 if [ ! -f "$src" ]; then
@@ -399,7 +423,8 @@ fn main() {
                   "history-newer-server", "history-stale-server", "history-fresh-server",
                   "history-rename-server", "history-rename-replay-server", "history-select-server",
                   "history-selection-replay-server", "history-selection-omitted-server",
-                  "history-selection-only-server", "history-selection-ordered-server", "checkpoint-server"] {
+                  "history-selection-only-server", "history-selection-ordered-server", "checkpoint-server",
+                  "fallback-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
         if label != role && !std::path::Path::new(&path).exists() { continue; }
@@ -427,7 +452,7 @@ fn main() {
                                   "history-rename-server" | "history-rename-replay-server" | "history-select-server" |
                                   "history-selection-replay-server" | "history-selection-omitted-server" |
                                   "history-selection-only-server" | "history-selection-ordered-server" |
-                                  "checkpoint-server") {
+                                  "checkpoint-server" | "fallback-server") {
             service::file_read | service::clock_read
         } else {
             service::file_read

@@ -84,7 +84,7 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
                renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
                multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
-               stale_selection=False, empty_selection=False):
+               stale_selection=False, empty_selection=False, selection_fallback=False):
     """Discover literal TTF URLs in direct stylesheets, independent of the launcher."""
     members = set(session["members"])
     for name in session["members"]:
@@ -112,7 +112,8 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
     stale_draft = stale_draft or preserve_clear
     clear_draft = clear_draft or stale_draft
     message_bookmark = message_bookmark or remove_bookmark
-    stale_selection = stale_selection or empty_selection
+    require(not (selection_fallback and empty_selection), "mixed selection tests")
+    stale_selection = stale_selection or empty_selection or selection_fallback
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -272,11 +273,13 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
             body_sha256="115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354",
         )
     if stale_selection:
-        selection = dict(expected["history_rename_replay"], active_thread_id="desk-2")
+        selection = dict(expected["history_rename_replay"], active_thread_id=None if selection_fallback else "desk-2")
         del selection["thread_revision"], selection["current_thread_revision"]
         for phase, digest in {
             "history_select": ("3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"
                                if empty_selection else
+                               "995f94a7af4ec2368089698e182c2cf3d97afb178c82d497fd5c47b766d2dd8b"
+                               if selection_fallback else
                                "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a"),
             "history_selection_replay": "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354",
             "history_selection_omitted": "c866731d5674006d27b658db573083fd4dabe54476b68e2c29c81d4e816ec00e",
@@ -295,6 +298,11 @@ def check_live(renderer, policy, session, *, first_run_profile=False, lambda_des
                          "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d"),
             reply_sha256="514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4",
         )
+        if selection_fallback:
+            expected["checkpoint"].update(
+                allow_replace=True, active_thread_id="desk-2", result_revision=8,
+                reply_sha256="1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1",
+            )
     if remove_bookmark:
         expected["history_bookmark"]["save"] = ["conversations:save", "conversations:load"]
         del expected["history_bookmark"]["delayed_sha256"]
@@ -403,7 +411,7 @@ def check(bundle, scratch):
                                "file.acquire_file_lock"],
                     "desktop": ["webview.v1.configure", "webview.v1.window", "webview.v1.show",
                                 "webview.v1.close"] if adapter else []}
-        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 38)}.get(policy["schema"])
+        revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 39)}.get(policy["schema"])
         require(revision is not None, "unknown probe schema")
         require(("settings" in policy) == (revision >= 6), "wrong settings scope")
         require(("relay" in policy) == (revision >= 7), "wrong relay scope")
@@ -627,7 +635,7 @@ def check(bundle, scratch):
                    preserve_clear=revision == 28, message_bookmark=revision == 29, remove_bookmark=revision == 30,
                    draft_revisions=revision == 31, multiline_draft=revision == 32, unicode_escapes=revision == 33,
                    thread_rename=revision == 34, stale_rename=revision == 35, stale_selection=revision == 36,
-                   empty_selection=revision == 37)
+                   empty_selection=revision == 37, selection_fallback=revision == 38)
         invoke(cli, "probe", renamed, "server", "live", reject=True)
         invoke(cli, "probe", renamed, "desktop", "live", member, reject=True)
     require(check_resources(second) == first, "renaming changed the extracted application")

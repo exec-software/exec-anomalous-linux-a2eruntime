@@ -205,16 +205,19 @@ def _second_thread(revision, *, empty_selection):
                 createdAt=1700000000002, revision=revision)
 
 
-def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False, empty_selection=False):
-    if revision in (6, 7):
+def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False,
+                   empty_selection=False, selection_fallback=False):
+    if revision == 8 and not selection_fallback:
+        raise ValueError("revision 8 requires a selection fallback")
+    if revision in (6, 7, 8):
         if not (draft_revisions and multiline_draft) or bookmark:
             raise ValueError("rename requires the multiline draft")
         snapshot = json.loads(_history_bytes(5, draft_revisions=True, multiline_draft=True))
         snapshot["revision"] = revision
         snapshot["threads"][0].update(revision=3, title=RENAMED_TITLE)
-        if revision == 7:
+        if revision >= 7:
             snapshot["threads"].insert(0, _second_thread(1, empty_selection=empty_selection))
-            snapshot["activeThreadId"] = "desk-2"
+            snapshot["activeThreadId"] = None if selection_fallback and revision == 7 else "desk-2"
         return history_json(snapshot)
     if revision:
         snapshot = history_patch()
@@ -278,14 +281,16 @@ def rename_request():
     return _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]))
 
 
-def selection_request(phase, *, empty_selection=False):
+def selection_request(phase, *, empty_selection=False, selection_fallback=False):
     """Wire order matters. Only the first request may publish a new generation."""
     if type(empty_selection) is not bool:
         raise ValueError("invalid empty selection flag")
+    if type(selection_fallback) is not bool or (selection_fallback and empty_selection):
+        raise ValueError("invalid selection fallback")
     if phase == "history_select":
         patch = json.loads(_history_bytes(6, draft_revisions=True, multiline_draft=True))
         patch["threads"].insert(0, _second_thread(0, empty_selection=empty_selection))
-        patch["activeThreadId"] = "desk-2"
+        patch["activeThreadId"] = None if selection_fallback else "desk-2"
         return _receipt_request(patch, _drafts(patch["drafts"]["desk-1"]["text"]))
     if phase in ("history_selection_replay", "history_selection_omitted"):
         old, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
@@ -306,7 +311,8 @@ def selection_request(phase, *, empty_selection=False):
 
 
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
-                        multiline_draft=False, thread_rename=False, stale_selection=False, empty_selection=False):
+                        multiline_draft=False, thread_rename=False, stale_selection=False, empty_selection=False,
+                        selection_fallback=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
     if type(revision) is not int or revision not in (2, 3, 4, 5, 6, 7):
         raise ValueError("unsupported checkpoint revision")
@@ -322,8 +328,11 @@ def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, dra
         raise ValueError("selection checkpoint requires revision 7")
     if type(empty_selection) is not bool or (empty_selection and not stale_selection):
         raise ValueError("empty selection requires a selection checkpoint")
+    if type(selection_fallback) is not bool or (selection_fallback and (not stale_selection or empty_selection)):
+        raise ValueError("fallback requires a populated selection checkpoint")
     snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
-                              multiline_draft=multiline_draft, empty_selection=empty_selection)
+                              multiline_draft=multiline_draft, empty_selection=empty_selection,
+                              selection_fallback=selection_fallback)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
@@ -331,7 +340,11 @@ def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, dra
     drafts = stored["drafts"]
     if drafts and stored["activeThreadId"] == "desk-1":
         drafts = _drafts(drafts["desk-1"]["text"])
+    if selection_fallback:
+        stored["activeThreadId"] = stored["threads"][0]["id"]
     request = _receipt_request(stored, drafts)
+    if selection_fallback:
+        stored["revision"] += 1
     return request, _receipt_reply(stored)
 
 
@@ -550,7 +563,7 @@ class StateGrant:
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
                  multiline_draft=False, thread_rename=False, stale_rename=False, stale_selection=False,
-                 empty_selection=False):
+                 empty_selection=False, selection_fallback=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
         if type(thread_rename) is not bool:
@@ -561,8 +574,11 @@ class StateGrant:
             raise ValueError("invalid stale selection flag")
         if type(empty_selection) is not bool:
             raise ValueError("invalid empty selection flag")
+        if type(selection_fallback) is not bool or (selection_fallback and empty_selection):
+            raise ValueError("invalid selection fallback")
+        self.selection_fallback = selection_fallback
         self.empty_selection = empty_selection
-        self.stale_selection = stale_selection or empty_selection
+        self.stale_selection = stale_selection or empty_selection or selection_fallback
         self.stale_rename = stale_rename or self.stale_selection
         self.thread_rename = thread_rename or self.stale_rename
         multiline_draft = multiline_draft or self.thread_rename
@@ -691,7 +707,10 @@ class StateGrant:
         """Transfer the completed publication witness after closing both locks."""
         if (self._resources is not None or self._handoff is None or self._scenario not in _SETTINGS_SCENARIOS
                 or (self._scenario in _LIVE_SCENARIOS and not self._layout)
-                or (self._scenario.endswith("-reopen") and not (self.edit_layouts or self.short_setup or self.short_history))
+                or (self._scenario.endswith("-reopen") and not (
+                    self.edit_layouts or self.short_setup or self.short_history or self.fallback_checkpoint))
+                or self.setup_phase == "history_fallback_read"
+                or (self.fallback_checkpoint and (not self._history or self._history[1] != self._expected_history()))
                 or ((edit or completion) and self._scenario != "live") or (edit and completion)
                 or (self.conversation_restart and self._scenario == "live" and not completion)
                 or (self.setup_phase == "read" and set(self.readback) != {"user:get", "setup:get"})
@@ -706,7 +725,7 @@ class StateGrant:
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
                            multiline_draft=self.multiline_draft, thread_rename=self.thread_rename,
                            stale_rename=self.stale_rename, stale_selection=self.stale_selection,
-                           empty_selection=self.empty_selection)
+                           empty_selection=self.empty_selection, selection_fallback=self.selection_fallback)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -717,6 +736,8 @@ class StateGrant:
         child._setup, child._user = self._setup, self._user
         if completion:
             child.setup_phase = "save"
+        elif self.fallback_checkpoint:
+            child.setup_phase = "history_fallback_read"
         elif self.short_setup or self.short_history:
             child.setup_phase = {"save": "read", "read": "history_save" if self.conversation_restart else "complete",
                                  "history_save": "history_edit" if self.conversation_edit else "history_read",
@@ -747,7 +768,7 @@ class StateGrant:
 
     @property
     def short_history(self):
-        return self.setup_phase in ("history_save", *HISTORY_EDITS, "history_read")
+        return self.setup_phase in ("history_save", *HISTORY_EDITS, "history_read", "history_fallback_read")
 
     @property
     def history_revision(self):
@@ -758,6 +779,8 @@ class StateGrant:
             return 2
         if self.setup_phase == "history_draft" or not (self.clear_draft or self.message_bookmark or self.draft_revisions):
             return 3
+        if self.fallback_checkpoint or self.setup_phase == "history_fallback_read":
+            return 8
         if self.stale_selection and self.setup_phase in (*SELECTION_PHASES, "history_read", "complete"):
             return 7
         if self.thread_rename and self.setup_phase in ("history_rename", "history_rename_replay", "history_read", "complete"):
@@ -779,6 +802,10 @@ class StateGrant:
     @property
     def checkpoint(self):
         return self._renderer_checkpoint and self.setup_phase == "complete"
+
+    @property
+    def fallback_checkpoint(self):
+        return self.checkpoint and self.selection_fallback
 
     @property
     def restored_layout(self):
@@ -809,9 +836,10 @@ class StateGrant:
                 raise ValueError("edit requires a Lambda desktop")
             self._surface.extend(["surface:commit-layout"] * 2)
         if self.checkpoint:
+            initial = self._expected_history(7 if self.fallback_checkpoint else self.history_revision)
             if (not self.restored_layout or not self._surface or not self._history
-                    or self._history[1] != self._expected_history()
-                    or self.readback.get("conversations:load") != self._expected_history_reply()):
+                    or self._history[1] != initial
+                    or self.readback.get("conversations:load") != b'{"ok":true,"result":' + initial + b'}'):
                 raise ValueError("checkpoint requires the restored revision")
             self._surface.append("conversations:save")
         if self.short_history:
@@ -830,7 +858,8 @@ class StateGrant:
                              "history_rename_replay": ["conversations:save", "conversations:load"],
                              **{phase: ["conversations:save", "conversations:load"] for phase in SELECTION_PHASES},
                              "history_stale": ["conversations:save", "conversations:load"],
-                             "history_read": ["conversations:load"]}[self.setup_phase]
+                             "history_read": ["conversations:load"],
+                             "history_fallback_read": ["conversations:load"]}[self.setup_phase]
         if self.short_setup:
             if not self._surface or not lambda_layout:
                 raise ValueError("completion requires the saved Lambda desktop")
@@ -1389,7 +1418,12 @@ class StateGrant:
                 actions += (exists,)
             if self.setup_phase != "history_save":
                 actions += (("file.is_private_regular_file", _HISTORY_PATH), ("file.read_regular_bytes", _HISTORY_PATH))
-            if self.setup_phase in HISTORY_EDITS:
+            if self.fallback_checkpoint:
+                # This is the sole WebView turn allowed to replace conversation history.
+                if not self._history or self._history[1] != self._expected_history(7):
+                    raise ValueError("wrong selection before fallback")
+                actions += (("file.write_bytes_durable", _HISTORY_PATH),)
+            elif self.setup_phase in HISTORY_EDITS:
                 # Only the first request can replace the previous generation.
                 # The stale edit or following load must read that exact result.
                 replacing = len(self._surface) == 2 and not self.replay_read_only
@@ -1456,7 +1490,7 @@ class StateGrant:
         return value, ""
 
     def write_history(self, path, data, replace):
-        editing = self.setup_phase in HISTORY_EDITS
+        editing = self.setup_phase in HISTORY_EDITS or self.fallback_checkpoint
         if (self.replay_read_only or path != _HISTORY_PATH or type(data) is not bytes
                 or len(data) > 768 or replace is not editing
                 or data != self._expected_history()
@@ -1469,7 +1503,7 @@ class StateGrant:
         return 1, ""
 
     def read_history(self, path, limit):
-        if ((self.setup_phase not in (*HISTORY_EDITS, "history_read") and not self.checkpoint)
+        if ((self.setup_phase not in (*HISTORY_EDITS, "history_read", "history_fallback_read") and not self.checkpoint)
                 or path != _HISTORY_PATH or type(limit) is not int
                 or limit != 32505856 or not self._history or not 0 < len(self._history[1]) <= 768):
             raise ValueError("unexpected conversation read")
@@ -1480,7 +1514,8 @@ class StateGrant:
         if revision is None:
             revision = self.history_revision
         return _history_bytes(revision, bookmark=self.message_bookmark, draft_revisions=self.draft_revisions,
-                              multiline_draft=self.multiline_draft, empty_selection=self.empty_selection)
+                              multiline_draft=self.multiline_draft, empty_selection=self.empty_selection,
+                              selection_fallback=self.selection_fallback)
 
     def _expected_history_reply(self):
         return b'{"ok":true,"result":' + self._expected_history() + b'}'
@@ -1499,7 +1534,7 @@ class StateGrant:
         saved = self.setup_phase != "history_save" or channel == "conversations:save"
         if (not self.short_history or bool(self._history) != saved or
                 channel not in ("conversations:load", "conversations:save") or
-                (self.setup_phase == "history_read" and channel != "conversations:load") or
+                (self.setup_phase in ("history_read", "history_fallback_read") and channel != "conversations:load") or
                 (self.setup_phase == "history_edit" and channel != "conversations:save")):
             raise ValueError("wrong conversation turn")
         reply = b'{"ok":true,"result":' + (self._history[1] if saved else _history_bytes(0)) + b'}'
@@ -1766,8 +1801,8 @@ class StateGrant:
             self._handoff = self._generations()
         elif self._restart is not None and self._catalog_phase != "reopened":
             raise ValueError("settings restart verification incomplete")
-        elif self.short_setup or self.short_history:
-            if self.short_history:
+        elif self.short_setup or self.short_history or self.fallback_checkpoint:
+            if self.short_history or self.fallback_checkpoint:
                 self.history_evidence()
             self.preferences_evidence()
             self._check_restart()

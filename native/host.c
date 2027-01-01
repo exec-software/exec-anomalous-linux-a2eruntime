@@ -225,7 +225,8 @@ static void deliver(void) {
 int main(int argc, char **argv) {
 #ifdef A2E_VM
     int probe_fd = -1;
-    int live = argc > 2 && !strcmp(argv[1], "--checkpoint-probe-fd") ? PROBE_CHECKPOINT :
+    int fallback = argc > 2 && !strcmp(argv[1], "--fallback-probe-fd");
+    int live = fallback || (argc > 2 && !strcmp(argv[1], "--checkpoint-probe-fd")) ? PROBE_CHECKPOINT :
                argc > 2 && !strcmp(argv[1], "--history-replay-probe-fd") ? PROBE_HISTORY_REPLAY :
                argc > 2 && !strcmp(argv[1], "--history-edit-probe-fd") ? PROBE_HISTORY_EDIT :
                argc > 2 && !strcmp(argv[1], "--history-save-probe-fd") ? PROBE_HISTORY_SAVE :
@@ -366,13 +367,14 @@ int main(int argc, char **argv) {
         unsigned post_mask = ((1u << posts) - 1u) << gets;
         *PROBE_NETWORK = (ProbeNetwork){
             .clients = gets + posts, .post_mask = post_mask,
+            .history_replace_slot = fallback ? gets + 2 : live == PROBE_HISTORY_EDIT ? gets : UINT8_MAX,
             .receive_limit = posts > 2 ? LAYOUT_REQUEST : posts ? 256 : 128,
             .long_posts = post_mask & (3u << (gets + 2)),
             .initial = {POST_READY, live >= PROBE_REOPEN ? REOPEN_PENDING : POST_READY, COMMIT_PENDING, POST_READY},
         };
         if (live == PROBE_CHECKPOINT) {
-            /* Reopen the full renderer. Only the final POST may carry
-             * the checkpoint body and it must reread the saved history. */
+            /* The last POST must reread the saved history. Only fallback
+             * must then publish the browser's choice before its receipt. */
             PROBE_NETWORK->initial[2] = HISTORY_PENDING;
             PROBE_NETWORK->receive_limit = sizeof PROBE_PAGE->text;
         } else if (live == PROBE_HISTORY_EDIT || live == PROBE_HISTORY_REPLAY) {
