@@ -192,23 +192,27 @@ SELECTION_THREAD = dict(id="desk-2", title="Second notebook",
                         createdAt=1700000000002, revision=0)
 SELECTED_HISTORY = dict(RENAMED_HISTORY, revision=7, activeThreadId="desk-2",
                         threads=[dict(SELECTION_THREAD, revision=1), *RENAMED_HISTORY["threads"]])
+# The compact receipt omits messages. Check the full load and checkpoint
+# to distinguish an empty chat from one that already contains a note.
+EMPTY_SELECTED_HISTORY = dict(SELECTED_HISTORY, threads=[
+    dict(SELECTION_THREAD, revision=1, messages=[]), *RENAMED_HISTORY["threads"]])
 SELECTION_REPLY = json.dumps(dict(ok=True, result=dict(revision=7, threads=[
     dict(id=t["id"], revision=t["revision"], title=t["title"]) for t in SELECTED_HISTORY["threads"]])),
     ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _selection_payloads():
+def _selection_payloads(history):
     def save(patch):
         return json.dumps(dict(channel=CHECKPOINT, args=[patch, "receipt"]),
                           ensure_ascii=False, separators=(",", ":")).encode()
 
     create = json.loads(RENAME_CHECKPOINT_PAYLOAD)["args"][0]
-    create["threads"].insert(0, SELECTION_THREAD)
+    create["threads"].insert(0, dict(history["threads"][0], revision=0))
     create["activeThreadId"] = "desk-2"
     omitted = json.loads(MULTILINE_CHECKPOINT_PAYLOAD)["args"][0]
     del omitted["activeThreadId"]
     # Reloaded threads and the inactive thread's draft retain the stored key order.
-    stored = json.loads(json.dumps(SELECTED_HISTORY, sort_keys=True))
+    stored = json.loads(json.dumps(history, sort_keys=True))
     final = dict(create, revision=7, threads=stored["threads"], drafts=stored["drafts"])
     return {
         "history_select": save(create),
@@ -219,18 +223,23 @@ def _selection_payloads():
     }, save(final)
 
 
-SELECTION_PAYLOADS, SELECTION_CHECKPOINT_PAYLOAD = _selection_payloads()
+SELECTION_PAYLOADS, SELECTION_CHECKPOINT_PAYLOAD = _selection_payloads(SELECTED_HISTORY)
+EMPTY_SELECTION_PAYLOADS, EMPTY_SELECTION_CHECKPOINT_PAYLOAD = _selection_payloads(EMPTY_SELECTED_HISTORY)
 STALE_SELECTION_PHASES = {k: v for k, v in STALE_RENAME_PHASES.items() if k != "history_read"}
 STALE_SELECTION_PHASES.update({phase: RENAME_PHASES["history_rename"] for phase in SELECTION_PAYLOADS})
 STALE_SELECTION_PHASES["history_read"] = HISTORY["history_read"]
 SELECTION_WORKERS = {phase: "--revisions-selection-" + phase.removeprefix("history_selection_") + "-worker"
                      for phase in SELECTION_PAYLOADS if phase != "history_select"}
 SELECTION_WORKERS["history_select"] = "--revisions-selection-create-worker"
+EMPTY_SELECTION_WORKERS = {phase: mode.replace("-selection-", "-empty-selection-")
+                           for phase, mode in SELECTION_WORKERS.items()}
 
 
 def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
                   remove_bookmark=False, newer_draft=False, draft_revisions=False, multiline_draft=False,
-                  thread_rename=False, stale_rename=False, stale_selection=False):
+                  thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False):
+    if empty_selection:
+        return EMPTY_SELECTED_HISTORY
     if stale_selection:
         return SELECTED_HISTORY
     if newer_draft:
@@ -254,8 +263,8 @@ def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False
 
 def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                   newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                  stale_rename=False, stale_selection=False):
-    if stale_selection:
+                  stale_rename=False, stale_selection=False, empty_selection=False):
+    if stale_selection or empty_selection:
         return SELECTION_REPLY
     if newer_draft:
         return CLEAR_REPLY
@@ -272,7 +281,9 @@ def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_book
 
 def checkpoint_payload(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                        newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                       stale_rename=False, stale_selection=False):
+                       stale_rename=False, stale_selection=False, empty_selection=False):
+    if empty_selection:
+        return EMPTY_SELECTION_CHECKPOINT_PAYLOAD
     if stale_selection:
         return SELECTION_CHECKPOINT_PAYLOAD
     if newer_draft:
@@ -357,11 +368,12 @@ def _history_locks(root, pid):
 def _history_exchange(root, port, channel, pid, *, fresh=False, edited=False, stale=False, draft=False,
                       cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                       newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                      stale_selection=False):
+                      stale_selection=False, empty_selection=False):
     writing = channel == "conversations:save"
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                  remove_bookmark=remove_bookmark, newer_draft=newer_draft, draft_revisions=draft_revisions,
-                 multiline_draft=multiline_draft, thread_rename=thread_rename, stale_selection=stale_selection)
+                 multiline_draft=multiline_draft, thread_rename=thread_rename, stale_selection=stale_selection,
+                 empty_selection=empty_selection)
     if (channel not in HISTORY["history_save"] or (fresh and (writing or edited))
             or (stale and not (writing and edited)) or (any(state.values()) and (writing or fresh))):
         raise ValueError("Unexpected conversation operation")
@@ -487,10 +499,10 @@ def _save_receipt(root, port, pid, payload, *, publish, prior, current, ensure_a
 
 def _renderer_checkpoint(root, port, pid, *, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
                          remove_bookmark=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                         stale_selection=False):
-    if stale_selection:
-        selected = dict(stale_selection=True)
-        return _save_receipt(root, port, pid, SELECTION_CHECKPOINT_PAYLOAD, publish=False,
+                         stale_selection=False, empty_selection=False):
+    if stale_selection or empty_selection:
+        selected = dict(stale_selection=True, empty_selection=empty_selection)
+        return _save_receipt(root, port, pid, checkpoint_payload(**selected), publish=False,
                              prior=selected, current=selected)
     if draft_revisions or multiline_draft or thread_rename:
         return _revision_save(root, port, pid, "checkpoint", multiline_draft=multiline_draft,
@@ -517,8 +529,9 @@ def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_re
 
 def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draft, preserve_clear, message_bookmark,
                    remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
-                   thread_rename=False, stale_rename=False, stale_selection=False):
+                   thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False):
     """Issue the ordered scripted POSTs and keep the browser checkpoint separate."""
+    stale_selection = stale_selection or empty_selection
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -531,8 +544,9 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
     for i, channel in enumerate(channels[phase]):
         if phase in SELECTION_PAYLOADS and channel == CHECKPOINT:
             publish = phase == "history_select"
-            selected = dict(stale_selection=True)
-            turns.append(_save_receipt(root, port, pid, SELECTION_PAYLOADS[phase], publish=publish,
+            selected = dict(stale_selection=True, empty_selection=empty_selection)
+            payloads = EMPTY_SELECTION_PAYLOADS if empty_selection else SELECTION_PAYLOADS
+            turns.append(_save_receipt(root, port, pid, payloads[phase], publish=publish,
                                        prior=dict(thread_rename=True) if publish else selected, current=selected))
         elif draft_revisions and channel == CHECKPOINT and phase in (
                 "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay"):
@@ -557,13 +571,13 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
         else:
             fresh = phase == "history_save" and channel == "conversations:load"
             stale = phase == "history_edit" and i == 1
+            selected = stale_selection and phase in (*SELECTION_PAYLOADS, "history_read")
             turns.append(_history_exchange(root, port, channel, pid, fresh=fresh, edited=edited, stale=stale,
                                            newer_draft=draft_revisions and phase == "history_stale",
                                            draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                            thread_rename=thread_rename and phase in (
                                                "history_rename", "history_rename_replay", "history_read"),
-                                           stale_selection=stale_selection and phase in (
-                                               *SELECTION_PAYLOADS, "history_read"),
+                                           stale_selection=selected, empty_selection=empty_selection and selected,
                                            message_bookmark=message_bookmark,
                                            remove_bookmark=remove_bookmark and phase != "history_bookmark", **state))
     return turns
@@ -889,7 +903,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
          lambda_desktop=False, layout=None, reopen=False, edit=False, version=1, completion=None, edited_history=False,
          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
          message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-         unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
+         unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -907,6 +921,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
+    stale_selection = stale_selection or empty_selection
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -950,7 +965,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
         loaded = None
         state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                      remove_bookmark=remove_bookmark, draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                     thread_rename=thread_rename, stale_selection=stale_selection)
+                     thread_rename=thread_rename, stale_selection=stale_selection, empty_selection=empty_selection)
         for name, body in requests:
             if renderer_checkpoint and name == CHECKPOINT:
                 loaded = _history_exchange(root, port, "conversations:load", process.pid, edited=True, **state)
@@ -1021,7 +1036,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 conversation_restart=False, conversation_edit=False, renderer_checkpoint=False, conversation_draft=False,
                 clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
                 remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
-                thread_rename=False, stale_rename=False, stale_selection=False):
+                thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -1040,6 +1055,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         raise ValueError("Expected a boolean stale rename flag")
     if type(stale_selection) is not bool:
         raise ValueError("Expected a boolean stale selection flag")
+    if type(empty_selection) is not bool:
+        raise ValueError("Expected a boolean empty selection flag")
+    stale_selection = stale_selection or empty_selection
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -1102,7 +1120,9 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         runs = []
         settings = root / "state/dimension-settings/settings.bin"
         history = root / "state/conversations.json"
-        revision_worker = ("--revisions-selection" if stale_selection else "--revisions-rename" if thread_rename else
+        selection_workers = EMPTY_SELECTION_WORKERS if empty_selection else SELECTION_WORKERS
+        revision_worker = ("--revisions-empty-selection" if empty_selection else
+                           "--revisions-selection" if stale_selection else "--revisions-rename" if thread_rename else
                            "--revisions-multiline" if multiline_draft else "--revisions")
         for phase, port in zip(phases, ports, strict=True):
             data, version, order = layout, 1, members
@@ -1117,7 +1137,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
             elif phase in history_phases:
                 mode = "--history-save-worker" if phase == "history_save" else "--history-read-worker"
                 if phase in SELECTION_PAYLOADS and phase != "history_select":
-                    mode = SELECTION_WORKERS[phase]
+                    mode = selection_workers[phase]
                 elif phase == "history_rename_replay":
                     # Keep the rename snapshot under observation for the entire read-only launch.
                     mode = "--revisions-rename-replay-worker"
@@ -1142,7 +1162,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                             "history_fresh": ("--revisions-multiline-escaped-fresh-worker" if unicode_escapes else
                                               revision_worker + "-fresh-worker"),
                             "history_rename": "--revisions-rename-save-worker",
-                            "history_select": SELECTION_WORKERS["history_select"]}[phase]
+                            "history_select": selection_workers["history_select"]}[phase]
                 elif stale_draft and not preserve_clear and phase == "history_read":
                     mode = "--stale-read-worker"
                 elif clear_draft and phase == "history_read":
@@ -1212,6 +1232,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 if phase in (*history_phases, "restart"):
                     current_edit = phase in ("history_fresh", "history_rename", "history_rename_replay",
                                              "history_read", "restart")
+                    selected = stale_selection and phase in (*SELECTION_PAYLOADS, "history_read", "restart")
                     record = _history(root, edited=conversation_edit and phase != "history_save",
                                       draft=conversation_draft and phase not in ("history_save", "history_edit"),
                                       cleared=clear_draft and phase in ("history_clear", "history_stale",
@@ -1226,8 +1247,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                                       draft_revisions=draft_revisions and current_edit,
                                       multiline_draft=multiline_draft and current_edit,
                                       thread_rename=thread_rename and current_edit and phase != "history_fresh",
-                                      stale_selection=stale_selection and phase in (
-                                          *SELECTION_PAYLOADS, "history_read", "restart"))
+                                      stale_selection=selected, empty_selection=empty_selection and selected)
                     if preference_bytes(result.get("history")) != preference_bytes(record):
                         raise ValueError("Linux conversation changed after closing the server")
                     publishes = phase in ("history_save", "history_edit", "history_draft",
@@ -1307,7 +1327,10 @@ if __name__ == "__main__":
                         "--revisions-rename-restart-worker": "history_restart",
                         **{mode: phase for phase, mode in SELECTION_WORKERS.items()},
                         "--revisions-selection-read-worker": "history_read",
-                        "--revisions-selection-restart-worker": "history_restart"}
+                        "--revisions-selection-restart-worker": "history_restart",
+                        **{mode: phase for phase, mode in EMPTY_SELECTION_WORKERS.items()},
+                        "--revisions-empty-selection-read-worker": "history_read",
+                        "--revisions-empty-selection-restart-worker": "history_restart"}
     if len(sys.argv) >= 5 and sys.argv[1] in completion_modes:
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True, reopen=True,
@@ -1321,7 +1344,8 @@ if __name__ == "__main__":
                                                                   "--revisions-restart-worker",
                                                                   "--revisions-multiline-restart-worker",
                                                                   "--revisions-rename-restart-worker",
-                                                                  "--revisions-selection-restart-worker"),
+                                                                  "--revisions-selection-restart-worker",
+                                                                  "--revisions-empty-selection-restart-worker"),
                               draft=sys.argv[1].startswith(("--draft-", "--clear-", "--stale-", "--preserve-",
                                                             "--bookmark-", "--unpin-", "--revisions-")),
                               cleared=sys.argv[1].startswith(("--clear-", "--stale-", "--preserve-")),
@@ -1334,7 +1358,8 @@ if __name__ == "__main__":
                               unicode_escapes=sys.argv[1] == "--revisions-multiline-escaped-fresh-worker",
                               thread_rename=sys.argv[1].startswith("--revisions-rename-"),
                               stale_rename=sys.argv[1] == "--revisions-rename-replay-worker",
-                              stale_selection=sys.argv[1].startswith("--revisions-selection-"))))
+                              stale_selection=sys.argv[1].startswith("--revisions-selection-"),
+                              empty_selection=sys.argv[1].startswith("--revisions-empty-selection-"))))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],
                               live=True, first_run_profile=True, lambda_desktop=True,

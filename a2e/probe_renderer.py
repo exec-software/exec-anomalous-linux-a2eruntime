@@ -44,6 +44,10 @@ def _unique(pairs):
     return obj
 
 
+class _CheckpointMismatch(ValueError):
+    """A framed save differed from the signed body. Retain only its size."""
+
+
 def _read(client, host, setup, profile=None, guest_channels=(), history=None, *, checkpoint=None):
     """Accept a single bounded HTTP/1.1 request. Never decode or normalize a path."""
     deadline = monotonic() + 2
@@ -114,7 +118,9 @@ def _read(client, host, setup, profile=None, guest_channels=(), history=None, *,
         if len(data) > 3072:
             raise ValueError("initial layout is too large")
         return "surface:commit-layout", data
-    if (body == checkpoint and type(query) is dict and query.get("channel") == "conversations:save"):
+    if checkpoint and type(query) is dict and query.get("channel") == "conversations:save":
+        if body != checkpoint:
+            raise _CheckpointMismatch(len(body))
         return "conversations:save", body
     if len(body) > _BODY:
         raise ValueError("unexpected bridge size")
@@ -228,6 +234,9 @@ class Renderer:
     def _dispatch(self, client, name):
         return self._files[name]
 
+    def _checkpoint_refused(self, size):
+        """Live profiles may record a refused save under the renderer lock."""
+
     def _serve(self, client):
         status = None
         try:
@@ -255,10 +264,12 @@ class Renderer:
                         raise ValueError("renderer transfer limit")
                     self._budget -= len(data)
                 status = "200 OK"
-            except (ValueError, KeyError, RecursionError):
+            except (ValueError, KeyError, RecursionError) as error:
                 status, mime, data = "403 Forbidden", "application/json", _REFUSED
                 with self._lock:
                     self._rejected += 1
+                    if isinstance(error, _CheckpointMismatch):
+                        self._checkpoint_refused(error.args[0])
             client.settimeout(2)
             client.sendall((f"HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {len(data)}\r\n"
                             + _SECURITY + "\r\n").encode("ascii"))

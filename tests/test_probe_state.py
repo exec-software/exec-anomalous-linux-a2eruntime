@@ -228,7 +228,8 @@ class StateGrantTests(unittest.TestCase):
             multiline_draft=getattr(self, "multiline_draft", False),
             thread_rename=getattr(self, "thread_rename", False),
             stale_rename=getattr(self, "stale_rename", False),
-            stale_selection=getattr(self, "stale_selection", False)))
+            stale_selection=getattr(self, "stale_selection", False),
+            empty_selection=getattr(self, "empty_selection", False)))
         self.assertFalse(grant.starting)
         if scenario == "index":
             grant.prepare_index(INDEX_SETUP)
@@ -1760,6 +1761,23 @@ class StateGrantTests(unittest.TestCase):
         self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True,
                                   stale_rename=True, stale_selection=True)
 
+    def test_empty_selection_survives_all_replays_readback_and_checkpoint(self):
+        self.check_edited_history(checkpoint=True, draft=True, multiline=True, rename=True,
+                                  stale_rename=True, stale_selection=True, empty_selection=True)
+
+    def test_empty_selection_implies_the_live_selection_sequence(self):
+        grant = StateGrant(self.parent, "live", empty_selection=True)
+        self.assertTrue(grant.empty_selection and grant.stale_selection and grant.stale_rename)
+        for flag in (0, 1, None, "true"):
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", empty_selection=flag)
+            with self.assertRaises(ValueError):
+                StateGrant(self.parent, "live", empty_selection=True, stale_selection=flag)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "startup", empty_selection=True)
+        with self.assertRaises(ValueError):
+            StateGrant(self.parent, "live", empty_selection=True, clear_draft=True)
+
     def test_stale_selection_scope_requires_a_live_rename_and_boolean_flags(self):
         grant = StateGrant(self.parent, "live", stale_selection=True)
         self.assertTrue(grant.stale_rename and grant.thread_rename and grant.multiline_draft)
@@ -1902,6 +1920,7 @@ class StateGrantTests(unittest.TestCase):
         b'"revision":6,"threads":[', b'"revision":7,"threads":[{"createdAt":1700000000002,"id":"desk-2",'
         b'"messages":[{"content":"A second note.","id":"note-2","role":"user"}],'
         b'"revision":1,"title":"Second notebook"},')
+    empty_selected_body = selected_body.replace(b'{"content":"A second note.","id":"note-2","role":"user"}', b'')
     selected_receipt = renamed_receipt.replace(
         b'"revision":6,"threads":[', b'"revision":7,"threads":[{"id":"desk-2","revision":1,"title":"Second notebook"},')
 
@@ -1931,8 +1950,10 @@ class StateGrantTests(unittest.TestCase):
             previous, body, receipt = self.multiline_body, self.renamed_body, self.renamed_receipt
             self.assertEqual(sha256(body).hexdigest(), "e9c3eb5e0f6916e754e75386728cfd66cd69c4c338d155a5eaaf7a2755451e6b")
         if select:
-            previous, body, receipt = self.renamed_body, self.selected_body, self.selected_receipt
-            self.assertEqual(sha256(body).hexdigest(), "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
+            previous, body, receipt = self.renamed_body, self.selection_body, self.selected_receipt
+            digest = ("5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757" if self.empty_selection else
+                      "5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
+            self.assertEqual(sha256(body).hexdigest(), digest)
         self.assertEqual(self.history_body, previous)
         save, load = "conversations:save", "conversations:load"
         with editor.reopen() as writer:
@@ -1957,9 +1978,11 @@ class StateGrantTests(unittest.TestCase):
                 text = self.multiline_text
                 changed = json.loads(body)
                 changed["threads"].reverse()
+                different_notes = ((self.selected_body,) if self.empty_selection else
+                                   (self.empty_selected_body, body.replace(b"note-2", b"note-1"),
+                                    body.replace(b"A second note.", b"A third note.")))
                 for other in (body.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
-                              body.replace(b'"revision":7', b'"revision":6'), body.replace(b"note-2", b"note-1"),
-                              body.replace(b"A second note.", b"A third note."), history_json(changed)):
+                              body.replace(b'"revision":7', b'"revision":6'), history_json(changed), *different_notes):
                     with self.subTest(body=other), self.assertRaises(ValueError):
                         writer.write_history(target, other, True)
             if rename:
@@ -2017,7 +2040,7 @@ class StateGrantTests(unittest.TestCase):
                 self.assertEqual(writer.settings_evidence(), self.settings)
                 self.assertEqual(writer.preferences_evidence(), self.preferences)
                 self.history = writer.history_evidence()
-                size = (520 if select else 369 if rename else 476 if pin else
+                size = (464 if select and self.empty_selection else 520 if select else 369 if rename else 476 if pin else
                         364 if fresh and self.multiline_draft else 338 if fresh else 329)
                 self.assertEqual(self.history, dict(value=json.loads(body), bytes=size, mode=0o600,
                                  sha256=sha256(body).hexdigest(), modified_ms=saved.st_mtime_ns // 1000000))
@@ -2125,7 +2148,7 @@ class StateGrantTests(unittest.TestCase):
         if renamed:
             expected, receipt = self.renamed_body, self.renamed_receipt
         if selection_phase:
-            expected, receipt = self.selected_body, self.selected_receipt
+            expected, receipt = self.selection_body, self.selected_receipt
         self.assertEqual(self.history_body, expected)
         with editor.reopen() as replay, patch("os.write", side_effect=AssertionError("replay wrote history")):
             self.assertEqual(replay.setup_phase, selection_phase or ("history_rename_replay" if renamed else "history_stale"))
@@ -2150,7 +2173,8 @@ class StateGrantTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     replay.read_history(target, 32505856)
                 for body in (self.clear_body, self.draft_body, self.stale_body, self.bookmark_body,
-                             self.newer_body, self.fresh_body, self.multiline_body, self.renamed_body, self.selected_body):
+                             self.newer_body, self.fresh_body, self.multiline_body, self.renamed_body,
+                             self.selected_body, self.empty_selected_body):
                     for replace in (False, True):
                         with self.assertRaises(ValueError):
                             replay.write_history(target, body, replace)
@@ -2168,7 +2192,9 @@ class StateGrantTests(unittest.TestCase):
 
     def check_edited_history(self, checkpoint, draft=False, clear=False, stale=False, preserve=False, bookmark=False,
                              remove=False, revisions=False, multiline=False, rename=False, stale_rename=False,
-                             stale_selection=False):
+                             stale_selection=False, empty_selection=False):
+        self.empty_selection = empty_selection
+        self.selection_body = self.empty_selected_body if empty_selection else self.selected_body
         self.stale_selection = stale_selection
         self.stale_rename = stale_rename
         self.thread_rename = rename
@@ -2209,7 +2235,7 @@ class StateGrantTests(unittest.TestCase):
                     current = path.stat()
                     self.assertTrue(os.path.samestat(saved, current))
                     self.assertEqual((saved.st_mtime_ns, saved.st_ctime_ns), (current.st_mtime_ns, current.st_ctime_ns))
-                    self.assertEqual(path.read_bytes(), self.selected_body)
+                    self.assertEqual(path.read_bytes(), self.selection_body)
         elif remove:
             editor, saved = self.publish_history_draft(editor, saved, pin=True)
             editor, saved = self.publish_two_saves(editor, saved, remove=True)
@@ -2243,12 +2269,15 @@ class StateGrantTests(unittest.TestCase):
                 wrong_replies.extend(b'{"ok":true,"result":' + data + b'}'
                                      for data in (self.newer_body, self.stale_body))
                 if stale_selection:
-                    self.assertEqual(len(reply), 541)
-                    self.assertEqual(sha256(reply).hexdigest(),
-                                     "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab")
+                    self.assertEqual(len(reply), 485 if empty_selection else 541)
+                    digest = ("34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13" if empty_selection else
+                              "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab")
+                    self.assertEqual(sha256(reply).hexdigest(), digest)
+                    other = self.selected_body if empty_selection else self.empty_selected_body
+                    wrong_replies.append(b'{"ok":true,"result":' + other + b'}')
                     wrong_replies.extend((self.selected_receipt, b'{"ok":true,"result":' + self.renamed_body + b'}',
                                           reply.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"'),
-                                          reply.replace(b"A second note.", b"An edited note.")))
+                                          reply.replace(b"Second notebook", b"First notebook")))
                 elif rename:
                     self.assertEqual(len(reply), 390)
                     self.assertEqual(sha256(reply).hexdigest(),

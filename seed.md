@@ -202,10 +202,16 @@ and ordering independently. Both paths keep the same 520-byte document
 at revision 7, including the inactive draft. Keep the original v35
 application as a negative control for this comparison.
 
-Next, repeat with an active, saved empty chat. Check the first real
-WebView save as well as the final file. An affected renderer drops the
-active row at revision 8 and restores it in second place at revision 9.
-Keep that renderer case separate from the server's stale-save handling.
+[ADR 0048](docs/adr/0048-empty-selection.md) adds v37. The second chat
+stays active and empty after the four delayed saves. The reopened WebView
+must keep both rows on its first checkpoint. The affected renderer
+deleted the empty row at revision 8. It could leave it missing or add
+it back in second place at revision 9. The corrected renderer keeps
+the same 464-byte document at revision 7.
+
+Next, distinguish a saved null selection from an omitted selection.
+Compare a delayed request with a current selection change, checking
+the stored ID and the WebView's fallback separately.
 Preserve v27 on the affected build and v28 as the empty-draft control.
 The model-free profile disables typing.
 Keep model requests, event streaming and personal profiles separate.

@@ -199,12 +199,13 @@ def history_json(value):
     return re.sub(rb"\\.", lambda m: controls.get(m[0], m[0]), data)
 
 
-def _second_thread(revision):
+def _second_thread(revision, *, empty_selection):
     note = {"content": "A second note.", "id": "note-2", "role": "user"}
-    return dict(id="desk-2", title="Second notebook", messages=[note], createdAt=1700000000002, revision=revision)
+    return dict(id="desk-2", title="Second notebook", messages=[] if empty_selection else [note],
+                createdAt=1700000000002, revision=revision)
 
 
-def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False):
+def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False, empty_selection=False):
     if revision in (6, 7):
         if not (draft_revisions and multiline_draft) or bookmark:
             raise ValueError("rename requires the multiline draft")
@@ -212,7 +213,7 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline
         snapshot["revision"] = revision
         snapshot["threads"][0].update(revision=3, title=RENAMED_TITLE)
         if revision == 7:
-            snapshot["threads"].insert(0, _second_thread(1))
+            snapshot["threads"].insert(0, _second_thread(1, empty_selection=empty_selection))
             snapshot["activeThreadId"] = "desk-2"
         return history_json(snapshot)
     if revision:
@@ -277,11 +278,13 @@ def rename_request():
     return _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]))
 
 
-def selection_request(phase):
+def selection_request(phase, *, empty_selection=False):
     """Wire order matters. Only the first request may publish a new generation."""
+    if type(empty_selection) is not bool:
+        raise ValueError("invalid empty selection flag")
     if phase == "history_select":
         patch = json.loads(_history_bytes(6, draft_revisions=True, multiline_draft=True))
-        patch["threads"].insert(0, _second_thread(0))
+        patch["threads"].insert(0, _second_thread(0, empty_selection=empty_selection))
         patch["activeThreadId"] = "desk-2"
         return _receipt_request(patch, _drafts(patch["drafts"]["desk-1"]["text"]))
     if phase in ("history_selection_replay", "history_selection_omitted"):
@@ -293,7 +296,8 @@ def selection_request(phase):
     elif phase in ("history_selection_only", "history_selection_ordered"):
         patch = {"revision": 5}
         if phase == "history_selection_ordered":
-            patch["threads"] = json.loads(_history_bytes(7, draft_revisions=True, multiline_draft=True))["threads"]
+            current = _history_bytes(7, draft_revisions=True, multiline_draft=True, empty_selection=empty_selection)
+            patch["threads"] = json.loads(current)["threads"]
         patch["activeThreadId"] = "desk-1"
     else:
         raise ValueError("unknown selection request")
@@ -302,7 +306,7 @@ def selection_request(phase):
 
 
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
-                        multiline_draft=False, thread_rename=False, stale_selection=False):
+                        multiline_draft=False, thread_rename=False, stale_selection=False, empty_selection=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
     if type(revision) is not int or revision not in (2, 3, 4, 5, 6, 7):
         raise ValueError("unsupported checkpoint revision")
@@ -316,8 +320,10 @@ def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, dra
         raise ValueError("renamed checkpoint requires revision 6 or 7 and the multiline draft")
     if type(stale_selection) is not bool or stale_selection != (revision == 7):
         raise ValueError("selection checkpoint requires revision 7")
+    if type(empty_selection) is not bool or (empty_selection and not stale_selection):
+        raise ValueError("empty selection requires a selection checkpoint")
     snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
-                              multiline_draft=multiline_draft)
+                              multiline_draft=multiline_draft, empty_selection=empty_selection)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
@@ -543,7 +549,8 @@ class StateGrant:
     def __init__(self, parent: Path, scenario: str, *, conversation_restart=False, conversation_edit=False,
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
-                 multiline_draft=False, thread_rename=False, stale_rename=False, stale_selection=False):
+                 multiline_draft=False, thread_rename=False, stale_rename=False, stale_selection=False,
+                 empty_selection=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
         if type(thread_rename) is not bool:
@@ -552,8 +559,11 @@ class StateGrant:
             raise ValueError("invalid stale rename flag")
         if type(stale_selection) is not bool:
             raise ValueError("invalid stale selection flag")
-        self.stale_selection = stale_selection
-        self.stale_rename = stale_rename or stale_selection
+        if type(empty_selection) is not bool:
+            raise ValueError("invalid empty selection flag")
+        self.empty_selection = empty_selection
+        self.stale_selection = stale_selection or empty_selection
+        self.stale_rename = stale_rename or self.stale_selection
         self.thread_rename = thread_rename or self.stale_rename
         multiline_draft = multiline_draft or self.thread_rename
         if type(draft_revisions) is not bool or ((draft_revisions or multiline_draft) and
@@ -695,7 +705,8 @@ class StateGrant:
                            preserve_clear=self.preserve_clear, message_bookmark=self.message_bookmark,
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
                            multiline_draft=self.multiline_draft, thread_rename=self.thread_rename,
-                           stale_rename=self.stale_rename, stale_selection=self.stale_selection)
+                           stale_rename=self.stale_rename, stale_selection=self.stale_selection,
+                           empty_selection=self.empty_selection)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -1469,7 +1480,7 @@ class StateGrant:
         if revision is None:
             revision = self.history_revision
         return _history_bytes(revision, bookmark=self.message_bookmark, draft_revisions=self.draft_revisions,
-                              multiline_draft=self.multiline_draft)
+                              multiline_draft=self.multiline_draft, empty_selection=self.empty_selection)
 
     def _expected_history_reply(self):
         return b'{"ok":true,"result":' + self._expected_history() + b'}'

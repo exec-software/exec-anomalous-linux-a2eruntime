@@ -29,6 +29,7 @@ programs feed two launch paths.
 | Rename the thread in the v34 test | A title change advances the store to 6 and the thread to 3 | The guest returns the UTF-8 title and the reopened WebView saves the same draft and note without rewriting the file |
 | Replay a delayed save in the v35 test | After the rename, a client sends the exact old title and revisions | A read-only guest returns the current title and revisions, then the next server and the WebView reopen the same file |
 | Reopen two chats in the v36 test | After selecting a second chat, four delayed saves try older selections or thread lists | Linux and A2E keep the second chat active, the same order and both notes through restart |
+| Reopen a selected empty chat in the v37 test | The second chat has no messages when the WebView first saves it | The first save keeps both chats at revision 7 and leaves the first chat’s draft untouched |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -824,6 +825,31 @@ show `desk-2` active and the original draft on `desk-1`. An independent
 reader and the reopened WebView verify the same 520-byte file. An older
 application can try to replace it on the first replay. The guest then
 stops at `file.write_bytes_durable`. Keep the replay read-only.
+
+## Reopen a selected empty chat
+
+Use a fresh pair with the renderer that restores the saved active chat
+before its first automatic save. [Antimatter #16](https://github.com/exec-software/exec-anomalous-reliquary-antimatter/pull/16)
+contains the renderer change. Use one Linux build for both editions and
+all renderer assets.
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --empty-selection
+python3 -B tests/check_live.py --empty-selection "$PAIR" > "$PAIR/empty-selection.json"
+```
+
+The [v37 comparison](docs/adr/0048-empty-selection.md) repeats the v36
+sequence with an empty `Second notebook`. Require `matches_linux`,
+`stale_selection_preserved` and `empty_selection_preserved` to be true.
+The 159-byte receipt is identical to v36. Check the 485-byte load for
+`desk-2` first, active and empty. The pin, note and unsent draft belong
+to `desk-1`. The selection, four delayed saves, independent read and
+reopened WebView must agree on the same 464-byte file at revision 7.
+
+A renderer that omits the empty chat sends 405 bytes on its first save
+instead of the signed 500. A2E refuses that request and fails the run
+even if the browser retries. A final screenshot alone can miss the
+earlier deletion.
 
 ## Execute a function without the Linux VM
 

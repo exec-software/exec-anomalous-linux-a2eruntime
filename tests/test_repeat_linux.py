@@ -620,7 +620,7 @@ class LinuxRendererTests(unittest.TestCase):
         ])
         for mode in ("clear_draft", "stale_draft", "preserve_clear", "message_bookmark", "remove_bookmark"):
             for flag in ("draft_revisions", "multiline_draft", "unicode_escapes", "thread_rename",
-                         "stale_rename", "stale_selection"):
+                         "stale_rename", "stale_selection", "empty_selection"):
                 with self.subTest(mode=mode, flag=flag):
                     with self.assertRaisesRegex(ValueError, "different conversation histories"):
                         linux.check_linux(self.root, **{flag: True, mode: True})
@@ -634,6 +634,11 @@ class LinuxRendererTests(unittest.TestCase):
             linux.check_linux(self.root, stale_rename=1)
         with self.assertRaisesRegex(ValueError, "boolean stale selection"):
             linux.check_linux(self.root, stale_selection=1)
+        for flag in (0, 1, None, "true"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "boolean empty selection"):
+                linux.check_linux(self.root, empty_selection=flag)
+        with self.assertRaisesRegex(ValueError, "boolean stale selection"):
+            linux.check_linux(self.root, stale_selection=1, empty_selection=True)
 
     def test_multiline_draft_keeps_utf8_and_distinguishes_browser_and_stored_lf(self):
         data = linux.preference_bytes(linux.MULTILINE_HISTORY)
@@ -736,14 +741,39 @@ class LinuxRendererTests(unittest.TestCase):
             self.assertEqual((len(value), sha256(value).hexdigest()), (size, digest))
         self.check_revision_saves(stale_selection=True)
 
+    def test_empty_selection_preserves_the_empty_chat_and_an_inactive_draft(self):
+        current = linux.history_value(empty_selection=True)
+        self.assertEqual(current, dict(linux.SELECTED_HISTORY, threads=[
+            dict(linux.SELECTED_HISTORY["threads"][0], messages=[]), *linux.RENAMED_HISTORY["threads"]]))
+        self.assertEqual(linux.compact_reply(empty_selection=True), linux.SELECTION_REPLY)
+        self.assertEqual(list(linux.EMPTY_SELECTION_PAYLOADS), list(linux.SELECTION_PAYLOADS))
+        changed = [name for name, body in linux.EMPTY_SELECTION_PAYLOADS.items()
+                   if body != linux.SELECTION_PAYLOADS[name]]
+        self.assertEqual(changed, ["history_select", "history_selection_ordered"])
+        for value, size, digest in (
+                (linux.preference_bytes(current), 464,
+                 "5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757"),
+                (linux.preference_body(current), 485,
+                 "34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13"),
+                (linux.EMPTY_SELECTION_PAYLOADS["history_select"], 500,
+                 "3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"),
+                (linux.EMPTY_SELECTION_PAYLOADS["history_selection_ordered"], 392,
+                 "bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"),
+                (linux.checkpoint_payload(empty_selection=True), 500,
+                 "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032")):
+            self.assertEqual((len(value), sha256(value).hexdigest()), (size, digest))
+        self.check_revision_saves(empty_selection=True)
+
     def check_revision_saves(self, *, multiline=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
-                             stale_selection=False):
+                             stale_selection=False, empty_selection=False):
+        stale_selection = stale_selection or empty_selection
         stale_rename = stale_rename or stale_selection
         thread_rename = thread_rename or stale_rename
         unicode_escapes = unicode_escapes or thread_rename
         multiline = multiline or unicode_escapes
         mode = dict(multiline_draft=True) if multiline else dict(draft_revisions=True)
-        worker_mode = (dict(stale_selection=True) if stale_selection else
+        worker_mode = (dict(empty_selection=True) if empty_selection else
+                       dict(stale_selection=True) if stale_selection else
                        dict(stale_rename=True) if stale_rename else dict(thread_rename=True) if thread_rename else
                        dict(unicode_escapes=True) if unicode_escapes else mode)
         current = linux.MULTILINE_HISTORY if multiline else linux.FRESH_HISTORY
@@ -838,10 +868,12 @@ class LinuxRendererTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run("restart", (body, linux.UNPIN_REPLY, None))
         if stale_selection:
-            mode = dict(stale_selection=True)
-            fresh = linux.preference_bytes(linux.SELECTED_HISTORY)
-            final = (load, linux.preference_body(linux.SELECTED_HISTORY), None)
-            for phase, payload in linux.SELECTION_PAYLOADS.items():
+            mode = worker_mode
+            selected = linux.EMPTY_SELECTED_HISTORY if empty_selection else linux.SELECTED_HISTORY
+            payloads = linux.EMPTY_SELECTION_PAYLOADS if empty_selection else linux.SELECTION_PAYLOADS
+            fresh = linux.preference_bytes(selected)
+            final = (load, linux.preference_body(selected), None)
+            for phase, payload in payloads.items():
                 if phase == "history_select":
                     with self.assertRaises(ValueError):
                         run(phase, (payload, linux.SELECTION_REPLY, None))
@@ -854,8 +886,10 @@ class LinuxRendererTests(unittest.TestCase):
                     run(phase, (payload, linux.RENAME_REPLY, None))
                 with self.assertRaisesRegex(ValueError, "changed the conversation"):
                     run(phase, (payload, linux.SELECTION_REPLY, fresh))
-            body = linux.SELECTION_CHECKPOINT_PAYLOAD
+            body = linux.EMPTY_SELECTION_CHECKPOINT_PAYLOAD if empty_selection else linux.SELECTION_CHECKPOINT_PAYLOAD
             checkpoint = (body, linux.SELECTION_REPLY, None)
+            with self.assertRaisesRegex(ValueError, "Wrong Linux conversation bytes"):
+                linux._history(self.root, stale_selection=True, empty_selection=not empty_selection)
             with self.assertRaisesRegex(ValueError, "required receipt"):
                 run("restart", (body, linux.RENAME_REPLY, None))
             with self.assertRaises(ValueError):
@@ -864,7 +898,10 @@ class LinuxRendererTests(unittest.TestCase):
         run("restart", checkpoint)
         record = linux._history(self.root, **mode)
         check_repeat.check_history(record, draft_revisions=True, multiline_draft=multiline, thread_rename=thread_rename,
-                                   stale_selection=stale_selection)
+                                   stale_selection=stale_selection, empty_selection=empty_selection)
+        if stale_selection:
+            with self.assertRaises(ValueError):
+                check_repeat.check_history(record, stale_selection=True, empty_selection=not empty_selection)
         with self.assertRaises(ValueError):
             if thread_rename:
                 linux._history(self.root, multiline_draft=True)
@@ -1429,9 +1466,9 @@ class RendererSessionTests(unittest.TestCase):
         checkpoint = (linux.BOOKMARK_CHECKPOINT_PAYLOAD, linux.CLEAR_REPLY)
 
         def compare(phase, *messages, removing=False, revising=False, multiline=False, escaped=False, rename=False,
-                    stale_rename=False, stale_selection=False):
+                    stale_rename=False, stale_selection=False, empty_selection=False):
             reopened = phase == "restart"
-            expected_reply = (linux.SELECTION_REPLY if stale_selection else
+            expected_reply = (linux.SELECTION_REPLY if stale_selection or empty_selection else
                               linux.RENAME_REPLY if rename or stale_rename else
                               linux.UNPIN_REPLY if removing or revising else checkpoint[1])
             assets = ({linux.OPEN_LAYOUT: restore[1], linux.CHECKPOINT: expected_reply} if reopened
@@ -1473,7 +1510,7 @@ class RendererSessionTests(unittest.TestCase):
                                          message_bookmark=not revising, remove_bookmark=removing,
                                          draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
                                          thread_rename=rename, stale_rename=stale_rename, stale_selection=stale_selection,
-                                         renderer_checkpoint=reopened, layout=layout)
+                                         empty_selection=empty_selection, renderer_checkpoint=reopened, layout=layout)
 
         compare("history_bookmark", post, replay)
         compare("history_stale", replay, read)
@@ -1587,23 +1624,39 @@ class RendererSessionTests(unittest.TestCase):
             with self.subTest(messages=messages), self.assertRaises(ValueError):
                 compare("history_rename_replay", *messages, revising=True, stale_rename=True)
 
-        selected_read = (load, linux.preference_body(linux.SELECTED_HISTORY))
-        selected_checkpoint = (linux.SELECTION_CHECKPOINT_PAYLOAD, linux.SELECTION_REPLY)
-        for phase, payload in linux.SELECTION_PAYLOADS.items():
-            post = (payload, linux.SELECTION_REPLY)
-            compare(phase, post, selected_read, revising=True, stale_selection=True)
-            wrong = next(other for other in linux.SELECTION_PAYLOADS.values() if other != payload)
-            for messages in (((wrong, linux.SELECTION_REPLY), selected_read),
-                             ((payload, linux.RENAME_REPLY), selected_read), (post, renamed_read),
-                             (selected_read, post), (selected_checkpoint, selected_read)):
-                with self.subTest(phase=phase, messages=messages), self.assertRaises(ValueError):
-                    compare(phase, *messages, revising=True, stale_selection=True)
-        compare("history_read", selected_read, revising=True, stale_selection=True)
-        compare("restart", restore, selected_checkpoint, revising=True, stale_selection=True)
-        with self.assertRaises(ValueError):
-            compare("restart", restore, renamed_checkpoint, revising=True, stale_selection=True)
-        with self.assertRaises(ValueError):
-            compare("restart", restore, selected_checkpoint, revising=True, stale_rename=True)
+        for empty, payloads, other, saved, crossed in (
+                (False, linux.SELECTION_PAYLOADS, linux.EMPTY_SELECTION_PAYLOADS,
+                 linux.SELECTED_HISTORY, linux.EMPTY_SELECTED_HISTORY),
+                (True, linux.EMPTY_SELECTION_PAYLOADS, linux.SELECTION_PAYLOADS,
+                 linux.EMPTY_SELECTED_HISTORY, linux.SELECTED_HISTORY)):
+            profile = dict(revising=True, stale_selection=True, empty_selection=empty)
+            selected_read = (load, linux.preference_body(saved))
+            crossed_read = (load, linux.preference_body(crossed))
+            selected_checkpoint = (linux.checkpoint_payload(stale_selection=True, empty_selection=empty),
+                                   linux.SELECTION_REPLY)
+            crossed_checkpoint = (linux.checkpoint_payload(stale_selection=True, empty_selection=not empty),
+                                  linux.SELECTION_REPLY)
+            for phase, payload in payloads.items():
+                post = (payload, linux.SELECTION_REPLY)
+                compare(phase, post, selected_read, **profile)
+                wrong = next(body for body in payloads.values() if body != payload)
+                for messages in (((wrong, linux.SELECTION_REPLY), selected_read),
+                                 ((payload, linux.RENAME_REPLY), selected_read), (post, renamed_read),
+                                 (selected_read, post), (selected_checkpoint, selected_read), (post, crossed_read)):
+                    with self.subTest(phase=phase, empty=empty, messages=messages), self.assertRaises(ValueError):
+                        compare(phase, *messages, **profile)
+                if other[phase] != payload:
+                    with self.assertRaises(ValueError):
+                        compare(phase, (other[phase], linux.SELECTION_REPLY), selected_read, **profile)
+            compare("history_read", selected_read, **profile)
+            compare("restart", restore, selected_checkpoint, **profile)
+            with self.assertRaises(ValueError):
+                compare("history_read", crossed_read, **profile)
+            for wrong in (renamed_checkpoint, crossed_checkpoint):
+                with self.assertRaises(ValueError):
+                    compare("restart", restore, wrong, **profile)
+            with self.assertRaises(ValueError):
+                compare("restart", restore, selected_checkpoint, revising=True, stale_rename=True)
 
     def test_lambda_reads_replace_only_their_own_snapshot_and_hold_the_settings_lock(self):
         paths = {"surface:get": "/state/desktop-surface.json", "surface:open-layout": "/state/lambda-layout.json"}
@@ -1812,15 +1865,16 @@ class RendererSessionTests(unittest.TestCase):
         newer_read = check_repeat.history_events("history_read", "conversations:load", newer_draft=True)
 
         def check_edit_phase(phase, *, removing=False, revising=False, multiline=False, renaming=False, replaying=False,
-                             selecting=False):
+                             selecting=False, empty=False):
             publishing = phase in ("history_bookmark", "history_unpin", "history_newer",
                                    "history_fresh", "history_rename", "history_select")
             if selecting:
-                mode = dict(draft=True, stale_selection=True)
+                mode = dict(draft=True, stale_selection=True, empty_selection=empty)
                 phases = linux.STALE_SELECTION_PHASES
                 recovery = check_repeat.history_events("history_read", "conversations:load", thread_rename=True,
-                                                       stale_selection=phase != "history_select")
-                initial, size, previous_edit = 369, 520, "history_select"
+                                                       stale_selection=phase != "history_select",
+                                                       empty_selection=empty and phase != "history_select")
+                initial, size, previous_edit = 369, 464 if empty else 520, "history_select"
             elif renaming or replaying:
                 mode = dict(draft=True, stale_rename=True) if replaying else dict(draft=True, thread_rename=True)
                 phases = linux.STALE_RENAME_PHASES if replaying else linux.RENAME_PHASES
@@ -1892,6 +1946,7 @@ class RendererSessionTests(unittest.TestCase):
             check_edit_phase(phase, replaying=True)
         for phase in (*linux.SELECTION_PAYLOADS, "history_read", "restart"):
             check_edit_phase(phase, selecting=True)
+            check_edit_phase(phase, selecting=True, empty=True)
 
         original = sample_layout()
         edited = linux.edited_layout(original)
