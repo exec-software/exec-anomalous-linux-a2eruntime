@@ -113,7 +113,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 39)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 40)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -321,7 +321,7 @@ for role in ("server", "desktop"):
                             selection = dict(policy["live"]["history_rename_replay"],
                                              active_thread_id=None if revision == 38 else "desk-2")
                             del selection["thread_revision"], selection["current_thread_revision"]
-                            for name, digest in {
+                            turns = {
                                 "history_select":
                                     ("3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"
                                      if revision == 37 else
@@ -338,11 +338,20 @@ for role in ("server", "desktop"):
                                     ("bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"
                                      if revision == 37 else
                                      "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb"),
-                            }.items():
-                                publish = name == "history_select"
+                            }
+                            if revision == 39:
+                                turns.update(
+                                    history_switch="2613071c73ecdc16bd66dcf7b65e187908017f8e9154bb9ac6b30e6a81786f6d",
+                                    history_switch_replay="b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d",
+                                )
+                            for name, digest in turns.items():
+                                publish = name in ("history_select", "history_switch")
                                 expected = dict(selection, base_revision=6 if publish else 5,
                                                 current_revision=6 if publish else 7,
                                                 allow_replace=publish, body_sha256=digest)
+                                if name in ("history_switch", "history_switch_replay"):
+                                    expected.update(base_revision=7, current_revision=7 if publish else 8,
+                                                    active_thread_id="desk-1")
                                 turn = policy["live"][name]
                                 if json.dumps(turn, sort_keys=True) != json.dumps(expected, sort_keys=True):
                                     raise ValueError(f"wrong selection policy for {name}")
@@ -361,12 +370,14 @@ for role in ("server", "desktop"):
                             clients = 1 + len(live) + 3
                             if revision >= 36 and (
                                     checkpoint["body_sha256"] !=
-                                    ("a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
+                                    ("3ea99ea4b12ab02e5fd63c89dd22e3944ab384c63132307b4e6dfc5c4f51baaa"
+                                     if revision == 39 else
+                                     "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
                                      if revision == 37 else
                                      "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d") or
                                     checkpoint["reply_sha256"] !=
                                     ("1301fdefb8e4a3a79b331b1899a10b87dd47604a095cf2cdc16f377ce45655f1"
-                                     if revision == 38 else
+                                     if revision in (38, 39) else
                                      "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4")):
                                 raise ValueError("wrong selection checkpoint")
                             if revision in (34, 35) and (
@@ -382,7 +393,7 @@ for role in ("server", "desktop"):
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
                                     checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4,
                                                                30: 5, 31: 5, 32: 5, 33: 5, 34: 6, 35: 6,
-                                                               36: 7, 37: 7, 38: 7}[revision] or
+                                                               36: 7, 37: 7, 38: 7, 39: 8}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")
@@ -423,7 +434,8 @@ fn main() {
                   "history-newer-server", "history-stale-server", "history-fresh-server",
                   "history-rename-server", "history-rename-replay-server", "history-select-server",
                   "history-selection-replay-server", "history-selection-omitted-server",
-                  "history-selection-only-server", "history-selection-ordered-server", "checkpoint-server",
+                  "history-selection-only-server", "history-selection-ordered-server",
+                  "history-switch-server", "history-switch-replay-server", "checkpoint-server",
                   "fallback-server"] {
         let role = label.rsplit_once('-').map_or(label, |(_, role)| role);
         let path = format!("{label}.wire");
@@ -452,6 +464,7 @@ fn main() {
                                   "history-rename-server" | "history-rename-replay-server" | "history-select-server" |
                                   "history-selection-replay-server" | "history-selection-omitted-server" |
                                   "history-selection-only-server" | "history-selection-ordered-server" |
+                                  "history-switch-server" | "history-switch-replay-server" |
                                   "checkpoint-server" | "fallback-server") {
             service::file_read | service::clock_read
         } else {

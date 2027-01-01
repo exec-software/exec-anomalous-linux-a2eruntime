@@ -138,9 +138,10 @@ MIGRATION_STORE = MIGRATION_BODY + sha256(MIGRATION_BODY).hexdigest().encode()
 SELECTION_REPLAYS = ("history_selection_replay", "history_selection_omitted",
                      "history_selection_only", "history_selection_ordered")
 SELECTION_PHASES = ("history_select", *SELECTION_REPLAYS)
+SWITCH_PHASES = ("history_switch", "history_switch_replay")
 HISTORY_EDITS = ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
                  "history_newer", "history_stale", "history_fresh", "history_rename", "history_rename_replay",
-                 *SELECTION_PHASES)
+                 *SELECTION_PHASES, *SWITCH_PHASES)
 _HISTORY_NAME = "conversations.json"
 _HISTORY_PATH = "/state/" + _HISTORY_NAME
 
@@ -206,9 +207,9 @@ def _second_thread(revision, *, empty_selection):
 
 
 def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline_draft=False,
-                   empty_selection=False, selection_fallback=False):
-    if revision == 8 and not selection_fallback:
-        raise ValueError("revision 8 requires a selection fallback")
+                   empty_selection=False, selection_fallback=False, selection_switch=False):
+    if revision == 8 and (empty_selection or selection_fallback == selection_switch):
+        raise ValueError("revision 8 requires a selection fallback or switch")
     if revision in (6, 7, 8):
         if not (draft_revisions and multiline_draft) or bookmark:
             raise ValueError("rename requires the multiline draft")
@@ -217,7 +218,11 @@ def _history_bytes(revision, *, bookmark=False, draft_revisions=False, multiline
         snapshot["threads"][0].update(revision=3, title=RENAMED_TITLE)
         if revision >= 7:
             snapshot["threads"].insert(0, _second_thread(1, empty_selection=empty_selection))
-            snapshot["activeThreadId"] = None if selection_fallback and revision == 7 else "desk-2"
+            snapshot["activeThreadId"] = "desk-2"
+            if selection_fallback and revision == 7:
+                snapshot["activeThreadId"] = None
+            if selection_switch and revision == 8:
+                snapshot["activeThreadId"] = "desk-1"
         return history_json(snapshot)
     if revision:
         snapshot = history_patch()
@@ -281,12 +286,20 @@ def rename_request():
     return _receipt_request(stored, _drafts(stored["drafts"]["desk-1"]["text"]))
 
 
-def selection_request(phase, *, empty_selection=False, selection_fallback=False):
-    """Wire order matters. Only the first request may publish a new generation."""
+def selection_request(phase, *, empty_selection=False, selection_fallback=False, selection_switch=False):
+    """Keep the wire order of both the partial edit and the old browser checkpoint."""
     if type(empty_selection) is not bool:
         raise ValueError("invalid empty selection flag")
     if type(selection_fallback) is not bool or (selection_fallback and empty_selection):
         raise ValueError("invalid selection fallback")
+    if type(selection_switch) is not bool or (selection_switch and (empty_selection or selection_fallback)):
+        raise ValueError("invalid selection switch")
+    if phase in SWITCH_PHASES and not selection_switch:
+        raise ValueError("unsigned selection switch")
+    if phase == "history_switch_replay":
+        old, _ = checkpoint_exchange(revision=7, draft_revisions=True, multiline_draft=True,
+                                     thread_rename=True, stale_selection=True)
+        return old
     if phase == "history_select":
         patch = json.loads(_history_bytes(6, draft_revisions=True, multiline_draft=True))
         patch["threads"].insert(0, _second_thread(0, empty_selection=empty_selection))
@@ -298,8 +311,8 @@ def selection_request(phase, *, empty_selection=False, selection_fallback=False)
             return old
         patch = json.loads(old)["args"][0]
         del patch["activeThreadId"]
-    elif phase in ("history_selection_only", "history_selection_ordered"):
-        patch = {"revision": 5}
+    elif phase in ("history_selection_only", "history_selection_ordered", "history_switch"):
+        patch = {"revision": 7 if phase == "history_switch" else 5}
         if phase == "history_selection_ordered":
             current = _history_bytes(7, draft_revisions=True, multiline_draft=True, empty_selection=empty_selection)
             patch["threads"] = json.loads(current)["threads"]
@@ -312,27 +325,30 @@ def selection_request(phase, *, empty_selection=False, selection_fallback=False)
 
 def checkpoint_exchange(history=None, *, revision=2, message_bookmark=False, draft_revisions=False,
                         multiline_draft=False, thread_rename=False, stale_selection=False, empty_selection=False,
-                        selection_fallback=False):
+                        selection_fallback=False, selection_switch=False):
     """Expected wire bytes only. The WebView and guest supply the actual pair."""
-    if type(revision) is not int or revision not in (2, 3, 4, 5, 6, 7):
+    if type(revision) is not int or revision not in (2, 3, 4, 5, 6, 7, 8):
         raise ValueError("unsupported checkpoint revision")
+    if (type(selection_switch) is not bool or selection_switch != (revision == 8)
+            or (selection_switch and (empty_selection or selection_fallback))):
+        raise ValueError("selection switch requires two populated chats at revision 8")
     if type(message_bookmark) is not bool or (message_bookmark and revision != 4):
         raise ValueError("bookmark checkpoint requires revision 4")
-    if type(draft_revisions) is not bool or (draft_revisions and revision not in (5, 6, 7)):
-        raise ValueError("fresh draft checkpoint requires revision 5, 6 or 7")
+    if type(draft_revisions) is not bool or (draft_revisions and revision not in (5, 6, 7, 8)):
+        raise ValueError("fresh draft checkpoint requires revision 5 through 8")
     if type(multiline_draft) is not bool or (multiline_draft and not draft_revisions):
         raise ValueError("multiline checkpoint requires draft revisions")
     if type(thread_rename) is not bool or thread_rename != (revision >= 6) or (thread_rename and not multiline_draft):
-        raise ValueError("renamed checkpoint requires revision 6 or 7 and the multiline draft")
-    if type(stale_selection) is not bool or stale_selection != (revision == 7):
-        raise ValueError("selection checkpoint requires revision 7")
+        raise ValueError("renamed checkpoint requires revision 6 through 8 and the multiline draft")
+    if type(stale_selection) is not bool or stale_selection != (revision >= 7):
+        raise ValueError("selection checkpoint requires revision 7 or 8")
     if type(empty_selection) is not bool or (empty_selection and not stale_selection):
         raise ValueError("empty selection requires a selection checkpoint")
     if type(selection_fallback) is not bool or (selection_fallback and (not stale_selection or empty_selection)):
         raise ValueError("fallback requires a populated selection checkpoint")
     snapshot = _history_bytes(revision, bookmark=message_bookmark, draft_revisions=draft_revisions,
                               multiline_draft=multiline_draft, empty_selection=empty_selection,
-                              selection_fallback=selection_fallback)
+                              selection_fallback=selection_fallback, selection_switch=selection_switch)
     if history is not None and history != b'{"ok":true,"result":' + snapshot + b'}':
         raise ValueError(f"checkpoint requires the verified revision {revision} reply")
     stored = json.loads(snapshot)
@@ -563,7 +579,7 @@ class StateGrant:
                  renderer_checkpoint=False, conversation_draft=False, clear_draft=False, stale_draft=False,
                  preserve_clear=False, message_bookmark=False, remove_bookmark=False, draft_revisions=False,
                  multiline_draft=False, thread_rename=False, stale_rename=False, stale_selection=False,
-                 empty_selection=False, selection_fallback=False):
+                 empty_selection=False, selection_fallback=False, selection_switch=False):
         if type(multiline_draft) is not bool:
             raise ValueError("invalid multiline draft flag")
         if type(thread_rename) is not bool:
@@ -576,9 +592,12 @@ class StateGrant:
             raise ValueError("invalid empty selection flag")
         if type(selection_fallback) is not bool or (selection_fallback and empty_selection):
             raise ValueError("invalid selection fallback")
+        if type(selection_switch) is not bool or (selection_switch and (empty_selection or selection_fallback)):
+            raise ValueError("invalid selection switch")
+        self.selection_switch = selection_switch
         self.selection_fallback = selection_fallback
         self.empty_selection = empty_selection
-        self.stale_selection = stale_selection or empty_selection or selection_fallback
+        self.stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
         self.stale_rename = stale_rename or self.stale_selection
         self.thread_rename = thread_rename or self.stale_rename
         multiline_draft = multiline_draft or self.thread_rename
@@ -725,7 +744,8 @@ class StateGrant:
                            remove_bookmark=self.remove_bookmark, draft_revisions=self.draft_revisions,
                            multiline_draft=self.multiline_draft, thread_rename=self.thread_rename,
                            stale_rename=self.stale_rename, stale_selection=self.stale_selection,
-                           empty_selection=self.empty_selection, selection_fallback=self.selection_fallback)
+                           empty_selection=self.empty_selection, selection_fallback=self.selection_fallback,
+                           selection_switch=self.selection_switch)
         child._history = self._history
         if self._history:
             child._recovery = ("file.exists", "file.is_private_regular_file", "file.read_regular_bytes")
@@ -739,6 +759,7 @@ class StateGrant:
         elif self.fallback_checkpoint:
             child.setup_phase = "history_fallback_read"
         elif self.short_setup or self.short_history:
+            selection = SELECTION_PHASES + (SWITCH_PHASES if self.selection_switch else ())
             child.setup_phase = {"save": "read", "read": "history_save" if self.conversation_restart else "complete",
                                  "history_save": "history_edit" if self.conversation_edit else "history_read",
                                  "history_edit": "history_draft" if self.conversation_draft else "history_read",
@@ -753,7 +774,7 @@ class StateGrant:
                                  "history_fresh": "history_rename" if self.thread_rename else "history_read",
                                  "history_rename": "history_rename_replay" if self.stale_rename else "history_read",
                                  "history_rename_replay": "history_select" if self.stale_selection else "history_read",
-                                 **dict(zip(SELECTION_PHASES, (*SELECTION_REPLAYS, "history_read"), strict=True)),
+                                 **dict(zip(selection, (*selection[1:], "history_read"), strict=True)),
                                  "history_read": "complete"}[self.setup_phase]
             child.readback = self.readback.copy()
         child._members = self._members
@@ -781,6 +802,8 @@ class StateGrant:
             return 3
         if self.fallback_checkpoint or self.setup_phase == "history_fallback_read":
             return 8
+        if self.selection_switch and self.setup_phase in (*SWITCH_PHASES, "history_read", "complete"):
+            return 8
         if self.stale_selection and self.setup_phase in (*SELECTION_PHASES, "history_read", "complete"):
             return 7
         if self.thread_rename and self.setup_phase in ("history_rename", "history_rename_replay", "history_read", "complete"):
@@ -795,7 +818,7 @@ class StateGrant:
 
     @property
     def replay_read_only(self):
-        if self.setup_phase in ("history_rename_replay", *SELECTION_REPLAYS):
+        if self.setup_phase in ("history_rename_replay", *SELECTION_REPLAYS, "history_switch_replay"):
             return True
         return self.setup_phase == "history_stale" and (self.preserve_clear or self.message_bookmark or self.draft_revisions)
 
@@ -856,7 +879,7 @@ class StateGrant:
                              "history_fresh": ["conversations:save", "conversations:load"],
                              "history_rename": ["conversations:save", "conversations:load"],
                              "history_rename_replay": ["conversations:save", "conversations:load"],
-                             **{phase: ["conversations:save", "conversations:load"] for phase in SELECTION_PHASES},
+                             **{phase: ["conversations:save", "conversations:load"] for phase in (*SELECTION_PHASES, *SWITCH_PHASES)},
                              "history_stale": ["conversations:save", "conversations:load"],
                              "history_read": ["conversations:load"],
                              "history_fallback_read": ["conversations:load"]}[self.setup_phase]
@@ -1515,7 +1538,7 @@ class StateGrant:
             revision = self.history_revision
         return _history_bytes(revision, bookmark=self.message_bookmark, draft_revisions=self.draft_revisions,
                               multiline_draft=self.multiline_draft, empty_selection=self.empty_selection,
-                              selection_fallback=self.selection_fallback)
+                              selection_fallback=self.selection_fallback, selection_switch=self.selection_switch)
 
     def _expected_history_reply(self):
         return b'{"ok":true,"result":' + self._expected_history() + b'}'

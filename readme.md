@@ -31,6 +31,7 @@ programs feed two launch paths.
 | Reopen two chats in the v36 test | After selecting a second chat, four delayed saves try older selections or thread lists | Linux and A2E keep the second chat active, the same order and both notes through restart |
 | Reopen a selected empty chat in the v37 test | The second chat has no messages when the WebView first saves it | The first save keeps both chats at revision 7 and leaves the first chat’s draft untouched |
 | Restore a null selection in the v38 test | A current save creates two populated chats with no active ID. The WebView chooses the first stored chat on restart | Four older saves preserve the null selection. One browser save advances the store to 8, then a fresh server reads the same selection |
+| Switch chats without reordering them in the v39 test | A current selection-only edit selects the second stored row. A delayed save still names the first | The guest reopens the saved second row, restores its draft and accepts the WebView save without another write |
 | Run the complete hosted application | Linux NIL interpreter and WebView | Same Linux NIL interpreter and WebView |
 
 A2E can execute individual Matrix functions from either edition without
@@ -875,6 +876,29 @@ Require `matches_linux`, `stale_selection_preserved` and
 `reopen.live_server` and `history_fallback_read` in the guest report.
 The last server runs after the WebView closes. The reference run has
 19 launches and 110 HTTP exchanges per side.
+
+## Switch chats without changing the order
+
+Use the same Linux application as v38 in a fresh pair. Run the
+[v39 comparison](docs/adr/0050-selection-switch.md) with
+
+```sh
+python3 -B -m a2e.package "$PAIR/linux" "$PAIR/anomalous" --selection-switch
+python3 -B tests/check_live.py --selection-switch "$PAIR" > "$PAIR/selection-switch.json"
+```
+
+Compare `history_selection_only` and `history_switch`. Both request
+`desk-1` without sending a thread list. Only the request based on
+revision 7 can change the selection. The store advances once to 8,
+with `desk-2` still first. Then `history_switch_replay` submits the
+older browser save for `desk-2`. A fresh server and the WebView
+must both recover `desk-1` with the original multiline draft.
+
+Require `matches_linux`, `stale_selection_preserved` and
+`selection_switch_preserved`. Check the 520-byte document and the
+541-byte load. The 159-byte receipt matches v38 even though a
+different chat is active. Expect 20 server launches and 115 HTTP
+exchanges on each path.
 
 ## Execute a function without the Linux VM
 

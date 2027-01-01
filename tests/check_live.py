@@ -14,9 +14,9 @@ import subprocess
 import tempfile
 import time
 
-from check_repeat import (HISTORY_ACTIONS, HISTORY_READS, SELECTION_REPLAYS, check_history, check_launch,
-                          check_preferences, check_snapshot, compare_sockets, default_bytes, received_layout,
-                          reliquary, require, selection_payloads, setup_bytes)
+from check_repeat import (HISTORY_ACTIONS, HISTORY_READS, SELECTION_REPLAYS, SWITCH_RESULTS, check_history,
+                          check_launch, check_preferences, check_snapshot, compare_sockets, default_bytes,
+                          received_layout, reliquary, require, selection_payloads, setup_bytes)
 from repeat_linux import (BOOKMARK, BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTORY, BOOKMARK_PAYLOAD, BOOKMARK_PHASES,
                           CHECKPOINT, CLEARED_HISTORY, CLEAR_PAYLOAD, CLEAR_PHASES, CLEAR_REPLY, COMMIT, COMMITTED,
                           COMPLETION, DRAFT, DRAFT_HISTORY, DRAFT_PAYLOAD, DRAFT_PHASES, DRAFT_REPLY, EDITED_HISTORY,
@@ -27,6 +27,7 @@ from repeat_linux import (BOOKMARK, BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTOR
                           RENAME_REPLY, REVISIONS_PHASES, SAVED_HISTORY, SELECTED_HISTORY, SELECTION_PAYLOADS,
                           SELECTION_REPLY, STALE_CONTENT, STALE_RENAME_PHASES, STALE_SELECTION_PHASES,
                           STALE_HISTORY, STALE_PAYLOAD, STALE_PHASES, STALE_REPLY, SURFACE_BODIES, SURFACE_FILES,
+                          SWITCH_HISTORY, SWITCH_PAYLOADS, SWITCH_PHASES, SWITCH_REPLY,
                           UNICODE_ESCAPES_PAYLOAD, UNPIN_HISTORY, UNPIN_PAYLOAD, UNPIN_PHASES, UNPIN_REPLY,
                           check_linux, checkpoint_payload, compact_reply, edited_layout,
                           history_value, layout_evidence, preference_body, read_renderer, reopened_body)
@@ -198,9 +199,9 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False, edite
                    draft=False, cleared=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
                    remove_bookmark=False, draft_revisions=False, multiline_draft=False,
                    unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
-                   empty_selection=False, selection_fallback=False):
+                   empty_selection=False, selection_fallback=False, selection_switch=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     multiline_draft = multiline_draft or unicode_escapes or thread_rename
@@ -216,7 +217,7 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False, edite
                               remove_bookmark=remove_bookmark, draft_revisions=draft_revisions,
                               multiline_draft=multiline_draft, thread_rename=thread_rename,
                               stale_selection=stale_selection, empty_selection=empty_selection,
-                              selection_fallback=selection_fallback)
+                              selection_fallback=selection_fallback, selection_switch=selection_switch)
         body = preference_body(value)
         expected["conversations:load"] = dict(status=200, value=value,
                                                body_bytes=len(body), body_sha256=sha256(body).hexdigest())
@@ -244,7 +245,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     editing = policy.get("schema") == "a2e.linux.probe.v20"
     empty = policy.get("schema") == "a2e.linux.probe.v37"
     fallback = policy.get("schema") == "a2e.linux.probe.v38"
-    selecting = empty or fallback or policy.get("schema") == "a2e.linux.probe.v36"
+    switching = policy.get("schema") == "a2e.linux.probe.v39"
+    selecting = empty or fallback or switching or policy.get("schema") == "a2e.linux.probe.v36"
     rename_replay = selecting or policy.get("schema") == "a2e.linux.probe.v35"
     renaming = rename_replay or policy.get("schema") == "a2e.linux.probe.v34"
     escaped = renaming or policy.get("schema") == "a2e.linux.probe.v33"
@@ -371,9 +373,19 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
                     f"wrong signed {phase} scope")
         else:
             require(phase not in signed, f"unexpected {phase} scope")
+    for phase, payload in SWITCH_PAYLOADS.items():
+        if switching:
+            publish = phase == "history_switch"
+            expected = dict(signed["history_selection_only"], base_revision=7, current_revision=7 if publish else 8,
+                            active_thread_id="desk-1", body_sha256=sha256(payload).hexdigest(), allow_replace=publish)
+            require(reliquary.canonical(signed.get(phase)) == reliquary.canonical(expected),
+                    f"wrong signed {phase} scope")
+        else:
+            require(phase not in signed, f"unexpected {phase} scope")
     state = dict(draft=drafting, cleared=clearing, stale_draft=replaying and not preserving,
                  message_bookmark=bookmarking, remove_bookmark=removing, draft_revisions=revising,
-                 multiline_draft=multiline, thread_rename=renaming, stale_selection=selecting, empty_selection=empty)
+                 multiline_draft=multiline, thread_rename=renaming, stale_selection=selecting, empty_selection=empty,
+                 selection_switch=switching)
     if checkpoint:
         payload = checkpoint_payload(**state)
         reply = FALLBACK_REPLY if fallback else compact_reply(**state)
@@ -422,14 +434,13 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
         profile_bytes = len(profile_body) * profile_requests
         expected = {"setup:get": sha256(setup_body).hexdigest(), "user:get": sha256(profile_body).hexdigest()}
         if history and reopen:
-            # The renderer reads revision 7 before it chooses the first live row.
-            # The restarted server records the file after that save.
+            # Only v38 changes the selection between loading the saved state and recording the final file.
             check_history(guest["live_server"].get("history"), edited=editing_history, **state,
                           selection_fallback=fallback, fallback_applied=fallback)
             history_requests = renderer.get("history_requests")
             require(type(history_requests) is int and history_requests > 0, "missing conversation read")
-            if fallback:
-                require(history_requests == 1, "expected one load before the fallback checkpoint")
+            if fallback or switching:
+                require(history_requests == 1, "expected one load before the selection checkpoint")
             history_body = preference_body(history_value(edited=editing_history, **state, selection_fallback=fallback))
             history_bytes = len(history_body) * history_requests
             expected["conversations:load"] = sha256(history_body).hexdigest()
@@ -510,7 +521,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
 
 def check_restart(first, second, *, preserve_clear=False, message_bookmark=False, remove_bookmark=False,
                   draft_revisions=False, multiline_draft=False, unicode_escapes=False, thread_rename=False,
-                  stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False):
+                  stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False,
+                  selection_switch=False):
     """Bind the windows and optional edit to sequential launches on one private profile."""
     def directory(run):
         rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
@@ -537,7 +549,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     replaying = "history_stale" in first
     require(not drafting or editing_history, "missing edit before draft")
     require(not clearing or drafting, "missing draft before clear")
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     multiline_draft = multiline_draft or unicode_escapes or thread_rename
@@ -548,7 +560,10 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     require(all((phase in first) == stale_selection for phase in SELECTION_PAYLOADS), "wrong selection phases")
     require(("history_fallback_read" in first) == selection_fallback and not (selection_fallback and empty_selection),
             "wrong fallback read phase")
-    history_phases = (STALE_SELECTION_PHASES if stale_selection else STALE_RENAME_PHASES if stale_rename else
+    require(all((phase in first) == selection_switch for phase in SWITCH_PAYLOADS)
+            and not (selection_switch and (selection_fallback or empty_selection)), "wrong selection switch phases")
+    history_phases = (SWITCH_PHASES if selection_switch else STALE_SELECTION_PHASES if stale_selection else
+                      STALE_RENAME_PHASES if stale_rename else
                       RENAME_PHASES if thread_rename else REVISIONS_PHASES if draft_revisions
                       else UNPIN_PHASES if remove_bookmark else BOOKMARK_PHASES if message_bookmark else STALE_PHASES)
     require(("history_newer" in first) == ("history_fresh" in first) == draft_revisions,
@@ -573,7 +588,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                 and reliquary.canonical(run["preferences"]) == reliquary.canonical(after["preferences"]),
                 "guest preferences or layout changed on restart")
         if phase in history_phases:
-            selected = stale_selection and phase in (*SELECTION_PAYLOADS, "history_read")
+            selected = stale_selection and phase in (*SELECTION_PAYLOADS, *SWITCH_PAYLOADS, "history_read")
             check_history(run.get("history"), edited=editing_history and phase != "history_save",
                           draft=drafting and phase not in ("history_save", "history_edit"),
                           cleared=clearing and phase in ("history_clear", "history_stale", "history_read"),
@@ -588,8 +603,9 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                           thread_rename=thread_rename and phase in ("history_rename", "history_read"),
                           stale_rename=stale_rename and phase == "history_rename_replay",
                           stale_selection=selected, empty_selection=empty_selection and selected,
-                          selection_fallback=selection_fallback and selected)
-            if phase in ("history_read", "history_rename_replay", *SELECTION_REPLAYS) or (
+                          selection_fallback=selection_fallback and selected,
+                          selection_switch=selection_switch and phase in SWITCH_RESULTS)
+            if phase in ("history_read", "history_rename_replay", "history_switch_replay", *SELECTION_REPLAYS) or (
                     phase == "history_stale" and read_only):
                 require(reliquary.canonical(run["history"]) == reliquary.canonical(previous_history),
                         "guest conversation changed during read-only replay")
@@ -617,6 +633,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     elif previous_history is not None:
         require(reliquary.canonical(previous_history) == reliquary.canonical(after.get("history")),
                 "guest conversation changed on restart")
+        require(not selection_switch or "checkpoint_requests" in second["renderer"], "missing switch checkpoint")
     if "setup_read" in first:
         saved = [row["body_sha256"] for row in first["setup_save"]["services"] if row["operation"] == "net.send_some"]
         reads = [row["body_sha256"] for row in first["setup_read"]["services"] if row["operation"] == "net.send_some"]
@@ -694,6 +711,13 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                                if row["operation"] == "net.send_some"]
                     require(replies == [*checkpoint[:2], sha256(SELECTION_REPLY).hexdigest(), full],
                             f"wrong selection receipt or conversation body in {phase}")
+            if selection_switch:
+                full = sha256(preference_body(SWITCH_HISTORY)).hexdigest()
+                for phase in SWITCH_PAYLOADS:
+                    replies = [row["body_sha256"] for row in first[phase]["services"]
+                               if row["operation"] == "net.send_some"]
+                    require(replies == [*checkpoint[:2], sha256(SWITCH_REPLY).hexdigest(), full],
+                            f"wrong switch receipt or conversation body in {phase}")
             require(restored == [*checkpoint[:2], full],
                     "conversation response changed on read-back")
             if selection_fallback:
@@ -710,7 +734,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                                       draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                       thread_rename=thread_rename, stale_selection=stale_selection,
                                       empty_selection=empty_selection, selection_fallback=selection_fallback,
-                                      fallback_applied=selection_fallback)
+                                      fallback_applied=selection_fallback, selection_switch=selection_switch)
                 sent = [row["body_sha256"] for row in after["services"] if row["operation"] == "net.send_some"]
                 require(editing_history and type(renderer["checkpoint_requests"]) is int
                         and renderer["checkpoint_requests"] == 1 and order.count(CHECKPOINT) == 1
@@ -729,7 +753,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
           conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
           remove_bookmark=False, draft_revisions=False, multiline_draft=False,
           unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
-          empty_selection=False, selection_fallback=False):
+          empty_selection=False, selection_fallback=False, selection_switch=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
@@ -738,7 +762,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     editing = policy.get("schema") == "a2e.linux.probe.v20"
     empty = policy.get("schema") == "a2e.linux.probe.v37"
     fallback = policy.get("schema") == "a2e.linux.probe.v38"
-    selecting = empty or fallback or policy.get("schema") == "a2e.linux.probe.v36"
+    switching = policy.get("schema") == "a2e.linux.probe.v39"
+    selecting = empty or fallback or switching or policy.get("schema") == "a2e.linux.probe.v36"
     rename_replay = selecting or policy.get("schema") == "a2e.linux.probe.v35"
     renaming = rename_replay or policy.get("schema") == "a2e.linux.probe.v34"
     escaped = renaming or policy.get("schema") == "a2e.linux.probe.v33"
@@ -777,9 +802,11 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(not unicode_escapes or (escaped and not renaming), "package with --unicode-escapes first")
     require(not thread_rename or (renaming and not rename_replay), "package with --thread-rename first")
     require(not stale_rename or (rename_replay and not selecting), "package with --stale-rename first")
-    require(not stale_selection or (selecting and not empty and not fallback), "package with --stale-selection first")
+    require(not stale_selection or (selecting and not empty and not fallback and not switching),
+            "package with --stale-selection first")
     require(not empty_selection or empty, "package with --empty-selection first")
     require(not selection_fallback or fallback, "package with --selection-fallback first")
+    require(not selection_switch or switching, "package with --selection-switch first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -818,7 +845,9 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(("history_rename_replay" in guest) == rename_replay, "wrong delayed rename count")
     require(all((phase in guest) == selecting for phase in SELECTION_PAYLOADS), "wrong selection launch count")
     require(("history_fallback_read" in guest) == fallback, "wrong fallback read count")
-    history_phases = (STALE_SELECTION_PHASES if selecting else STALE_RENAME_PHASES if rename_replay else
+    require(all((phase in guest) == switching for phase in SWITCH_PAYLOADS), "wrong selection switch launch count")
+    history_phases = (SWITCH_PHASES if switching else STALE_SELECTION_PHASES if selecting else
+                      STALE_RENAME_PHASES if rename_replay else
                       RENAME_PHASES if renaming else REVISIONS_PHASES if revising
                       else UNPIN_PHASES if removing else BOOKMARK_PHASES if bookmarking
                       else STALE_PHASES if replaying else CLEAR_PHASES if clearing
@@ -847,7 +876,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         check_restart(guest, guest["reopen"], preserve_clear=preserving, message_bookmark=bookmarking,
                       remove_bookmark=removing, draft_revisions=revising, multiline_draft=multiline,
                       unicode_escapes=escaped, thread_rename=renaming, stale_rename=rename_replay,
-                      stale_selection=selecting, empty_selection=empty, selection_fallback=fallback)
+                      stale_selection=selecting, empty_selection=empty, selection_fallback=fallback,
+                      selection_switch=switching)
     else:
         require("reopen" not in guest, "unexpected second live desktop")
 
@@ -882,7 +912,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                                    profile=profile, layout=layout, reopen=reopen)
         roots.append(check_snapshot(server, policy["live"], index, setup, assets=assets,
                                     layout=layout, reopen=reopen, edit_ms=modified, completion=completion,
-                                    empty_selection=empty, selection_fallback=fallback))
+                                    empty_selection=empty, selection_fallback=fallback, selection_switch=switching))
         traces[phase], orders[phase] = rows, assets
     require(len(set(roots)) == 1, "guest setup root changed on restart")
 
@@ -894,7 +924,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                            preserve_clear=preserving, message_bookmark=bookmarking, remove_bookmark=removing,
                            draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
                            thread_rename=renaming, stale_rename=rename_replay, stale_selection=selecting,
-                           empty_selection=empty, selection_fallback=fallback,
+                           empty_selection=empty, selection_fallback=fallback, selection_switch=switching,
                            reopen_members=list(orders["restart"]) if persist else None)
     previous_history = None
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
@@ -910,7 +940,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         cleared = replay or clearing and phase in ("history_clear", "history_read", "restart")
         bookmarked = bookmarking and phase in (
             "history_bookmark", "history_unpin", "history_stale", "history_read", "restart")
-        selected = selecting and phase in (*SELECTION_PAYLOADS, *HISTORY_READS, "restart")
+        selected = selecting and phase in (*SELECTION_PAYLOADS, *SWITCH_PAYLOADS, *HISTORY_READS, "restart")
         renamed = selected or renaming and phase in (
             "history_rename", "history_rename_replay", "history_read", "restart")
         revised = renamed or revising and phase in (
@@ -921,19 +951,21 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                      message_bookmark=bookmarked, draft_revisions=revised, multiline_draft=multiline and revised,
                      unicode_escapes=escaped and revised, thread_rename=renamed,
                      stale_rename=rename_replay and phase == "history_rename_replay", stale_selection=selected,
-                     empty_selection=empty and selected, selection_fallback=fallback and selected)
+                     empty_selection=empty and selected, selection_fallback=fallback and selected,
+                     selection_switch=switching and phase in SWITCH_RESULTS)
         if history and phase in (*history_phases, "restart", "history_fallback_read"):
             check_history(control.get("history"), edited=edited, **state,
                           fallback_applied=fallback and phase in ("restart", "history_fallback_read"),
                           remove_bookmark=removing and bookmarked and phase != "history_bookmark",
                           newer_draft=revised and phase in ("history_newer", "history_stale"))
             if phase in ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
-                         "history_newer", "history_fresh", "history_rename", "history_select") or (
+                         "history_newer", "history_fresh", "history_rename", "history_select", "history_switch") or (
                     phase == "history_stale" and not (preserving or bookmarking or revising)) or (
                     fallback and phase == "restart"):
                 require(previous_history["modified_ms"] < control["history"]["modified_ms"],
                         "Linux conversation publication did not follow the previous save")
-            elif phase in ("history_stale", "history_rename_replay", *SELECTION_REPLAYS, *HISTORY_READS, "restart"):
+            elif phase in ("history_stale", "history_rename_replay", "history_switch_replay",
+                           *SELECTION_REPLAYS, *HISTORY_READS, "restart"):
                 require(control["history"] == previous_history, "Linux conversations changed on restart")
             previous_history = control["history"]
         else:
@@ -977,8 +1009,9 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                     result["linux_" + phase] = control
                 if revising:
                     current = MULTILINE_HISTORY if multiline else FRESH_HISTORY
-                    publication = "history_select" if selecting else "history_rename" if renaming else "history_fresh"
-                    final = (FALLBACK_PENDING_HISTORY if fallback else
+                    publication = ("history_switch" if switching else "history_select" if selecting else
+                                   "history_rename" if renaming else "history_fresh")
+                    final = (SWITCH_HISTORY if switching else FALLBACK_PENDING_HISTORY if fallback else
                              EMPTY_SELECTED_HISTORY if empty else SELECTED_HISTORY if selecting else
                              RENAMED_HISTORY if renaming else current)
                     result["draft_revisions_preserved"] = all(
@@ -1027,6 +1060,19 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                             scope += (", and four delayed saves preserved a null selection at revision 7 before "
                                       "the WebView selected the first stored thread at revision 8 and a new "
                                       "server read back that selection without rewriting it")
+                        elif switching:
+                            result["selection_switch_preserved"] = all(
+                                runs[prefix + "history_select"]["history"]["value"] == SELECTED_HISTORY
+                                and runs[prefix + "history_switch"]["history"]["value"] == SWITCH_HISTORY
+                                and runs[prefix + "history_switch"]["history"]
+                                == runs[prefix + "history_switch_replay"]["history"]
+                                == runs[prefix + "history_read"]["history"] == reopened["history"]
+                                for runs, prefix, reopened in ((guest, "", guest["reopen"]["live_server"]),
+                                                              (result, "linux_", result["linux_reopen"])))
+                            require(result["selection_switch_preserved"], "selection switch did not survive replay")
+                            scope += (", and four delayed saves left the selection at revision 7 before a current "
+                                      "selection-only save chose the second stored row at revision 8. The old "
+                                      "WebView save and restart preserved that choice without reordering the chats")
                         else:
                             scope += (", and four delayed saves preserved the second thread selection "
                                       "at revision 7 through restart")
@@ -1112,6 +1158,7 @@ if __name__ == "__main__":
     variants.add_argument("--stale-selection", action="store_true", help="require v36 stale selection replays")
     variants.add_argument("--empty-selection", action="store_true", help="require v37 with an empty active chat")
     variants.add_argument("--selection-fallback", action="store_true", help="require v38 with no saved selection")
+    variants.add_argument("--selection-switch", action="store_true", help="require v39 with a current selection switch")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
@@ -1124,4 +1171,5 @@ if __name__ == "__main__":
                            multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes,
                            thread_rename=args.thread_rename, stale_rename=args.stale_rename,
                            stale_selection=args.stale_selection, empty_selection=args.empty_selection,
-                           selection_fallback=args.selection_fallback), indent=2))
+                           selection_fallback=args.selection_fallback,
+                           selection_switch=args.selection_switch), indent=2))

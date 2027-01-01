@@ -200,6 +200,9 @@ EMPTY_SELECTED_HISTORY = dict(SELECTED_HISTORY, threads=[
 # and that one choice advances the store without editing either thread.
 FALLBACK_PENDING_HISTORY = dict(SELECTED_HISTORY, activeThreadId=None)
 FALLBACK_HISTORY = dict(SELECTED_HISTORY, revision=8)
+# A current selection-only save can activate the second stored row without
+# changing the row order. A delayed full checkpoint still selects desk-2.
+SWITCH_HISTORY = dict(SELECTED_HISTORY, revision=8, activeThreadId="desk-1")
 
 
 def _selection_reply(history):
@@ -210,13 +213,15 @@ def _selection_reply(history):
 
 SELECTION_REPLY = _selection_reply(SELECTED_HISTORY)
 FALLBACK_REPLY = _selection_reply(FALLBACK_HISTORY)
+SWITCH_REPLY = _selection_reply(SWITCH_HISTORY)
+
+
+def _selection_save(patch):
+    return json.dumps(dict(channel=CHECKPOINT, args=[patch, "receipt"]),
+                      ensure_ascii=False, separators=(",", ":")).encode()
 
 
 def _selection_payloads(history):
-    def save(patch):
-        return json.dumps(dict(channel=CHECKPOINT, args=[patch, "receipt"]),
-                          ensure_ascii=False, separators=(",", ":")).encode()
-
     create = json.loads(RENAME_CHECKPOINT_PAYLOAD)["args"][0]
     create["threads"].insert(0, dict(history["threads"][0], revision=0))
     create["activeThreadId"] = history["activeThreadId"]
@@ -227,21 +232,33 @@ def _selection_payloads(history):
     final = dict(create, revision=7, threads=stored["threads"], drafts=stored["drafts"],
                  activeThreadId=stored["threads"][0]["id"])
     return {
-        "history_select": save(create),
+        "history_select": _selection_save(create),
         "history_selection_replay": MULTILINE_CHECKPOINT_PAYLOAD,
-        "history_selection_omitted": save(omitted),
-        "history_selection_only": save(dict(revision=5, activeThreadId="desk-1")),
-        "history_selection_ordered": save(dict(revision=5, threads=stored["threads"], activeThreadId="desk-1")),
-    }, save(final)
+        "history_selection_omitted": _selection_save(omitted),
+        "history_selection_only": _selection_save(dict(revision=5, activeThreadId="desk-1")),
+        "history_selection_ordered": _selection_save(
+            dict(revision=5, threads=stored["threads"], activeThreadId="desk-1")),
+    }, _selection_save(final)
 
 
 SELECTION_PAYLOADS, SELECTION_CHECKPOINT_PAYLOAD = _selection_payloads(SELECTED_HISTORY)
 EMPTY_SELECTION_PAYLOADS, EMPTY_SELECTION_CHECKPOINT_PAYLOAD = _selection_payloads(EMPTY_SELECTED_HISTORY)
 FALLBACK_PAYLOADS, FALLBACK_CHECKPOINT_PAYLOAD = _selection_payloads(FALLBACK_PENDING_HISTORY)
+SWITCH_PAYLOADS = {
+    "history_switch": _selection_save(dict(revision=7, activeThreadId="desk-1")),
+    "history_switch_replay": SELECTION_CHECKPOINT_PAYLOAD,
+}
+# The renderer overlays the active draft in composer order (text, attachments).
+SWITCH_CHECKPOINT_PAYLOAD = _selection_save(dict(
+    json.loads(SELECTION_CHECKPOINT_PAYLOAD)["args"][0], revision=8, activeThreadId="desk-1",
+    drafts=SWITCH_HISTORY["drafts"]))
 STALE_SELECTION_PHASES = {k: v for k, v in STALE_RENAME_PHASES.items() if k != "history_read"}
 STALE_SELECTION_PHASES.update({phase: RENAME_PHASES["history_rename"] for phase in SELECTION_PAYLOADS})
 STALE_SELECTION_PHASES["history_read"] = HISTORY["history_read"]
 FALLBACK_PHASES = dict(STALE_SELECTION_PHASES, history_fallback_read=HISTORY["history_read"])
+SWITCH_PHASES = {k: v for k, v in STALE_SELECTION_PHASES.items() if k != "history_read"}
+SWITCH_PHASES.update({phase: DRAFT_PHASES["history_draft"] for phase in SWITCH_PAYLOADS})
+SWITCH_PHASES["history_read"] = HISTORY["history_read"]
 SELECTION_WORKERS = {phase: "--revisions-selection-" + phase.removeprefix("history_selection_") + "-worker"
                      for phase in SELECTION_PAYLOADS if phase != "history_select"}
 SELECTION_WORKERS["history_select"] = "--revisions-selection-create-worker"
@@ -249,12 +266,16 @@ EMPTY_SELECTION_WORKERS = {phase: mode.replace("-selection-", "-empty-selection-
                            for phase, mode in SELECTION_WORKERS.items()}
 FALLBACK_WORKERS = {phase: mode.replace("-selection-", "-selection-fallback-")
                     for phase, mode in SELECTION_WORKERS.items()}
+SWITCH_WORKERS = {"history_switch": "--revisions-selection-switch-save-worker",
+                  "history_switch_replay": "--revisions-selection-switch-replay-worker"}
 
 
 def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
                   remove_bookmark=False, newer_draft=False, draft_revisions=False, multiline_draft=False,
                   thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False,
-                  selection_fallback=False, fallback_applied=False):
+                  selection_fallback=False, fallback_applied=False, selection_switch=False):
+    if selection_switch:
+        return SWITCH_HISTORY
     if selection_fallback:
         return FALLBACK_HISTORY if fallback_applied else FALLBACK_PENDING_HISTORY
     if empty_selection:
@@ -283,7 +304,9 @@ def history_value(*, edited=False, draft=False, cleared=False, stale_draft=False
 def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                   newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
                   stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False,
-                  fallback_applied=False):
+                  fallback_applied=False, selection_switch=False):
+    if selection_switch:
+        return SWITCH_REPLY
     if selection_fallback:
         return FALLBACK_REPLY if fallback_applied else SELECTION_REPLY
     if stale_selection or empty_selection:
@@ -303,7 +326,10 @@ def compact_reply(*, draft=False, cleared=False, stale_draft=False, message_book
 
 def checkpoint_payload(*, draft=False, cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                        newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                       stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False):
+                       stale_rename=False, stale_selection=False, empty_selection=False, selection_fallback=False,
+                       selection_switch=False):
+    if selection_switch:
+        return SWITCH_CHECKPOINT_PAYLOAD
     if selection_fallback:
         return FALLBACK_CHECKPOINT_PAYLOAD
     if empty_selection:
@@ -392,12 +418,14 @@ def _history_locks(root, pid):
 def _history_exchange(root, port, channel, pid, *, fresh=False, edited=False, stale=False, draft=False,
                       cleared=False, stale_draft=False, message_bookmark=False, remove_bookmark=False,
                       newer_draft=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                      stale_selection=False, empty_selection=False, selection_fallback=False, fallback_applied=False):
+                      stale_selection=False, empty_selection=False, selection_fallback=False, fallback_applied=False,
+                      selection_switch=False):
     writing = channel == "conversations:save"
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                  remove_bookmark=remove_bookmark, newer_draft=newer_draft, draft_revisions=draft_revisions,
                  multiline_draft=multiline_draft, thread_rename=thread_rename, stale_selection=stale_selection,
-                 empty_selection=empty_selection, selection_fallback=selection_fallback, fallback_applied=fallback_applied)
+                 empty_selection=empty_selection, selection_fallback=selection_fallback,
+                 fallback_applied=fallback_applied, selection_switch=selection_switch)
     if (channel not in HISTORY["history_save"] or (fresh and (writing or edited))
             or (stale and not (writing and edited)) or (any(state.values()) and (writing or fresh))):
         raise ValueError("Unexpected conversation operation")
@@ -523,13 +551,14 @@ def _save_receipt(root, port, pid, payload, *, publish, prior, current, ensure_a
 
 def _renderer_checkpoint(root, port, pid, *, draft=False, cleared=False, stale_draft=False, message_bookmark=False,
                          remove_bookmark=False, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                         stale_selection=False, empty_selection=False, selection_fallback=False):
+                         stale_selection=False, empty_selection=False, selection_fallback=False,
+                         selection_switch=False):
     if selection_fallback:
         pending = dict(selection_fallback=True)
         return _save_receipt(root, port, pid, checkpoint_payload(**pending), publish=True,
                              prior=pending, current=dict(pending, fallback_applied=True))
-    if stale_selection or empty_selection:
-        selected = dict(stale_selection=True, empty_selection=empty_selection)
+    if stale_selection or empty_selection or selection_switch:
+        selected = dict(stale_selection=True, empty_selection=empty_selection, selection_switch=selection_switch)
         return _save_receipt(root, port, pid, checkpoint_payload(**selected), publish=False,
                              prior=selected, current=selected)
     if draft_revisions or multiline_draft or thread_rename:
@@ -543,7 +572,9 @@ def _renderer_checkpoint(root, port, pid, *, draft=False, cleared=False, stale_d
 
 
 def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename=False, stale_rename=False,
-                   stale_selection=False, selection_fallback=False):
+                   stale_selection=False, selection_fallback=False, selection_switch=False):
+    if selection_switch:
+        return SWITCH_PHASES
     if selection_fallback:
         return FALLBACK_PHASES
     if stale_selection:
@@ -560,20 +591,25 @@ def _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_re
 def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draft, preserve_clear, message_bookmark,
                    remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
                    thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False,
-                   selection_fallback=False):
+                   selection_fallback=False, selection_switch=False):
     """Issue the ordered scripted POSTs and keep the browser checkpoint separate."""
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     channels = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename, stale_rename,
-                             stale_selection, selection_fallback)
+                             stale_selection, selection_fallback, selection_switch)
     state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft)
     turns = []
     for i, channel in enumerate(channels[phase]):
-        if phase in SELECTION_PAYLOADS and channel == CHECKPOINT:
+        if phase in SWITCH_PAYLOADS and channel == CHECKPOINT:
+            publish = phase == "history_switch"
+            current = dict(selection_switch=True)
+            turns.append(_save_receipt(root, port, pid, SWITCH_PAYLOADS[phase], publish=publish,
+                                       prior=dict(stale_selection=True) if publish else current, current=current))
+        elif phase in SELECTION_PAYLOADS and channel == CHECKPOINT:
             publish = phase == "history_select"
             selected = dict(stale_selection=True, empty_selection=empty_selection, selection_fallback=selection_fallback)
             payloads = (FALLBACK_PAYLOADS if selection_fallback else
@@ -604,6 +640,7 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
             fresh = phase == "history_save" and channel == "conversations:load"
             stale = phase == "history_edit" and i == 1
             selected = stale_selection and phase in (*SELECTION_PAYLOADS, "history_read", "history_fallback_read")
+            switched = selection_switch and phase in (*SWITCH_PAYLOADS, "history_read")
             turns.append(_history_exchange(root, port, channel, pid, fresh=fresh, edited=edited, stale=stale,
                                            newer_draft=draft_revisions and phase == "history_stale",
                                            draft_revisions=draft_revisions, multiline_draft=multiline_draft,
@@ -612,6 +649,7 @@ def _history_turns(root, port, pid, phase, *, edited, draft, cleared, stale_draf
                                            stale_selection=selected, empty_selection=empty_selection and selected,
                                            selection_fallback=selection_fallback and selected,
                                            fallback_applied=phase == "history_fallback_read",
+                                           selection_switch=switched,
                                            message_bookmark=message_bookmark,
                                            remove_bookmark=remove_bookmark and phase != "history_bookmark", **state))
     return turns
@@ -938,7 +976,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
          renderer_checkpoint=False, draft=False, cleared=False, stale_draft=False, preserve_clear=False,
          message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
          unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False,
-         selection_fallback=False):
+         selection_fallback=False, selection_switch=False):
     # Enter the new namespace only in this short-lived child. The comparison
     # process retains its own network and may already have worker threads.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -956,14 +994,14 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
     data = linux / "share/antimatter"
     directory = (root if renderer else data) / "renderer"
     requests = [(None, None)] * 2
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
     multiline_draft = multiline_draft or unicode_escapes
     draft_revisions = draft_revisions or multiline_draft
     phases = _worker_phases(draft_revisions, remove_bookmark, message_bookmark, thread_rename, stale_rename,
-                            stale_selection, selection_fallback)
+                            stale_selection, selection_fallback, selection_switch)
     saved = completion in ("setup_read", "restart", "history_restart", *phases)
     if renderer_checkpoint and not (completion == "history_restart" and edited_history and reopen and lambda_desktop):
         raise ValueError("Renderer checkpoint requires an edited conversation after restart")
@@ -1001,7 +1039,7 @@ def _run(linux, port, *, renderer=False, asset=None, members=None, live=False, f
         state = dict(draft=draft, cleared=cleared, stale_draft=stale_draft, message_bookmark=message_bookmark,
                      remove_bookmark=remove_bookmark, draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                      thread_rename=thread_rename, stale_selection=stale_selection, empty_selection=empty_selection,
-                     selection_fallback=selection_fallback)
+                     selection_fallback=selection_fallback, selection_switch=selection_switch)
         for name, body in requests:
             if renderer_checkpoint and name == CHECKPOINT:
                 loaded = _history_exchange(root, port, "conversations:load", process.pid, edited=True, **state)
@@ -1078,7 +1116,7 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
                 remove_bookmark=False, draft_revisions=False, multiline_draft=False, unicode_escapes=False,
                 thread_rename=False, stale_rename=False, stale_selection=False, empty_selection=False,
-                selection_fallback=False):
+                selection_fallback=False, selection_switch=False):
     """Replay the live requests on one disposable profile across fresh Linux server processes."""
     if layout is not None and not lambda_desktop:
         raise ValueError("Lambda layout requires signed desktop traffic")
@@ -1101,9 +1139,13 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         raise ValueError("Expected a boolean empty selection flag")
     if type(selection_fallback) is not bool:
         raise ValueError("Expected a boolean selection fallback flag")
+    if type(selection_switch) is not bool:
+        raise ValueError("Expected a boolean selection switch flag")
+    if selection_switch and (selection_fallback or empty_selection):
+        raise ValueError("Selection switch requires two populated threads and a saved active ID")
     if selection_fallback and empty_selection:
         raise ValueError("Selection fallback requires two populated threads")
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -1124,7 +1166,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
     phases = ("fresh",) if live and layout is None else ("fresh", "restart")
     conversation_edit = conversation_edit or renderer_checkpoint
     conversation_restart = conversation_restart or conversation_edit
-    history_phases = (STALE_SELECTION_PHASES if stale_selection else STALE_RENAME_PHASES if stale_rename else
+    history_phases = (SWITCH_PHASES if selection_switch else STALE_SELECTION_PHASES if stale_selection else
+                      STALE_RENAME_PHASES if stale_rename else
                       RENAME_PHASES if thread_rename else REVISIONS_PHASES if draft_revisions
                       else UNPIN_PHASES if remove_bookmark
                       else BOOKMARK_PHASES if message_bookmark
@@ -1171,7 +1214,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
         history = root / "state/conversations.json"
         selection_workers = (FALLBACK_WORKERS if selection_fallback else
                              EMPTY_SELECTION_WORKERS if empty_selection else SELECTION_WORKERS)
-        revision_worker = ("--revisions-selection-fallback" if selection_fallback else
+        revision_worker = ("--revisions-selection-switch" if selection_switch else
+                           "--revisions-selection-fallback" if selection_fallback else
                            "--revisions-empty-selection" if empty_selection else
                            "--revisions-selection" if stale_selection else "--revisions-rename" if thread_rename else
                            "--revisions-multiline" if multiline_draft else "--revisions")
@@ -1191,6 +1235,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                     mode = revision_worker + "-verify-worker"
                 elif phase in SELECTION_PAYLOADS and phase != "history_select":
                     mode = selection_workers[phase]
+                elif phase == "history_switch_replay":
+                    mode = SWITCH_WORKERS[phase]
                 elif phase == "history_rename_replay":
                     # Keep the rename snapshot under observation for the entire read-only launch.
                     mode = "--revisions-rename-replay-worker"
@@ -1202,7 +1248,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                 elif preserve_clear and phase == "history_stale":
                     mode = "--preserve-save-worker"
                 elif phase in ("history_edit", "history_draft", "history_clear", "history_bookmark", "history_unpin",
-                               "history_stale", "history_newer", "history_fresh", "history_rename", "history_select"):
+                               "history_stale", "history_newer", "history_fresh", "history_rename", "history_select",
+                               "history_switch"):
                     old_history = snapshots.pop(history)
                     check_time = draft_revisions or phase == "history_unpin"
                     if (_snapshot(history) != old_history or
@@ -1215,7 +1262,8 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                             "history_fresh": ("--revisions-multiline-escaped-fresh-worker" if unicode_escapes else
                                               revision_worker + "-fresh-worker"),
                             "history_rename": "--revisions-rename-save-worker",
-                            "history_select": selection_workers["history_select"]}[phase]
+                            "history_select": selection_workers["history_select"],
+                            "history_switch": SWITCH_WORKERS["history_switch"]}[phase]
                 elif stale_draft and not preserve_clear and phase == "history_read":
                     mode = "--stale-read-worker"
                 elif clear_draft and phase == "history_read":
@@ -1307,12 +1355,14 @@ def check_linux(linux: Path, *, ports=None, setup=None, asset=None, members=None
                                       thread_rename=thread_rename and current_edit and phase != "history_fresh",
                                       stale_selection=selected, empty_selection=empty_selection and selected,
                                       selection_fallback=selection_fallback and selected,
+                                      selection_switch=selection_switch and phase in (
+                                          *SWITCH_PAYLOADS, "history_read", "restart"),
                                       fallback_applied=selection_fallback and phase in ("restart", "history_fallback_read"))
                     if preference_bytes(result.get("history")) != preference_bytes(record):
                         raise ValueError("Linux conversation changed after closing the server")
                     publishes = phase in ("history_save", "history_edit", "history_draft",
                                           "history_clear", "history_bookmark", "history_unpin", "history_newer",
-                                          "history_fresh", "history_rename", "history_select")
+                                          "history_fresh", "history_rename", "history_select", "history_switch")
                     read_only_replay = preserve_clear or message_bookmark or draft_revisions
                     if publishes or (phase == "history_stale" and not read_only_replay) or (
                             selection_fallback and phase == "restart"):
@@ -1392,6 +1442,9 @@ if __name__ == "__main__":
                         **{mode: phase for phase, mode in EMPTY_SELECTION_WORKERS.items()},
                         "--revisions-empty-selection-read-worker": "history_read",
                         "--revisions-empty-selection-restart-worker": "history_restart",
+                        **{mode: phase for phase, mode in SWITCH_WORKERS.items()},
+                        "--revisions-selection-switch-read-worker": "history_read",
+                        "--revisions-selection-switch-restart-worker": "history_restart",
                         **{mode: phase for phase, mode in FALLBACK_WORKERS.items()},
                         "--revisions-selection-fallback-read-worker": "history_read",
                         "--revisions-selection-fallback-restart-worker": "history_restart",
@@ -1411,6 +1464,7 @@ if __name__ == "__main__":
                                                                   "--revisions-rename-restart-worker",
                                                                   "--revisions-selection-restart-worker",
                                                                   "--revisions-empty-selection-restart-worker",
+                                                                  "--revisions-selection-switch-restart-worker",
                                                                   "--revisions-selection-fallback-restart-worker"),
                               draft=sys.argv[1].startswith(("--draft-", "--clear-", "--stale-", "--preserve-",
                                                             "--bookmark-", "--unpin-", "--revisions-")),
@@ -1426,6 +1480,7 @@ if __name__ == "__main__":
                               stale_rename=sys.argv[1] == "--revisions-rename-replay-worker",
                               stale_selection=sys.argv[1].startswith("--revisions-selection-"),
                               empty_selection=sys.argv[1].startswith("--revisions-empty-selection-"),
+                              selection_switch=sys.argv[1].startswith("--revisions-selection-switch-"),
                               selection_fallback=sys.argv[1].startswith("--revisions-selection-fallback-"))))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("--layout-worker", "--reopen-worker", "--edit-worker", "--edited-worker"):
         print(json.dumps(_run(Path(sys.argv[2]), int(sys.argv[3]), renderer=True, members=sys.argv[4:],

@@ -440,6 +440,38 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             selection_request("history_rename_replay")
 
+    def test_switch_replays_the_old_webview_save_and_restores_the_second_rows_draft(self):
+        args = dict(draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
+        old, prior = checkpoint_exchange(revision=7, **args)
+        stored = self.stored_document(old).replace(b'"revision":7', b'"revision":8').replace(
+            b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"')
+        current = selection_request("history_switch", selection_switch=True)
+        self.assertEqual(current, selection_request("history_selection_only").replace(b'"revision":5', b'"revision":7'))
+        self.assertEqual(selection_request("history_switch_replay", selection_switch=True), old)
+        load = b'{"ok":true,"result":' + stored + b'}'
+        save, receipt = checkpoint_exchange(load, revision=8, selection_switch=True, **args)
+        self.assertEqual(receipt, prior.replace(b'"revision":7', b'"revision":8'))
+        self.assertEqual((len(save), sha256(save).hexdigest()),
+                         (556, "3ea99ea4b12ab02e5fd63c89dd22e3944ab384c63132307b4e6dfc5c4f51baaa"))
+        patch = json.loads(save)["args"][0]
+        self.assertEqual(list(patch["drafts"]["desk-1"]), ["text", "attachments"])
+        self.assertEqual(patch["threads"], json.loads(old)["args"][0]["threads"])
+        self.assertEqual(self.stored_document(save), stored)
+        for phase, body in (("history_switch", current), ("history_switch_replay", old)):
+            self.check_save_then_load(phase, body, receipt[len(b'{"ok":true,"result":'):-1], stored,
+                                      multiline=True, selection_switch=True)
+            with self.assertRaises(ValueError):
+                selection_request(phase)
+        for wrong in (load.replace(b'"desk-1"', b'"desk-2"', 1), load.replace(b'"revision":8', b'"revision":7')):
+            with self.assertRaisesRegex(ValueError, "verified revision 8"):
+                checkpoint_exchange(wrong, revision=8, selection_switch=True, **args)
+        for flags in (dict(selection_switch=1), dict(selection_switch=True, selection_fallback=True),
+                      dict(selection_switch=True, empty_selection=True), dict(selection_switch=False)):
+            with self.assertRaises(ValueError):
+                checkpoint_exchange(revision=8, **args, **flags)
+            with self.assertRaises(ValueError):
+                selection_request("history_switch", **flags)
+
     def test_fallback_creates_explicit_null_and_reuses_the_populated_checkpoint_with_a_new_reply(self):
         args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
         full, previous = checkpoint_exchange(**args)
@@ -509,14 +541,17 @@ class LiveTests(unittest.TestCase):
         return data.replace(rb"\nSave", rb"\u000aSave")
 
     def check_save_then_load(self, phase, body, receipt, data, *, multiline=False, unicode_escapes=False,
-                             empty_selection=False, selection_fallback=False):
+                             empty_selection=False, selection_fallback=False, selection_switch=False):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
         renaming = phase in ("history_rename", "history_rename_replay")
         cases = [(None, None)]
         for channel, result in results.items():
-            if phase in SELECTION_PHASES:
+            if selection_switch:
+                cases.extend((channel, changed) for changed in (
+                    result.replace(b'"revision":8', b'"revision":7'), result.replace(b"desk-1", b"desk-2")))
+            elif phase in SELECTION_PHASES:
                 cases.extend((channel, changed) for changed in (
                     result.replace(b'"revision":7', b'"revision":6'), result.replace(b"desk-2", b"desk-1")))
             elif renaming:
@@ -528,7 +563,8 @@ class LiveTests(unittest.TestCase):
                           (load, data.replace("cafe\u0301".encode(), "café".encode()))))
         for wrong, prior in cases:
             state = Mock(setup_phase=phase, readback={}, remove_bookmark=False, multiline_draft=multiline,
-                         thread_rename=renaming, empty_selection=empty_selection, selection_fallback=selection_fallback)
+                         thread_rename=renaming, empty_selection=empty_selection, selection_fallback=selection_fallback,
+                         selection_switch=selection_switch)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -864,7 +900,7 @@ class LiveTests(unittest.TestCase):
             listener.close()
 
     def test_checkpoint_requires_a_known_integer_revision(self):
-        for rev in (1, 8, 3.0, 5.0, 6.0, 7.0, True, "4", None):
+        for rev in (1, 9, 3.0, 5.0, 6.0, 7.0, 8.0, True, "4", None):
             with self.subTest(revision=rev), self.assertRaisesRegex(ValueError, "unsupported checkpoint"):
                 checkpoint_exchange(revision=rev)
 

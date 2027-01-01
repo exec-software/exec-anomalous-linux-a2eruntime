@@ -21,13 +21,13 @@ import time
 if __package__:
     from .probe_listener import HealthListener, Listener, session_members
     from .probe_renderer import Renderer
-    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
+    from .probe_state import (HISTORY_EDITS, SELECTION_PHASES, SWITCH_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
                               clear_request, draft_request, message_bookmark, rename_request,
                               revised_draft_request, selection_request, unpin_request)
 else:
     from probe_listener import HealthListener, Listener, session_members
     from probe_renderer import Renderer
-    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
+    from probe_state import (HISTORY_EDITS, SELECTION_PHASES, SWITCH_PHASES, StateGrant, bookmark_request, checkpoint_exchange,
                              clear_request, draft_request, message_bookmark, rename_request,
                              revised_draft_request, selection_request, unpin_request)
 
@@ -681,7 +681,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                            draft_revisions=version >= 31, multiline_draft=version >= 32,
                            thread_rename=version >= 34, stale_rename=version >= 35,
                            stale_selection=version >= 36, empty_selection=version == 37,
-                           selection_fallback=version == 38)
+                           selection_fallback=version == 38, selection_switch=version == 39)
         first = _launch(bundle, root, receipt, report, role, scenario, command.copy(), snapshot, files, fresh)
         previous = first["live_server"]
         if version == 20:
@@ -730,6 +730,8 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
                     phases.append("history_rename_replay")
                 if version >= 36:
                     phases.extend(SELECTION_PHASES)
+                if version == 39:
+                    phases.extend(SWITCH_PHASES)
                 phases.append("history_read")
 
             def run_server(grant, policy, *, escaped=False):
@@ -797,7 +799,7 @@ def probe(bundle, root, receipt, report, role, scenario, command, snapshot, file
 
 REOPEN = ("settings-reopen", "relay-reopen", "engine-reopen", "movie-reopen", "health-reopen",
           "repeat-reopen", "index-reopen", "asset-reopen", "session-reopen")
-_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 39)}
+_VERSIONS = {f"a2e.linux.probe.v{n}": n for n in range(1, 40)}
 
 
 def _check_fixture(policy, family, scenario):
@@ -1023,15 +1025,27 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                 del expected_turn["thread_revision"], expected_turn["current_thread_revision"]
                 require(json.dumps(limits.get(turn), sort_keys=True) == json.dumps(expected_turn, sort_keys=True),
                         "invalid selection test")
+            for turn in SWITCH_PHASES:
+                if version != 39:
+                    require(turn not in limits, "unsigned selection switch")
+                    continue
+                switch = turn == "history_switch"
+                body = selection_request(turn, selection_switch=True)
+                expected_turn = dict(limits["history_selection_only"], base_revision=7,
+                                     current_revision=7 if switch else 8, allow_replace=switch,
+                                     active_thread_id="desk-1", body_sha256=sha256(body).hexdigest())
+                require(json.dumps(limits.get(turn), sort_keys=True) == json.dumps(expected_turn, sort_keys=True),
+                        "invalid selection switch")
             if version >= 24:
                 revision = {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4, 30: 5,
-                            31: 5, 32: 5, 33: 5, 34: 6, 35: 6, 36: 7, 37: 7, 38: 7}[version]
+                            31: 5, 32: 5, 33: 5, 34: 6, 35: 6, 36: 7, 37: 7, 38: 7, 39: 8}[version]
                 request_body, reply_body = checkpoint_exchange(revision=revision, message_bookmark=version == 29,
                                                                draft_revisions=version >= 31,
                                                                multiline_draft=version >= 32,
                                                                thread_rename=version >= 34, stale_selection=version >= 36,
                                                                empty_selection=version == 37,
-                                                               selection_fallback=version == 38)
+                                                               selection_fallback=version == 38,
+                                                               selection_switch=version == 39)
                 expected = {
                     "channel": "conversations:save", "mode": "receipt", "revision": revision,
                     "requests": 1,
@@ -1229,6 +1243,7 @@ def _launch(bundle, root, receipt, report, role, scenario, command, snapshot, fi
                                          stale_selection=checkpoint and version >= 36,
                                          empty_selection=checkpoint and version == 37,
                                          selection_fallback=checkpoint and version == 38,
+                                         selection_switch=checkpoint and version == 39,
                                          layout_version=2 if restored_layout and version == 20 else 1))
                     else:
                         renderer = resources.enter_context(Renderer(files, setup))

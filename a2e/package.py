@@ -176,14 +176,16 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
                   conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                   message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
                   unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
-                  empty_selection=False, selection_fallback=False):
+                  empty_selection=False, selection_fallback=False, selection_switch=False):
     if any(type(flag) is not bool for flag in (
             draft_revisions, multiline_draft, unicode_escapes, thread_rename, stale_rename, stale_selection,
-            empty_selection, selection_fallback)):
+            empty_selection, selection_fallback, selection_switch)):
         raise ValueError("invalid draft revision flags")
     if empty_selection and selection_fallback:
         raise ValueError("selection fallback requires two populated chats")
-    stale_selection = stale_selection or empty_selection or selection_fallback
+    if selection_switch and (empty_selection or selection_fallback):
+        raise ValueError("selection switch requires two populated chats with a saved selection")
+    stale_selection = stale_selection or empty_selection or selection_fallback or selection_switch
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     unicode_escapes = unicode_escapes or thread_rename
@@ -265,7 +267,8 @@ def install_probe(stage, report, *, wide_locals=False, repeat_health=False, rend
         preserve_clear=preserve_clear, message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
         draft_revisions=draft_revisions, multiline_draft=multiline_draft,
         unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename,
-        stale_selection=stale_selection, empty_selection=empty_selection, selection_fallback=selection_fallback)
+        stale_selection=stale_selection, empty_selection=empty_selection, selection_fallback=selection_fallback,
+        selection_switch=selection_switch)
 
 
 def verify_first_run_profile(stage, report, receipt):
@@ -337,7 +340,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
             conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
             message_bookmark=False, remove_bookmark=False, draft_revisions=False, multiline_draft=False,
             unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
-            empty_selection=False, selection_fallback=False):
+            empty_selection=False, selection_fallback=False, selection_switch=False):
     if key_path is None:
         key_path = os.environ.get("A2E_SIGNING_KEY")
     create = not key_path
@@ -412,7 +415,7 @@ def package(source, destination, key_path=None, *, wide_locals=False, repeat_hea
                       draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                       unicode_escapes=unicode_escapes, thread_rename=thread_rename, stale_rename=stale_rename,
                       stale_selection=stale_selection, empty_selection=empty_selection,
-                      selection_fallback=selection_fallback)
+                      selection_fallback=selection_fallback, selection_switch=selection_switch)
         seal(stage, report, key_path, create)
         stage.rename(destination)
         print(f"A2E hosted deployment verified at {destination}")
@@ -468,6 +471,8 @@ if __name__ == "__main__":
                           help="sign v31 to preserve a newer draft through delayed saves and accept a fresh edit")
     variants.add_argument("--multiline-draft", action="store_true",
                           help="sign v32 to verify UTF-8 and JSON escapes in the edited draft across restart")
+    variants.add_argument("--selection-switch", action="store_true",
+                          help="sign v39 to switch to the second stored row and replay the prior selection")
     variants.add_argument("--selection-fallback", action="store_true",
                           help="sign v38 to let the WebView select the first chat when the saved selection is null")
     variants.add_argument("--empty-selection", action="store_true",
@@ -494,4 +499,4 @@ if __name__ == "__main__":
             multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes,
             thread_rename=args.thread_rename, stale_rename=args.stale_rename,
             stale_selection=args.stale_selection, empty_selection=args.empty_selection,
-            selection_fallback=args.selection_fallback)
+            selection_fallback=args.selection_fallback, selection_switch=args.selection_switch)
