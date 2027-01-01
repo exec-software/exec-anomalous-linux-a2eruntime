@@ -154,7 +154,8 @@ class SetupListener(HealthListener):
         elif self._phase == "history_unpin" and self.slot == 2:
             self._request = _post(self.port, unpin_request())
         elif self._phase in SELECTION_PHASES and self.slot == 2:
-            self._request = _post(self.port, selection_request(self._phase))
+            body = selection_request(self._phase, empty_selection=self.state.empty_selection)
+            self._request = _post(self.port, body)
         elif self._phase == "history_rename_replay" and self.slot == 2:
             delayed, _ = checkpoint_exchange(revision=5, draft_revisions=True, multiline_draft=True)
             self._request = _post(self.port, delayed)
@@ -224,9 +225,10 @@ class LiveListener(HealthListener):
                 name, payload, self._peer, self._done = self.browser.pending.get(timeout=0.05)
                 break
             except Empty:
-                continue
+                if self.browser.checkpoint_error:
+                    raise ValueError(self.browser.checkpoint_error)
         else:
-            raise ValueError("live browser did not supply the next signed request")
+            raise ValueError(self.browser.checkpoint_error or "live browser did not supply the next signed request")
         self.slot = self.names.index(name)
         self.layout = payload if name == _COMMIT else None
         self.bridge_call = name if name in self.browser._guest_channels else None
@@ -322,7 +324,7 @@ class LiveRenderer(Renderer):
     def __init__(self, files, setup, members, launch, *, profile=None, lambda_desktop=False,
                  lambda_layout=False, restored_layout=None, layout_version=1, readback=None, history=False,
                  checkpoint_revision=None, message_bookmark=False, draft_revisions=False, multiline_draft=False,
-                 thread_rename=False, stale_selection=False):
+                 thread_rename=False, stale_selection=False, empty_selection=False):
         super().__init__(files, setup)
         if profile is not None:
             # Only a fresh, empty profile can be served without a state read.
@@ -355,8 +357,12 @@ class LiveRenderer(Renderer):
                 raise ValueError("Lambda requires a fresh profile")
             self._guest_channels = tuple(_SURFACE) + ((_COMMIT,) if lambda_layout and restored_layout is None else ())
         self._layout_sent = False
+        self._empty_selection = empty_selection
+        self.checkpoint_error = None
         if type(draft_revisions) is not bool or type(multiline_draft) is not bool:
             raise ValueError("invalid draft revision flags")
+        if type(empty_selection) is not bool or (empty_selection and not stale_selection):
+            raise ValueError("empty selection requires a selection checkpoint")
         if type(stale_selection) is not bool or (stale_selection and not thread_rename):
             raise ValueError("selection requires a renamed thread")
         if type(thread_rename) is not bool or (thread_rename and not multiline_draft):
@@ -373,7 +379,7 @@ class LiveRenderer(Renderer):
             self._checkpoint = checkpoint_exchange(self._history, revision=checkpoint_revision,
                                                    message_bookmark=message_bookmark, draft_revisions=draft_revisions,
                                                    multiline_draft=multiline_draft, thread_rename=thread_rename,
-                                                   stale_selection=stale_selection)
+                                                   stale_selection=stale_selection, empty_selection=empty_selection)
             self._guest_channels += (_CHECKPOINT,)
         self._members = tuple(members)
         self._launch = launch
@@ -425,6 +431,14 @@ class LiveRenderer(Renderer):
         finally:
             super().__exit__(*exc)
 
+    def _checkpoint_refused(self, size):
+        # A later retry can put a dropped row back. Once layout and history
+        # have been delivered, v37 requires the first save to preserve it.
+        if (self._empty_selection and self._layout_sent and self._history_requests == 1
+                and _CHECKPOINT in self._unused and self.checkpoint_error is None):
+            self.checkpoint_error = (f"first WebView save differed from the signed empty chat "
+                                     f"({size} bytes received, {len(self._checkpoint[0])} expected)")
+
     def _dispatch(self, client, name):
         name, payload = name if isinstance(name, tuple) else (name, None)
         with self._lock:
@@ -434,7 +448,8 @@ class LiveRenderer(Renderer):
                     or self.cancelled.is_set()):
                 raise ValueError("live request outside renderer session")
             if name == _CHECKPOINT:
-                if (not self._checkpoint or payload != self._checkpoint[0] or self._history_requests != 1
+                if (self.checkpoint_error or not self._checkpoint or payload != self._checkpoint[0]
+                        or self._history_requests != 1
                         or not self._layout_sent):
                     raise ValueError("unexpected renderer checkpoint")
             if name == _COMMIT:

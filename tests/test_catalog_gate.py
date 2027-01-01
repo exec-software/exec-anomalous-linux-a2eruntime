@@ -172,15 +172,15 @@ def rename_case():
 RENAME = rename_case()
 
 
-def selection_case():
+def selection_case(*, empty=False):
     def compact(value, *, sort=False):
         return json.dumps(value, ensure_ascii=False, sort_keys=sort, separators=(",", ":")).encode()
 
     request = json.loads(RENAME.checkpoint)
     patch = request["args"][0]
     patch["activeThreadId"] = "desk-2"
-    patch["threads"].insert(0, dict(id="desk-2", title="Second notebook",
-                                    messages=[dict(content="A second note.", id="note-2", role="user")],
+    messages = [] if empty else [dict(content="A second note.", id="note-2", role="user")]
+    patch["threads"].insert(0, dict(id="desk-2", title="Second notebook", messages=messages,
                                     createdAt=1700000000002, revision=0))
     create = compact(request)
     patch["threads"][0]["revision"] = 1
@@ -191,7 +191,8 @@ def selection_case():
     receipt = json.loads(RENAME.receipt)
     receipt["result"]["revision"] = 7
     receipt["result"]["threads"].insert(0, dict(id="desk-2", revision=1, title="Second notebook"))
-    selected = DraftCase("selection", 7, RENAME.record, create, record, compact(receipt), compact(request))
+    selected = DraftCase("empty_selection" if empty else "selection", 7, RENAME.record, create, record,
+                         compact(receipt), compact(request))
 
     omitted = json.loads(ESCAPED.checkpoint)
     del omitted["args"][0]["activeThreadId"]
@@ -203,6 +204,7 @@ def selection_case():
 
 
 SELECTED, SELECTION_REPLAYS = selection_case()
+EMPTY_SELECTED, EMPTY_SELECTION_REPLAYS = selection_case(empty=True)
 INDEX = bytes(range(256)) * 8
 HEADER = b"h" * 768
 ASSET_NAME = b"assets/main-AbCd_123.js"
@@ -566,7 +568,8 @@ def edition(body, kind, *, types=None, helpers=()):
               "reopened": b"z" * 4096, "too_long": b"z" * 4097,
               "renderer": b"/renderer", "index": b"index.html", "header": HEADER, "asset": ASSET_NAME,
               **MAX_ASSETS, "font": FONT_NAME, "oversize": b"y" * 1025, "captures": b"()" * 62 + b"b"}
-    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED, RENAME, SELECTED):
+    for case in (DRAFT, CLEAR, STALE, BOOKMARK, UNPIN, NEWER, FRESH, MULTILINE, ESCAPED, RENAME, SELECTED,
+                 EMPTY_SELECTED):
         values.update({case.name + "_save": case.save, case.name + "_checkpoint": case.checkpoint,
                        case.name + "_file": case.record, case.name + "_receipt": case.receipt,
                        case.name + "_load": case.load})
@@ -1429,6 +1432,22 @@ class CatalogGateTests(unittest.TestCase):
                 self.assertEqual((len(request), sha256(request).hexdigest()), expected)
                 self.check_read_only_replay(replace(SELECTED, prior=SELECTED.record, save=request))
 
+    def test_empty_selected_thread_survives_all_four_delayed_saves_and_restart(self):
+        self.assertEqual(EMPTY_SELECTED.receipt, SELECTED.receipt)
+        self.assertEqual(EMPTY_SELECTION_REPLAYS[:3], SELECTION_REPLAYS[:3])
+        for raw, size, digest in (
+                (EMPTY_SELECTED.save, 500, "3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"),
+                (EMPTY_SELECTED.record, 464, "5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757"),
+                (EMPTY_SELECTED.load, 485, "34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13"),
+                (EMPTY_SELECTED.checkpoint, 500, "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"),
+                (EMPTY_SELECTION_REPLAYS[-1], 392, "bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b")):
+            self.assertEqual((len(raw), sha256(raw).hexdigest()), (size, digest))
+        self.check_draft_replacement(EMPTY_SELECTED, thread_revision=1)
+        self.check_draft_sessions(EMPTY_SELECTED)
+        for request in EMPTY_SELECTION_REPLAYS:
+            with self.subTest(size=len(request)):
+                self.check_read_only_replay(replace(EMPTY_SELECTED, prior=EMPTY_SELECTED.record, save=request))
+
     def check_read_only_replay(self, replay):
         events = draft_turns("history-replay", replay)
         self.assertFalse(any(row.target == probe.WRITE for _, row in events))
@@ -1519,7 +1538,10 @@ class CatalogGateTests(unittest.TestCase):
                                ("checkpoint", "rename_checkpoint", RENAME.checkpoint),
                                ("history-edit", "selection_save", SELECTED.save),
                                ("history-read", "selection_file", SELECTED.record),
-                               ("checkpoint", "selection_checkpoint", SELECTED.checkpoint)):
+                               ("checkpoint", "selection_checkpoint", SELECTED.checkpoint),
+                               ("history-edit", "empty_selection_save", EMPTY_SELECTED.save),
+                               ("history-read", "empty_selection_file", EMPTY_SELECTED.record),
+                               ("checkpoint", "empty_selection_checkpoint", EMPTY_SELECTED.checkpoint)):
             parse = [op("PUSH_CONST_STR", name) for name in ("json_op", key, "relative")] + [
                 op("PUSH_CONST", "0"), service("nildata.request", 4, "array<text>"),
                 op("PUSH_CONST", "1"), op("GET_INDEX")]

@@ -440,6 +440,37 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             selection_request("history_rename_replay")
 
+    def test_empty_selection_requests_change_only_the_two_complete_thread_lists(self):
+        args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
+        full, receipt = checkpoint_exchange(**args)
+        empty, reply = checkpoint_exchange(**args, empty_selection=True)
+        self.assertEqual(reply, receipt)
+        self.assertNotEqual(empty, full)
+        data = self.stored_document(empty)
+        self.assertEqual((len(data), sha256(data).hexdigest()), (464,
+                         "5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757"))
+        changed = {
+            "history_select": (500, "3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"),
+            "history_selection_ordered": (392, "bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"),
+        }
+        for phase in SELECTION_PHASES:
+            body = selection_request(phase, empty_selection=True)
+            if phase in changed:
+                self.assertEqual((len(body), sha256(body).hexdigest()), changed[phase])
+                self.assertEqual(json.loads(body)["args"][0]["threads"][0]["messages"], [])
+            else:
+                self.assertEqual(body, selection_request(phase))
+            self.check_save_then_load(phase, body, reply[len(b'{"ok":true,"result":'):-1], data,
+                                      multiline=True, empty_selection=True)
+        for flag in (0, 1, "true", None):
+            with self.assertRaises(ValueError):
+                selection_request("history_select", empty_selection=flag)
+            with self.assertRaises(ValueError):
+                checkpoint_exchange(**args, empty_selection=flag)
+        with self.assertRaisesRegex(ValueError, "empty selection"):
+            checkpoint_exchange(revision=6, draft_revisions=True, multiline_draft=True,
+                                thread_rename=True, empty_selection=True)
+
     @staticmethod
     def stored_document(checkpoint):
         snapshot = dict(json.loads(checkpoint)["args"][0], version=1)
@@ -447,7 +478,8 @@ class LiveTests(unittest.TestCase):
         # Only replace the actual line break, leaving the literal path intact.
         return data.replace(rb"\nSave", rb"\u000aSave")
 
-    def check_save_then_load(self, phase, body, receipt, data, *, multiline=False, unicode_escapes=False):
+    def check_save_then_load(self, phase, body, receipt, data, *, multiline=False, unicode_escapes=False,
+                             empty_selection=False):
         save, load = "conversations:save", "conversations:load"
         plan = dict(member=SCRIPT, save=[save, load])
         results = {save: receipt, load: data}
@@ -466,7 +498,7 @@ class LiveTests(unittest.TestCase):
                           (load, data.replace("cafe\u0301".encode(), "café".encode()))))
         for wrong, prior in cases:
             state = Mock(setup_phase=phase, readback={}, remove_bookmark=False, multiline_draft=multiline,
-                         thread_rename=renaming)
+                         thread_rename=renaming, empty_selection=empty_selection)
             state.history_response.side_effect = lambda name: b'{"ok":true,"result":' + results[name] + b'}'
             with self.subTest(wrong=wrong), socket.socket() as reservation:
                 reservation.bind(("127.0.0.1", 0))
@@ -858,6 +890,75 @@ class LiveTests(unittest.TestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "selection"):
                 LiveRenderer(FILES, SETUP, [SCRIPT, FONT], None, stale_selection=flag)
         self.check_renderer_checkpoint(7, revised=True, multiline=True, thread_rename=True, selection=True)
+
+    def test_empty_selection_requires_the_first_save_to_keep_the_active_chat(self):
+        args = dict(revision=7, draft_revisions=True, multiline_draft=True, thread_rename=True, stale_selection=True)
+        body, reply = checkpoint_exchange(**args, empty_selection=True)
+        self.assertEqual((len(body), sha256(body).hexdigest()), (500,
+                         "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"))
+        loaded = b'{"ok":true,"result":' + self.stored_document(body) + b'}'
+        self.assertEqual((len(loaded), sha256(loaded).hexdigest()), (485,
+                         "34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13"))
+        user = b'{"name":"Ada","updatedAt":123}'
+        setup = b'{"completedAt":124,"showOnStartup":false}'
+        layout = b'{"antimatter.lambda.views":"desk"}'
+        readback = {k: b'{"ok":true,"result":' + v + b'}' for k, v in
+                    (("setup:get", setup), ("user:get", user))}
+        name = "conversations:save"
+
+        def launch(listener):
+            start(listener)
+            for item in ("index.html", SCRIPT, *SURFACE):
+                exchange(listener, item, restored=layout if item == "surface:open-layout" else None)
+            exchange(listener, name, commit=body, result=reply[len(b'{"ok":true,"result":'):-1])
+            return {}
+
+        def renderer(history=loaded):
+            return LiveRenderer(FILES, SETUP, [SCRIPT], launch, profile=PROFILE, lambda_layout=True,
+                                restored_layout=layout, history=True, checkpoint_revision=7,
+                                readback={**readback, "conversations:load": history},
+                                draft_revisions=True, multiline_draft=True, thread_rename=True,
+                                stale_selection=True, empty_selection=True)
+
+        full = checkpoint_exchange(**args)[0]
+        with self.assertRaisesRegex(ValueError, "verified revision 7"):
+            renderer(b'{"ok":true,"result":' + self.stored_document(full) + b'}')
+        for flag in (True, 1, 0, None):
+            with self.assertRaisesRegex(ValueError, "empty selection"):
+                LiveRenderer(FILES, SETUP, [SCRIPT], None, empty_selection=flag)
+
+        # The affected renderer dropped desk-2 and submitted only the first
+        # chat, with the current store revision and the active draft's keys.
+        dropped = checkpoint_exchange(revision=6, draft_revisions=True, multiline_draft=True,
+                                      thread_rename=True)[0].replace(b'"revision":6', b'"revision":7')
+        self.assertEqual(sha256(dropped).hexdigest(),
+                         "8377f0ef5bc976ae9fad4e674742dbde8a7794b4279faefa715d99375018ff42")
+
+        def navigate(server):
+            for path in ("/", "/" + SCRIPT):
+                self.assertEqual(request(server, path)[0], 200)
+            for channel in (*SURFACE, "setup:get", "user:get"):
+                self.assertEqual(setup_request(server, query(channel))[0], 200)
+            self.assertEqual(setup_request(server, dropped)[0], 403)
+            self.assertEqual(setup_request(server, query("conversations:load"))[2], loaded)
+            self.assertEqual(setup_request(server, dropped, Origin="http://elsewhere")[0], 403)
+            self.assertIsNone(server.checkpoint_error)
+
+        for wrong in (dropped, selection_request("history_select", empty_selection=True),
+                      body.replace(b'"activeThreadId":"desk-2"', b'"activeThreadId":"desk-1"')):
+            with self.subTest(size=len(wrong)), self.assertRaisesRegex(
+                    ValueError, f"first WebView save.*{len(wrong)} bytes received, 500 expected"), renderer() as server:
+                navigate(server)
+                self.assertEqual(setup_request(server, wrong)[0], 403)
+                self.assertEqual(setup_request(server, body)[0], 403)
+            self.assertNotIn(name, server._order)
+
+        with renderer() as server:
+            navigate(server)
+            self.assertEqual(setup_request(server, body)[2], reply)
+            self.assertEqual(setup_request(server, dropped)[0], 403)
+            self.assertIsNone(server.checkpoint_error)
+        self.assertEqual(server._order.count(name), 1)
 
     def check_renderer_checkpoint(self, revision, *, bookmark=False, revised=False, multiline=False,
                                   thread_rename=False, selection=False):

@@ -550,7 +550,7 @@ class ProbeTests(unittest.TestCase):
                       conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False,
                       message_bookmark=False, remove_bookmark=False, draft_revisions=False,
                       multiline_draft=False, unicode_escapes=False, thread_rename=False, stale_rename=False,
-                      stale_selection=False):
+                      stale_selection=False, empty_selection=False):
         adapter = "" if live_fonts is None else "f" * 64
         policy = reliquary.probe_policy(adapter, bytes(160), listener=bytes(160), startup=True,
                                         catalog=True, settings=True, relay=True,
@@ -567,7 +567,8 @@ class ProbeTests(unittest.TestCase):
                                         message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                         draft_revisions=draft_revisions, multiline_draft=multiline_draft,
                                         unicode_escapes=unicode_escapes, thread_rename=thread_rename,
-                                        stale_rename=stale_rename, stale_selection=stale_selection)
+                                        stale_rename=stale_rename, stale_selection=stale_selection,
+                                        empty_selection=empty_selection)
         return {"linux_probe": policy, "roles": {"server": {"sha256": "a" * 64}},
                 "renderer": {"index.html": sha256(b"HTML").hexdigest()}}
 
@@ -924,6 +925,25 @@ class ProbeTests(unittest.TestCase):
                 report["linux_probe"]["live"][phase][field] = value
             with self.subTest(phase=phase, field=field), patch.object(probe, "private_loopback") as isolate:
                 with self.assertRaisesRegex(ValueError, error):
+                    probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
+                                ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
+                isolate.assert_not_called()
+
+    def test_empty_selection_cannot_use_populated_requests_before_opening_the_loopback(self):
+        name = "assets/main-12345678.js"
+        args = dict(renderer_index=True, asset_members=[name], renderer_session=True,
+                    live_fonts=[], lambda_desktop=True, lambda_layout=True, setup_completion=True,
+                    conversation_restart=True, conversation_edit=True, renderer_checkpoint=True,
+                    conversation_draft=True, draft_revisions=True, multiline_draft=True,
+                    unicode_escapes=True, thread_rename=True, stale_rename=True, stale_selection=True)
+        full = self.repeat_report(**args)["linux_probe"]["live"]
+        for phase in ("history_select", "history_selection_ordered", "checkpoint"):
+            report = self.repeat_report(**args, empty_selection=True)
+            report["roles"]["desktop"] = {"sha256": "b" * 64}
+            report["linux_probe"]["live"][phase] = full[phase]
+            message = "renderer checkpoint" if phase == "checkpoint" else "selection test"
+            with self.subTest(phase=phase), patch.object(probe, "private_loopback") as isolate:
+                with self.assertRaisesRegex(ValueError, message):
                     probe.probe(self.root, self.root, {"sha256": "c" * 64}, report, "desktop", "live",
                                 ["a2e-nil"], reliquary.snapshot, {"index.html": b"HTML", name: b"JS"})
                 isolate.assert_not_called()

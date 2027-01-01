@@ -107,7 +107,7 @@ def channel(asset=None, *, session=None):
 
 
 policy = json.loads(Path("verified/a2e.json").read_bytes()).get("linux_probe", {})
-revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 37)}.get(policy.get("schema"), 0)
+revision = {f"a2e.linux.probe.v{i}": i for i in range(1, 38)}.get(policy.get("schema"), 0)
 if policy and not revision:
     raise ValueError("unrecognized probe schema for entry checks")
 for role in ("server", "desktop"):
@@ -311,12 +311,14 @@ for role in ("server", "desktop"):
                                 if (Path(f"{label}-server.{field}").read_bytes() !=
                                         Path(f"{reference}-server.{field}").read_bytes()):
                                     raise ValueError(f"changed launch contract for conversation {name}: {field}")
-                        if revision == 36:
+                        if revision >= 36:
                             selection = dict(policy["live"]["history_rename_replay"], active_thread_id="desk-2")
                             del selection["thread_revision"], selection["current_thread_revision"]
                             for name, digest in {
                                 "history_select":
-                                    "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a",
+                                    ("3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"
+                                     if revision == 37 else
+                                     "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a"),
                                 "history_selection_replay":
                                     "115167b6455a02c3860f40edea5eb51fce57cf28a246aba57c32649d5feeb354",
                                 "history_selection_omitted":
@@ -324,7 +326,9 @@ for role in ("server", "desktop"):
                                 "history_selection_only":
                                     "b3b6b24dc7fadefb3d8564b641e5de6bae2ef0893eee79faee665077c794e925",
                                 "history_selection_ordered":
-                                    "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb",
+                                    ("bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"
+                                     if revision == 37 else
+                                     "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb"),
                             }.items():
                                 publish = name == "history_select"
                                 expected = dict(selection, base_revision=6 if publish else 5,
@@ -346,9 +350,11 @@ for role in ("server", "desktop"):
                             checkpoint = policy["live"]["checkpoint"]
                             reopen = policy["live"]["layout"]["reopen"]
                             clients = 1 + len(live) + 3
-                            if revision == 36 and (
+                            if revision >= 36 and (
                                     checkpoint["body_sha256"] !=
-                                    "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d" or
+                                    ("a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
+                                     if revision == 37 else
+                                     "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d") or
                                     checkpoint["reply_sha256"] !=
                                     "514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4"):
                                 raise ValueError("wrong selection checkpoint")
@@ -365,7 +371,7 @@ for role in ("server", "desktop"):
                                     checkpoint["channel"] != "conversations:save" or checkpoint["mode"] != "receipt" or
                                     checkpoint["revision"] != {24: 2, 25: 3, 26: 4, 27: 5, 28: 4, 29: 4,
                                                                30: 5, 31: 5, 32: 5, 33: 5, 34: 6, 35: 6,
-                                                               36: 7}[revision] or
+                                                               36: 7, 37: 7}[revision] or
                                     checkpoint["requests"] != 1 or
                                     checkpoint["request_limit"] != 1024 or checkpoint["response_limit"] != 1024):
                                 raise ValueError("wrong conversation checkpoint session")

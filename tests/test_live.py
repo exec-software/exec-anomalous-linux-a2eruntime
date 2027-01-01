@@ -47,7 +47,9 @@ class LiveLinuxTests(unittest.TestCase):
                               (35, "thread_rename"), (35, "unicode_escapes"), (35, "multiline_draft"),
                               (35, "draft_revisions"), (35, "stale_draft"), (35, "message_bookmark"),
                               (35, "stale_selection"), (36, "stale_rename"), (36, "thread_rename"),
-                              (36, "unicode_escapes"), (36, "stale_draft"), (36, "message_bookmark")):
+                              (36, "unicode_escapes"), (36, "stale_draft"), (36, "message_bookmark"),
+                              (36, "empty_selection"), (37, "stale_selection"), (37, "stale_rename"),
+                              (37, "thread_rename"), (37, "clear_draft"), (37, "message_bookmark")):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             with self.subTest(version=version, flag=flag), patch.object(live.reliquary, "snapshot", return_value=b""), \
                     patch.object(live.reliquary, "admit", return_value=({}, report, {})), \
@@ -61,10 +63,10 @@ class LiveLinuxTests(unittest.TestCase):
         (bundle / "antimatter-next.re").touch()
         (bundle / "libexec/reliquary.pub").touch()
         for version in ("11", "12", "28", "29", "029", "30", "030", "31", "031", "32", "032", "33", "033",
-                        "34", "034", "35", "035", "36", "036", "37"):
+                        "34", "034", "35", "035", "36", "036", "37", "037", "38"):
             report = {"linux_probe": {"schema": f"a2e.linux.probe.v{version}"}}
             # A recognized schema must proceed to the independent session policy check.
-            recognized = version in ("12", "28", "29", "30", "31", "32", "33", "34", "35", "36")
+            recognized = version in ("12", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37")
             message = "renderer-session" if recognized else "repeat-health"
             with self.subTest(version=version), patch.object(repeat.reliquary, "admit", return_value=({}, report, {})), \
                     self.assertRaisesRegex(ValueError, "package with --" + message):
@@ -975,6 +977,12 @@ class LiveWebViewTests(unittest.TestCase):
             verify()
 
     def test_selection_requires_five_distinct_requests_then_the_two_thread_checkpoint(self):
+        self.check_selected_desktop(empty=False)
+
+    def test_empty_selection_requires_its_own_requests_and_checkpoint_even_with_the_same_receipt(self):
+        self.check_selected_desktop(empty=True)
+
+    def check_selected_desktop(self, *, empty):
         again, verify, _ = self.replayed_rename_desktop()
         digests = {
             "history_select": "c61b939f797839a9df91d5dcc3960307b187231a9d7ccdded5e6337b79dd435a",
@@ -983,6 +991,11 @@ class LiveWebViewTests(unittest.TestCase):
             "history_selection_only": "b3b6b24dc7fadefb3d8564b641e5de6bae2ef0893eee79faee665077c794e925",
             "history_selection_ordered": "00913cc904daeb824676677ca7592f99422661e90d8d82aa9badff87bb0f8afb",
         }
+        other_digests = dict(
+            digests, history_select="3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc",
+            history_selection_ordered="bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b")
+        if empty:
+            digests, other_digests = other_digests, digests
         self.assertEqual(list(linux.SELECTION_PAYLOADS), list(digests))
         template = dict(self.policy["history_rename_replay"], active_thread_id="desk-2")
         del template["thread_revision"], template["current_thread_revision"]
@@ -992,22 +1005,38 @@ class LiveWebViewTests(unittest.TestCase):
                                       current_revision=6 if publish else 7, body_sha256=digest)
         with self.assertRaisesRegex(ValueError, "unexpected history_select"):
             verify()
-        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v36"
+        self.report["linux_probe"]["schema"] = "a2e.linux.probe.v37" if empty else "a2e.linux.probe.v36"
         checkpoint = self.policy["checkpoint"]
         old_checkpoint = checkpoint.copy()
-        checkpoint.update(revision=7,
-                          body_sha256="b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d",
+        empty_body = "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
+        populated_body = "b9af17e5877c5f089951475c4aa1d302d4547eafbf21a531880c8b7890b7365d"
+        checkpoint.update(revision=7, body_sha256=empty_body if empty else populated_body,
                           reply_sha256="514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4")
         with self.assertRaisesRegex(ValueError, "wrong conversation checkpoint"):
             verify()
         history, renderer = again["live_server"]["history"], again["renderer"]
-        history.update(bytes=520, value=linux.SELECTED_HISTORY,
-                       sha256="5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
+        if empty:
+            history.update(bytes=464, value=linux.EMPTY_SELECTED_HISTORY,
+                           sha256="5ab82f1ed973ba9971ab275d8f1d22a01c6a3fb08481fec983fd8e1fe4f66757")
+            load = "34b9922cacfe82908c84c6636db29edf21b72f0298db803d01874565b4830c13"
+        else:
+            history.update(bytes=520, value=linux.SELECTED_HISTORY,
+                           sha256="5c7f284a27f7a70585eccf95cf873b8de2e9bea9ac6cda62e75516c3f58bf44c")
+            load = "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab"
         renderer["bridge_sha256"].update({
-            "conversations:load": "7793dd25c37c9e6feb8314978e3d02e426b81b156f74352f7102e9d1f18a14ab",
-            linux.CHECKPOINT: checkpoint["reply_sha256"]})
-        renderer["bytes"] += (541 - 390) + (159 - 104)
+            "conversations:load": load, linux.CHECKPOINT: checkpoint["reply_sha256"]})
+        renderer["bytes"] += (history["bytes"] - 369) + (159 - 104)
         self.assertEqual(verify()[linux.CHECKPOINT], linux.SELECTION_REPLY)
+        with patch.dict(self.report["linux_probe"], schema="a2e.linux.probe.v36" if empty else "a2e.linux.probe.v37"), \
+                self.assertRaisesRegex(ValueError, "wrong signed history_select"):
+            verify()
+        with patch.dict(checkpoint, body_sha256=populated_body if empty else empty_body), \
+                self.assertRaisesRegex(ValueError, "wrong signed renderer checkpoint"):
+            verify()
+        for phase in ("history_select", "history_selection_ordered"):
+            with patch.dict(self.policy[phase], body_sha256=other_digests[phase]), \
+                    self.assertRaisesRegex(ValueError, "wrong signed " + phase):
+                verify()
         for phase, digest in digests.items():
             scope = self.policy.pop(phase)
             with self.subTest(missing=phase), self.assertRaisesRegex(ValueError, "wrong signed " + phase):
@@ -1024,11 +1053,11 @@ class LiveWebViewTests(unittest.TestCase):
         with patch.dict(checkpoint, old_checkpoint), \
                 self.assertRaisesRegex(ValueError, "wrong signed renderer checkpoint"):
             verify()
-        selected, prior = linux.SELECTED_HISTORY["threads"]
+        selected, prior = history["value"]["threads"]
+        other = linux.SELECTED_HISTORY if empty else linux.EMPTY_SELECTED_HISTORY
         for changed in (dict(activeThreadId="desk-1"), dict(threads=[prior, selected]),
-                        dict(threads=[dict(selected, messages=[]), prior]), dict(threads=[prior]),
-                        dict(drafts={}), dict(revision=8)):
-            record = dict(linux.SELECTED_HISTORY, **changed)
+                        dict(threads=other["threads"]), dict(threads=[prior]), dict(drafts={}), dict(revision=8)):
+            record = dict(history["value"], **changed)
             data = linux.preference_bytes(record)
             with self.subTest(changed=changed), patch.dict(history, value=record, bytes=len(data),
                                                           sha256=sha256(data).hexdigest()), \
@@ -1203,7 +1232,7 @@ class LiveWebViewTests(unittest.TestCase):
                 live.check_restart(missing, second, message_bookmark=True)
 
     def revision_restart(self, *, draft_revisions=False, multiline_draft=False, thread_rename=False,
-                         stale_rename=False, stale_selection=False):
+                         stale_rename=False, stale_selection=False, empty_selection=False):
         directory = dict(operation="file.inspect_verified_rooted_directory",
                          path="/state/dimension-settings", value="12:34", error="")
         base = dict(settings={}, layout={}, preferences={})
@@ -1223,6 +1252,7 @@ class LiveWebViewTests(unittest.TestCase):
             return sha256(linux.preference_body(value)).hexdigest()
 
         receipt = sha256(linux.UNPIN_REPLY).hexdigest()
+        stale_selection = stale_selection or empty_selection
         stale_rename = stale_rename or stale_selection
         thread_rename = thread_rename or stale_rename
         multiline_draft = multiline_draft or thread_rename
@@ -1258,7 +1288,7 @@ class LiveWebViewTests(unittest.TestCase):
             if stale_rename:
                 phases.append(("history_rename_replay", [receipt, final], last))
         if stale_selection:
-            last = linux.SELECTED_HISTORY
+            last = linux.EMPTY_SELECTED_HISTORY if empty_selection else linux.SELECTED_HISTORY
             final = body(last)
             receipt = sha256(linux.SELECTION_REPLY).hexdigest()
             phases.extend((phase, [receipt, final], last) for phase in linux.SELECTION_PAYLOADS)
@@ -1413,6 +1443,31 @@ class LiveWebViewTests(unittest.TestCase):
         second["live_server"]["history"]["modified_ms"] += 1
         with self.assertRaisesRegex(ValueError, "changed during read-only replay"):
             live.check_restart(first, second, stale_selection=True)
+
+    def test_empty_selection_refuses_populated_loads_replaced_files_and_restored_dropped_threads(self):
+        first, second = self.revision_restart(empty_selection=True)
+        old, reopened = self.revision_restart(stale_selection=True)
+        live.check_restart(first, second, empty_selection=True)
+        for a, b, flags in ((first, second, dict(stale_selection=True)),
+                            (old, reopened, dict(empty_selection=True)),
+                            (first, reopened, dict(empty_selection=True))):
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                live.check_restart(a, b, **flags)
+        for phase in (*linux.EMPTY_SELECTION_PAYLOADS, "history_read"):
+            for change in (dict(history=old[phase]["history"]),
+                           dict(services=old[phase]["services"]),
+                           dict(history=dict(first[phase]["history"], modified_ms=208))):
+                with self.subTest(phase=phase, field=next(iter(change))), patch.dict(first[phase], change), \
+                        self.assertRaises(ValueError):
+                    live.check_restart(first, second, empty_selection=True)
+        # A renderer may drop the empty thread or re-add it second after the first automatic save.
+        active, pinned = linux.EMPTY_SELECTED_HISTORY["threads"]
+        for revision, rows in ((8, [pinned]), (9, [pinned, active])):
+            wrong = dict(linux.EMPTY_SELECTED_HISTORY, revision=revision, activeThreadId="desk-1", threads=rows)
+            raw = linux.preference_bytes(wrong)
+            with patch.dict(second["live_server"]["history"], value=wrong, bytes=len(raw),
+                            sha256=sha256(raw).hexdigest()), self.assertRaises(ValueError):
+                live.check_restart(first, second, empty_selection=True)
 
     def test_reopen_binds_both_servers_to_the_same_directory_generation_and_nonoverlapping_clocks(self):
         directory = dict(operation="file.inspect_verified_rooted_directory",

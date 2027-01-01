@@ -20,6 +20,7 @@ from check_repeat import (HISTORY_ACTIONS, SELECTION_REPLAYS, check_history, che
 from repeat_linux import (BOOKMARK, BOOKMARK_CHECKPOINT_PAYLOAD, BOOKMARK_HISTORY, BOOKMARK_PAYLOAD, BOOKMARK_PHASES,
                           CHECKPOINT, CLEARED_HISTORY, CLEAR_PAYLOAD, CLEAR_PHASES, CLEAR_REPLY, COMMIT, COMMITTED,
                           COMPLETION, DRAFT, DRAFT_HISTORY, DRAFT_PAYLOAD, DRAFT_PHASES, DRAFT_REPLY, EDITED_HISTORY,
+                          EMPTY_SELECTED_HISTORY, EMPTY_SELECTION_PAYLOADS,
                           FRESH_HISTORY, FRESH_PAYLOAD, HISTORY, HISTORY_PHASES, HISTORY_THREAD, MESSAGE,
                           MULTILINE_CHECKPOINT_PAYLOAD, MULTILINE_HISTORY, MULTILINE_PAYLOAD,
                           NEWER_HISTORY, NEWER_PAYLOAD, OPEN_LAYOUT, RENAMED_HISTORY, RENAME_PAYLOAD, RENAME_PHASES,
@@ -196,8 +197,10 @@ def check_default(decision, report, function, expected):
 def compare_bridge(control, setup, profile, *, saved=False, history=False, edited_history=False,
                    draft=False, cleared=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
                    remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-                   unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
+                   unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
+                   empty_selection=False):
     """Bind each Linux POST to its original default or the exact persisted response."""
+    stale_selection = stale_selection or empty_selection
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     multiline_draft = multiline_draft or unicode_escapes or thread_rename
@@ -212,7 +215,7 @@ def compare_bridge(control, setup, profile, *, saved=False, history=False, edite
                               stale_draft=stale_draft and not preserve_clear, message_bookmark=message_bookmark,
                               remove_bookmark=remove_bookmark, draft_revisions=draft_revisions,
                               multiline_draft=multiline_draft, thread_rename=thread_rename,
-                              stale_selection=stale_selection)
+                              stale_selection=stale_selection, empty_selection=empty_selection)
         body = preference_body(value)
         expected["conversations:load"] = dict(status=200, value=value,
                                                body_bytes=len(body), body_sha256=sha256(body).hexdigest())
@@ -238,7 +241,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
     setup_body = bridge_body(value)
     profile_requests = profile_bytes = 0
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    selecting = policy.get("schema") == "a2e.linux.probe.v36"
+    empty = policy.get("schema") == "a2e.linux.probe.v37"
+    selecting = empty or policy.get("schema") == "a2e.linux.probe.v36"
     rename_replay = selecting or policy.get("schema") == "a2e.linux.probe.v35"
     renaming = rename_replay or policy.get("schema") == "a2e.linux.probe.v34"
     escaped = renaming or policy.get("schema") == "a2e.linux.probe.v33"
@@ -353,7 +357,8 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
                 "wrong signed stale rename scope")
     else:
         require("history_rename_replay" not in signed, "unexpected stale rename scope")
-    for phase, payload in SELECTION_PAYLOADS.items():
+    payloads = EMPTY_SELECTION_PAYLOADS if empty else SELECTION_PAYLOADS
+    for phase, payload in payloads.items():
         if selecting:
             publish = phase == "history_select"
             expected = dict(signed["history_rename_replay"], base_revision=6 if publish else 5,
@@ -366,7 +371,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
             require(phase not in signed, f"unexpected {phase} scope")
     state = dict(draft=drafting, cleared=clearing, stale_draft=replaying and not preserving,
                  message_bookmark=bookmarking, remove_bookmark=removing, draft_revisions=revising,
-                 multiline_draft=multiline, thread_rename=renaming, stale_selection=selecting)
+                 multiline_draft=multiline, thread_rename=renaming, stale_selection=selecting, empty_selection=empty)
     if checkpoint:
         payload = checkpoint_payload(**state)
         reply = compact_reply(**state)
@@ -496,7 +501,7 @@ def check_desktop(guest, receipt, report, files, setup, port, *, profile=None, l
 
 def check_restart(first, second, *, preserve_clear=False, message_bookmark=False, remove_bookmark=False,
                   draft_revisions=False, multiline_draft=False, unicode_escapes=False, thread_rename=False,
-                  stale_rename=False, stale_selection=False):
+                  stale_rename=False, stale_selection=False, empty_selection=False):
     """Bind the windows and optional edit to sequential launches on one private profile."""
     def directory(run):
         rows = [row for row in run["services"] if row["operation"] == "file.inspect_verified_rooted_directory"
@@ -523,6 +528,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
     replaying = "history_stale" in first
     require(not drafting or editing_history, "missing edit before draft")
     require(not clearing or drafting, "missing draft before clear")
+    stale_selection = stale_selection or empty_selection
     stale_rename = stale_rename or stale_selection
     thread_rename = thread_rename or stale_rename
     multiline_draft = multiline_draft or unicode_escapes or thread_rename
@@ -556,6 +562,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                 and reliquary.canonical(run["preferences"]) == reliquary.canonical(after["preferences"]),
                 "guest preferences or layout changed on restart")
         if phase in history_phases:
+            selected = stale_selection and phase in (*SELECTION_PAYLOADS, "history_read")
             check_history(run.get("history"), edited=editing_history and phase != "history_save",
                           draft=drafting and phase not in ("history_save", "history_edit"),
                           cleared=clearing and phase in ("history_clear", "history_stale", "history_read"),
@@ -569,7 +576,7 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                           multiline_draft=multiline_draft and phase in ("history_fresh", "history_read"),
                           thread_rename=thread_rename and phase in ("history_rename", "history_read"),
                           stale_rename=stale_rename and phase == "history_rename_replay",
-                          stale_selection=stale_selection and phase in (*SELECTION_PAYLOADS, "history_read"))
+                          stale_selection=selected, empty_selection=empty_selection and selected)
             if phase in ("history_read", "history_rename_replay", *SELECTION_REPLAYS) or (
                     phase == "history_stale" and read_only):
                 require(reliquary.canonical(run["history"]) == reliquary.canonical(previous_history),
@@ -654,7 +661,8 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                                 if row["operation"] == "net.send_some"]
                     require(replayed == renamed, "delayed rename changed the receipt or conversation body")
             if stale_selection:
-                full = sha256(preference_body(SELECTED_HISTORY)).hexdigest()
+                selected_history = EMPTY_SELECTED_HISTORY if empty_selection else SELECTED_HISTORY
+                full = sha256(preference_body(selected_history)).hexdigest()
                 for phase in SELECTION_PAYLOADS:
                     replies = [row["body_sha256"] for row in first[phase]["services"]
                                if row["operation"] == "net.send_some"]
@@ -669,7 +677,8 @@ def check_restart(first, second, *, preserve_clear=False, message_bookmark=False
                 reply = compact_reply(draft=drafting, cleared=clearing, stale_draft=replaying and not read_only,
                                       message_bookmark=message_bookmark, remove_bookmark=remove_bookmark,
                                       draft_revisions=draft_revisions, multiline_draft=multiline_draft,
-                                      thread_rename=thread_rename, stale_selection=stale_selection)
+                                      thread_rename=thread_rename, stale_selection=stale_selection,
+                                      empty_selection=empty_selection)
                 sent = [row["body_sha256"] for row in after["services"] if row["operation"] == "net.send_some"]
                 require(editing_history and type(renderer["checkpoint_requests"]) is int
                         and renderer["checkpoint_requests"] == 1 and order.count(CHECKPOINT) == 1
@@ -687,14 +696,16 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
           setup_completion=False, conversation_restart=False, conversation_edit=False, renderer_checkpoint=False,
           conversation_draft=False, clear_draft=False, stale_draft=False, preserve_clear=False, message_bookmark=False,
           remove_bookmark=False, draft_revisions=False, multiline_draft=False,
-          unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False):
+          unicode_escapes=False, thread_rename=False, stale_rename=False, stale_selection=False,
+          empty_selection=False):
     linux, bundle = pair / "linux", pair / "anomalous"
     image = bundle / "antimatter-next.re"
     receipt, report, spans = reliquary.admit(reliquary.snapshot(image, reliquary.LIMIT),
                                               reliquary.snapshot(bundle / "libexec/reliquary.pub", 32))
     policy = report.get("linux_probe", {})
     editing = policy.get("schema") == "a2e.linux.probe.v20"
-    selecting = policy.get("schema") == "a2e.linux.probe.v36"
+    empty = policy.get("schema") == "a2e.linux.probe.v37"
+    selecting = empty or policy.get("schema") == "a2e.linux.probe.v36"
     rename_replay = selecting or policy.get("schema") == "a2e.linux.probe.v35"
     renaming = rename_replay or policy.get("schema") == "a2e.linux.probe.v34"
     escaped = renaming or policy.get("schema") == "a2e.linux.probe.v33"
@@ -733,7 +744,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
     require(not unicode_escapes or (escaped and not renaming), "package with --unicode-escapes first")
     require(not thread_rename or (renaming and not rename_replay), "package with --thread-rename first")
     require(not stale_rename or (rename_replay and not selecting), "package with --stale-rename first")
-    require(not stale_selection or selecting, "package with --stale-selection first")
+    require(not stale_selection or (selecting and not empty), "package with --stale-selection first")
+    require(not empty_selection or empty, "package with --empty-selection first")
     for name in ("bin/nilinterpreter", "lib/libnilwebview.so"):
         require(sha256((linux / name).read_bytes()).hexdigest() == report["runtime"][name], f"mismatched {name}")
     for role in ("server", "desktop"):
@@ -795,7 +807,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         check_restart(guest, guest["reopen"], preserve_clear=preserving, message_bookmark=bookmarking,
                       remove_bookmark=removing, draft_revisions=revising, multiline_draft=multiline,
                       unicode_escapes=escaped, thread_rename=renaming, stale_rename=rename_replay,
-                      stale_selection=selecting)
+                      stale_selection=selecting, empty_selection=empty)
     else:
         require("reopen" not in guest, "unexpected second live desktop")
 
@@ -828,7 +840,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
             assets = check_desktop(desktop, receipt, report, files, setup, rows[0]["port"],
                                    profile=profile, layout=layout, reopen=reopen)
         roots.append(check_snapshot(server, policy["live"], index, setup, assets=assets,
-                                    layout=layout, reopen=reopen, edit_ms=modified, completion=completion))
+                                    layout=layout, reopen=reopen, edit_ms=modified, completion=completion,
+                                    empty_selection=empty))
         traces[phase], orders[phase] = rows, assets
     require(len(set(roots)) == 1, "guest setup root changed on restart")
 
@@ -840,6 +853,7 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                            preserve_clear=preserving, message_bookmark=bookmarking, remove_bookmark=removing,
                            draft_revisions=revising, multiline_draft=multiline, unicode_escapes=escaped,
                            thread_rename=renaming, stale_rename=rename_replay, stale_selection=selecting,
+                           empty_selection=empty,
                            reopen_members=list(orders["restart"]) if persist else None)
     previous_history = None
     for (phase, desktop), control in zip(launches.items(), controls, strict=True):
@@ -865,7 +879,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
         state = dict(draft=draft, cleared=cleared, stale_draft=replay, preserve_clear=preserving and replay,
                      message_bookmark=bookmarked, draft_revisions=revised, multiline_draft=multiline and revised,
                      unicode_escapes=escaped and revised, thread_rename=renamed,
-                     stale_rename=rename_replay and phase == "history_rename_replay", stale_selection=selected)
+                     stale_rename=rename_replay and phase == "history_rename_replay", stale_selection=selected,
+                     empty_selection=empty and selected)
         if history and phase in (*history_phases, "restart"):
             check_history(control.get("history"), edited=edited, **state,
                           remove_bookmark=removing and bookmarked and phase != "history_bookmark",
@@ -917,7 +932,8 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                 if revising:
                     current = MULTILINE_HISTORY if multiline else FRESH_HISTORY
                     publication = "history_select" if selecting else "history_rename" if renaming else "history_fresh"
-                    final = SELECTED_HISTORY if selecting else RENAMED_HISTORY if renaming else current
+                    final = (EMPTY_SELECTED_HISTORY if empty else SELECTED_HISTORY if selecting else
+                             RENAMED_HISTORY if renaming else current)
                     result["draft_revisions_preserved"] = all(
                         runs[prefix + "history_newer"]["history"]["value"] == NEWER_HISTORY
                         and runs[prefix + "history_newer"]["history"] == runs[prefix + "history_stale"]["history"]
@@ -953,6 +969,13 @@ def check(pair, *, first_run_profile=False, lambda_desktop=False, lambda_layout=
                         require(result["stale_selection_preserved"], "delayed save changed the selected thread")
                         scope += (", and four delayed saves preserved the second thread selection "
                                   "at revision 7 through restart")
+                        if empty:
+                            result["empty_selection_preserved"] = all(
+                                reopened["history"]["value"]["activeThreadId"] == "desk-2"
+                                and reopened["history"]["value"]["threads"][0]["messages"] == []
+                                for reopened in (guest["reopen"]["live_server"], result["linux_reopen"]))
+                            require(result["empty_selection_preserved"], "empty chat changed on restart")
+                            scope += " with the active chat still empty"
                 elif bookmarking:
                     outcome = "message_bookmark_removed" if removing else "message_bookmark_preserved"
                     publication = "history_unpin" if removing else "history_bookmark"
@@ -1026,6 +1049,7 @@ if __name__ == "__main__":
     variants.add_argument("--thread-rename", action="store_true", help="require v34 thread rename and restart")
     variants.add_argument("--stale-rename", action="store_true", help="require v35 replay of the old thread title")
     variants.add_argument("--stale-selection", action="store_true", help="require v36 stale selection replays")
+    variants.add_argument("--empty-selection", action="store_true", help="require v37 with an empty active chat")
     args = parser.parse_args()
     print(json.dumps(check(args.pair.resolve(strict=True), first_run_profile=args.first_run_profile,
                            lambda_desktop=args.lambda_desktop, lambda_layout=args.lambda_layout,
@@ -1037,4 +1061,4 @@ if __name__ == "__main__":
                            remove_bookmark=args.remove_bookmark, draft_revisions=args.draft_revisions,
                            multiline_draft=args.multiline_draft, unicode_escapes=args.unicode_escapes,
                            thread_rename=args.thread_rename, stale_rename=args.stale_rename,
-                           stale_selection=args.stale_selection), indent=2))
+                           stale_selection=args.stale_selection, empty_selection=args.empty_selection), indent=2))

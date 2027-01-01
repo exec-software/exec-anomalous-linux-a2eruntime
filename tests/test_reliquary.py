@@ -1422,7 +1422,7 @@ class SignedTests(unittest.TestCase):
                                      (self.unpin_policy(draft), 3), (self.revisions_policy(draft), 3),
                                      (self.multiline_policy(draft), 3), (self.escaped_policy(draft), 3),
                                      (self.renamed_policy(draft), 3), (self.stale_rename_policy(draft), 3),
-                                     (self.stale_selection_policy(draft), 3)):
+                                     (self.stale_selection_policy(draft), 3), (self.empty_selection_policy(draft), 3)):
                 self.report["linux_probe"] = candidate
                 live = candidate["live"]
                 options = dict(lambda_desktop=posts >= 2, lambda_layout=posts == 3,
@@ -1437,7 +1437,8 @@ class SignedTests(unittest.TestCase):
                                unicode_escapes=candidate["schema"] == "a2e.linux.probe.v33",
                                thread_rename=candidate["schema"] == "a2e.linux.probe.v34",
                                stale_rename=candidate["schema"] == "a2e.linux.probe.v35",
-                               stale_selection=candidate["schema"] == "a2e.linux.probe.v36")
+                               stale_selection=candidate["schema"] == "a2e.linux.probe.v36",
+                               empty_selection=candidate["schema"] == "a2e.linux.probe.v37")
                 if clients == 20:
                     re.admit(self.signed(), self.public)
                     check_live(renderer, live, old["session"], **options)
@@ -1798,6 +1799,45 @@ class SignedTests(unittest.TestCase):
             reply_sha256="514cf368bb7225d7b0d0bd17cab219250a019f26c13d48f375d47d08daa67ec4",
         )
         return profile
+
+    def empty_selection_policy(self, draft):
+        policy = self.stale_selection_policy(draft)
+        policy["schema"] = "a2e.linux.probe.v37"
+        live = policy["live"]
+        live["history_select"]["body_sha256"] = "3c789077a244d7232db915f11399c03a4b6d775f2ffbd7004ca5d720a6dc20cc"
+        live["history_selection_ordered"]["body_sha256"] = "bfc4b3c2b3c6862194fdb7d9145e59ef5a8617d6497a03081bc973eb0807db4b"
+        live["checkpoint"]["body_sha256"] = "a53585a74e8b905b2138444146739c07e3d7d9a932d87ee8785490ac48d4b032"
+        return policy
+
+    def test_v37_cannot_substitute_a_populated_chat_or_accept_a_late_write(self):
+        _, profile, renderer = self.install_profile()
+        history = self.history_policy(self.completion_policy(self.layout_policy(self.lambda_policy(profile))))
+        draft = self.draft_policy(self.checkpoint_policy(self.message_policy(history)))
+        full, empty = self.stale_selection_policy(draft), self.empty_selection_policy(draft)
+        for source, other in ((empty, full), (full, empty)):
+            self.report["linux_probe"] = source
+            self.assertEqual(re.admit(self.signed(), self.public)[1]["linux_probe"], source)
+            options = dict(stale_selection=True, empty_selection=source is empty)
+            check_live(renderer, source["live"], profile["session"], **options)
+            self.report["linux_probe"] = dict(source, schema=other["schema"])
+            with self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+            for phase in ("history_select", "history_selection_ordered", "checkpoint"):
+                changed = self.report["linux_probe"] = deepcopy(source)
+                changed["live"][phase]["body_sha256"] = other["live"][phase]["body_sha256"]
+                with self.subTest(schema=source["schema"], phase=phase), self.assertRaises(ValueError):
+                    re.admit(self.signed(), self.public)
+                with self.assertRaisesRegex(AssertionError, "wrong live renderer policy"):
+                    check_live(renderer, changed["live"], profile["session"], **options)
+        for phase in ("history_selection_replay", "history_selection_omitted",
+                      "history_selection_only", "history_selection_ordered"):
+            changed = self.report["linux_probe"] = deepcopy(empty)
+            changed["live"][phase]["allow_replace"] = True
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                re.admit(self.signed(), self.public)
+        for flag in (True, 1, 0, None):
+            with self.assertRaisesRegex(ValueError, "empty selection"):
+                re.probe_policy("", self.files[re.DATA + "desktop.anpg"], empty_selection=flag)
 
     def test_v36_binds_one_selection_and_four_read_only_replays(self):
         _, profile, renderer = self.install_profile()
@@ -2731,6 +2771,8 @@ class SignedTests(unittest.TestCase):
                     install_probe(stage, self.report, stale_rename=invalid)
                 with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
                     install_probe(stage, self.report, stale_selection=invalid)
+                with self.assertRaisesRegex(ValueError, "invalid draft revision flags"):
+                    install_probe(stage, self.report, empty_selection=invalid)
             install_probe(stage, self.report, multiline_draft=True)
             multiline = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(multiline, self.multiline_policy(draft))
@@ -2755,6 +2797,11 @@ class SignedTests(unittest.TestCase):
             self.assertEqual(selected, self.stale_selection_policy(draft))
             self.assertEqual(selected["operations"], replay["operations"])
             check_live(stage / re.DATA / "renderer", selected["live"], session["session"], stale_selection=True)
+            install_probe(stage, self.report, empty_selection=True)
+            empty = re.admit(self.signed(), self.public)[1]["linux_probe"]
+            self.assertEqual(empty, self.empty_selection_policy(draft))
+            self.assertEqual(empty["operations"], selected["operations"])
+            check_live(stage / re.DATA / "renderer", empty["live"], session["session"], empty_selection=True)
             install_probe(stage, self.report, setup_completion=True)
             completion = re.admit(self.signed(), self.public)[1]["linux_probe"]
             self.assertEqual(completion, self.completion_policy(layout))
